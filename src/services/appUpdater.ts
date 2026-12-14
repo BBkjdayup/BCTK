@@ -54,6 +54,10 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo | null> {
 
   checkInFlight = (async () => {
     const update = await check({ timeout: UPDATE_CHECK_TIMEOUT_MS })
+    if (pendingUpdate && (pendingUpdateDownloaded || downloadInFlight || installInProgress)) {
+      await update?.close().catch(() => undefined)
+      return updateInfo(pendingUpdate)
+    }
     await replacePendingUpdate(update)
     return update ? updateInfo(update) : null
   })()
@@ -100,6 +104,10 @@ function progressFromEvent(
 
 export function hasDownloadedAppUpdate(): boolean {
   return pendingUpdate !== null && pendingUpdateDownloaded
+}
+
+export function isAppUpdateInstalling(): boolean {
+  return installInProgress
 }
 
 export async function downloadPendingAppUpdate(

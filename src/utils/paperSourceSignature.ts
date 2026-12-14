@@ -17,6 +17,8 @@ export function paperLayoutSourceSignature(paper: Paper) {
     ...paper.items.map((item) => [
       item.id,
       item.position,
+      item.sourceQuestionId ?? '',
+      item.snapshot.id,
       item.snapshot.contentVersion,
       item.snapshot.updatedAt,
     ].join(':')),

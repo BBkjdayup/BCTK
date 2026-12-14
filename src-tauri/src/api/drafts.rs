@@ -8,7 +8,11 @@ use sqlx::{FromRow, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use super::resources;
+use crate::infra::now_millis_i64 as now_millis;
+
+use super::resources::{
+    self, collect_tiptap_image_resource_ids, collect_tiptap_image_resource_ids_lossy,
+};
 use super::{
     document_entry_templates::{
         DEFAULT_DOCUMENT_ENTRY_TEMPLATE_ID, validate_document_entry_template_config,
@@ -137,7 +141,10 @@ pub(crate) async fn save_question_draft(
     draft: &QuestionDraftApi,
 ) -> CommandResult<QuestionDraftRecordApi> {
     let identity = draft_identity(draft.question_id.as_deref())?;
-    validate_draft_shape(draft, &identity)?;
+    // 保存单题草稿时先校验基础字段与富文本安全边界，跳过对账前的旧 resource_refs 检查；
+    // 删除带图选项后残留的旧引用将先由 reconcile_question_resource_refs 清理，
+    // 再由事务内的 resources::validate_resource_refs 执行完整结构与存在性校验。
+    validate_draft_shape_inner(draft, &identity, false)?;
 
     let now = now_millis();
     let mut transaction = pool.begin().await.map_err(CommandError::database)?;
@@ -195,7 +202,7 @@ pub(crate) async fn save_question_draft(
         .await?;
     let payload_json = serialize_payload(&payload)?;
 
-    sqlx::query(
+    let saved_id = sqlx::query_scalar::<_, String>(
         "INSERT INTO drafts (id, draft_key, draft_kind, target_question_id, \
              base_content_version, payload_schema_version, payload_json, source_title, \
              autosaved_at_ms, created_at_ms, updated_at_ms) \
@@ -207,8 +214,10 @@ pub(crate) async fn save_question_draft(
              payload_schema_version = excluded.payload_schema_version, \
              payload_json = excluded.payload_json, \
              source_title = NULL, \
-             autosaved_at_ms = excluded.autosaved_at_ms, \
-             updated_at_ms = excluded.updated_at_ms",
+             autosaved_at_ms = MAX(created_at_ms, excluded.autosaved_at_ms), \
+             updated_at_ms = MAX(created_at_ms, excluded.updated_at_ms) \
+         WHERE drafts.draft_kind = excluded.draft_kind \
+         RETURNING id",
     )
     .bind(&record_id)
     .bind(&identity.draft_key)
@@ -216,15 +225,32 @@ pub(crate) async fn save_question_draft(
     .bind(identity.target_question_id.as_deref())
     .bind(payload.base_content_version)
     .bind(i64::from(PAYLOAD_SCHEMA_VERSION))
-    .bind(payload_json)
+    .bind(&payload_json)
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(CommandError::database)?;
+    .map_err(CommandError::database)?
+    .ok_or_else(|| {
+        CommandError::new(
+            "DRAFT_KEY_CONFLICT",
+            "草稿保存位置已被其他工作流程占用，请重启软件后重试。",
+        )
+    })?;
 
-    resources::sync_draft_resource_refs(&mut transaction, &record_id, &payload.resource_refs, now)
+    if saved_id != record_id {
+        payload.id = Some(saved_id.clone());
+        let reconciled_payload_json = serialize_payload(&payload)?;
+        sqlx::query("UPDATE drafts SET payload_json = ? WHERE id = ?")
+            .bind(reconciled_payload_json)
+            .bind(&saved_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?;
+    }
+
+    resources::sync_draft_resource_refs(&mut transaction, &saved_id, &payload.resource_refs, now)
         .await?;
 
     transaction.commit().await.map_err(CommandError::database)?;
@@ -265,12 +291,143 @@ pub(crate) async fn get_document_question_draft(
     row.map(document_question_record_from_row).transpose()
 }
 
+/// 在数据库升级（尤其引入 `0043_document_draft_resource_refs.sql` 后）幂等回填
+/// 既有文档式录入草稿中的受管图片引用，防止旧草稿内图片被回收站清理误删。
+pub(crate) async fn backfill_document_draft_resource_refs(
+    connection: &mut sqlx::SqliteConnection,
+) -> CommandResult<()> {
+    let required_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' \
+           AND name IN ('document_question_drafts', 'document_question_draft_resource_refs', 'resources')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(CommandError::database)?;
+    if required_tables != 3 {
+        return Ok(());
+    }
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, payload_json FROM document_question_drafts")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(CommandError::database)?;
+
+    for (draft_id, payload_json) in rows {
+        let Ok(payload) = serde_json::from_str::<DocumentQuestionDraftPayloadApi>(&payload_json)
+        else {
+            continue;
+        };
+        let mut referenced_resource_ids = HashSet::<String>::new();
+        for item in &payload.items {
+            for reference in &item.payload.resource_refs {
+                if let Some(canonical) = crate::infra::normalize_uuid(reference.resource_id.trim())
+                {
+                    referenced_resource_ids.insert(canonical);
+                }
+            }
+            for content in [
+                &item.payload.stem,
+                &item.payload.answer,
+                &item.payload.explanation,
+            ]
+            .into_iter()
+            .chain(item.payload.options.iter().map(|opt| &opt.content))
+            {
+                referenced_resource_ids
+                    .extend(resources::managed_image_resource_ids_lossy(content));
+                if let Some(document) = content.document.as_ref() {
+                    collect_tiptap_image_resource_ids_lossy(document, &mut referenced_resource_ids);
+                }
+            }
+        }
+        if let Some(source) = payload.source.as_ref() {
+            referenced_resource_ids.extend(resources::managed_image_resource_ids_lossy(source));
+            if let Some(document) = source.document.as_ref() {
+                collect_tiptap_image_resource_ids_lossy(document, &mut referenced_resource_ids);
+            }
+        }
+
+        for resource_id in referenced_resource_ids {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM resources WHERE id = ?")
+                .bind(&resource_id)
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(CommandError::database)?;
+            if exists.is_some() {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO document_question_draft_resource_refs \
+                         (draft_id, resource_id) \
+                     VALUES (?, ?)",
+                )
+                .bind(&draft_id)
+                .bind(&resource_id)
+                .execute(&mut *connection)
+                .await
+                .map_err(CommandError::database)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn save_document_question_draft(
     pool: &SqlitePool,
     payload: &DocumentQuestionDraftPayloadApi,
 ) -> CommandResult<DocumentQuestionDraftRecordApi> {
-    validate_document_question_payload(payload)?;
-    let payload_json = serde_json::to_string(payload).map_err(CommandError::database)?;
+    let mut normalized = payload.clone();
+    // 先按富文本内容对账补全受管图片引用，再统一执行结构与跨题去重校验。
+    for item in &mut normalized.items {
+        item.payload.resource_refs = resources::reconcile_question_resource_refs(
+            &item.payload.stem,
+            &item.payload.options,
+            &item.payload.answer,
+            &item.payload.explanation,
+            &item.payload.resource_refs,
+        )?;
+    }
+    validate_document_question_payload(&normalized)?;
+
+    let mut transaction = pool.begin().await.map_err(CommandError::database)?;
+    let mut referenced_resource_ids = HashSet::<String>::new();
+    // 兼容旧版固定题目块与新版自由录题文档（schemaVersion = 2/3，内容位于 source）的受管图片校验与引用登记。
+    for item in &normalized.items {
+        let option_ids = option_id_set(&item.payload)?;
+        resources::validate_resource_refs(
+            &mut transaction,
+            &item.payload.resource_refs,
+            &option_ids,
+        )
+        .await?;
+        for reference in &item.payload.resource_refs {
+            referenced_resource_ids.insert(reference.resource_id.clone());
+        }
+    }
+    if let Some(source) = normalized.source.as_ref() {
+        for resource_id in resources::managed_image_resource_ids(source)? {
+            referenced_resource_ids.insert(resource_id);
+        }
+        if let Some(document) = source.document.as_ref() {
+            collect_tiptap_image_resource_ids(document, &mut referenced_resource_ids)?;
+        }
+        for resource_id in &referenced_resource_ids {
+            let status: Option<(String, String)> = sqlx::query_as::<_, (String, String)>(
+                "SELECT resource_kind, availability_status FROM resources WHERE id = ?",
+            )
+            .bind(resource_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?;
+            if !matches!(status.as_ref(), Some((kind, availability)) if kind == "image" && availability == "ready")
+            {
+                return Err(CommandError::validation(
+                    "自由录题草稿引用了不存在或尚未就绪的图片资源。",
+                ));
+            }
+        }
+    }
+    let payload_json = serde_json::to_string(&normalized).map_err(CommandError::database)?;
     if payload_json.len() > MAX_DOCUMENT_QUESTION_PAYLOAD_BYTES {
         return Err(CommandError::validation(
             "文档式录入草稿超过 32 MB，请先保存部分题目后再继续录入。",
@@ -282,20 +439,21 @@ pub(crate) async fn save_document_question_draft(
         "SELECT id FROM document_question_drafts WHERE draft_key = ?",
     )
     .bind(DOCUMENT_QUESTION_DRAFT_KEY)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(CommandError::database)?;
     let record_id = existing_id.unwrap_or_else(|| Uuid::now_v7().to_string());
 
-    sqlx::query(
+    let saved_id = sqlx::query_scalar::<_, String>(
         "INSERT INTO document_question_drafts \
              (id, draft_key, payload_schema_version, payload_json, autosaved_at_ms, \
               created_at_ms, updated_at_ms) \
          VALUES (?, ?, 1, ?, ?, ?, ?) \
          ON CONFLICT(draft_key) DO UPDATE SET \
              payload_schema_version = 1, payload_json = excluded.payload_json, \
-             autosaved_at_ms = excluded.autosaved_at_ms, \
-             updated_at_ms = excluded.updated_at_ms",
+             autosaved_at_ms = MAX(created_at_ms, excluded.autosaved_at_ms), \
+             updated_at_ms = MAX(created_at_ms, excluded.updated_at_ms) \
+         RETURNING id",
     )
     .bind(&record_id)
     .bind(DOCUMENT_QUESTION_DRAFT_KEY)
@@ -303,9 +461,28 @@ pub(crate) async fn save_document_question_draft(
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(pool)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(CommandError::database)?;
+
+    sqlx::query("DELETE FROM document_question_draft_resource_refs WHERE draft_id = ?")
+        .bind(&saved_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(CommandError::database)?;
+    for resource_id in &referenced_resource_ids {
+        sqlx::query(
+            "INSERT INTO document_question_draft_resource_refs (draft_id, resource_id) \
+             VALUES (?, ?)",
+        )
+        .bind(&saved_id)
+        .bind(resource_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(CommandError::database)?;
+    }
+
+    transaction.commit().await.map_err(CommandError::database)?;
 
     get_document_question_draft(pool)
         .await?
@@ -380,7 +557,7 @@ pub(crate) async fn save_word_import_draft(
                     "Word 导入草稿保存位置已被其他工作流程占用，请重启软件后重试。",
                 ));
             }
-            let canonical = canonical_uuid(&row.id, "Word 导入草稿记录 ID")
+            let canonical = normalize_uuid_field(&row.id, "Word 导入草稿记录 ID")
                 .map_err(|error| corrupted(format!("草稿记录 ID 无效：{}", error.message)))?;
             if canonical != row.id {
                 return Err(corrupted("Word 导入草稿记录 ID 不是规范 UUID 格式。"));
@@ -431,7 +608,7 @@ pub(crate) async fn save_word_import_draft(
         .await?;
         all_refs.extend(item.payload.resource_refs.iter().cloned());
     }
-    let result = sqlx::query(
+    let saved_id = sqlx::query_scalar::<_, String>(
         "INSERT INTO drafts (id, draft_key, draft_kind, target_question_id, \
              base_content_version, payload_schema_version, payload_json, source_title, \
              autosaved_at_ms, created_at_ms, updated_at_ms) \
@@ -443,9 +620,10 @@ pub(crate) async fn save_word_import_draft(
              payload_schema_version = excluded.payload_schema_version, \
              payload_json = excluded.payload_json, \
              source_title = excluded.source_title, \
-             autosaved_at_ms = excluded.autosaved_at_ms, \
-             updated_at_ms = excluded.updated_at_ms \
-         WHERE drafts.draft_kind = 'word_import_preview'",
+             autosaved_at_ms = MAX(created_at_ms, excluded.autosaved_at_ms), \
+             updated_at_ms = MAX(created_at_ms, excluded.updated_at_ms) \
+         WHERE drafts.draft_kind = 'word_import_preview' \
+         RETURNING id",
     )
     .bind(&record_id)
     .bind(WORD_IMPORT_DRAFT_KEY)
@@ -456,18 +634,54 @@ pub(crate) async fn save_word_import_draft(
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(CommandError::database)?;
-
-    if result.rows_affected() != 1 {
-        return Err(CommandError::new(
+    .map_err(CommandError::database)?
+    .ok_or_else(|| {
+        CommandError::new(
             "DRAFT_KEY_CONFLICT",
             "Word 导入草稿保存位置已被其他工作流程占用，请重启软件后重试。",
-        ));
-    }
-    resources::sync_draft_resource_refs(&mut transaction, &record_id, &all_refs, now).await?;
-    if let Some((session_id, _, _, _)) = stored_session {
+        )
+    })?;
+
+    let active_session = if saved_id != record_id {
+        let current_session: Option<(String, String, i64, String)> =
+            sqlx::query_as::<_, (String, String, i64, String)>(
+                "SELECT id, source_filename, source_byte_size, parser_version \
+                 FROM word_import_sessions WHERE draft_id = ?",
+            )
+            .bind(&saved_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?;
+        match (&payload.import_session_id, &current_session) {
+            (Some(requested), Some((stored, filename, byte_size, parser_version)))
+                if requested == stored
+                    && filename == &payload.source_file_name
+                    && *byte_size
+                        == i64::try_from(payload.source_file_size).unwrap_or(i64::MAX)
+                    && parser_version == &payload.parser_version => {}
+            (None, None) => {}
+            (Some(_), Some(_)) => {
+                return Err(CommandError::new(
+                    "WORD_IMPORT_SESSION_MISMATCH",
+                    "Word 导入草稿与已建立的图片导入会话不一致，请重新打开导入页。",
+                ));
+            }
+            _ => {
+                return Err(CommandError::new(
+                    "WORD_IMPORT_SESSION_MISMATCH",
+                    "Word 导入草稿缺少或多出了导入会话，已停止保存。",
+                ));
+            }
+        }
+        current_session
+    } else {
+        stored_session
+    };
+
+    resources::sync_draft_resource_refs(&mut transaction, &saved_id, &all_refs, now).await?;
+    if let Some((session_id, _, _, _)) = active_session {
         sync_word_import_items(&mut transaction, &session_id, &payload, now).await?;
     }
     transaction.commit().await.map_err(CommandError::database)?;
@@ -496,6 +710,13 @@ async fn sync_word_import_items(
             "needsCheck": item.needs_check,
             "checkError": item.check_error,
             "unresolvedUnitName": item.unresolved_unit_name,
+            "unresolvedExcelType": item.unresolved_excel_type,
+            "pendingTagNames": item.pending_tag_names,
+            "sourceOptionText": item.source_option_text,
+            "legacyTagText": item.legacy_tag_text,
+            "fieldColumnReview": item.field_column_review,
+            "tagColumnReview": item.tag_column_review,
+            "tagSources": item.tag_sources,
         })
         .to_string();
         let duplicate_question_id = if let Some(candidate) = item.candidate.as_ref() {
@@ -569,7 +790,8 @@ async fn sync_word_import_items(
         }
     }
     sqlx::query(
-        "UPDATE word_import_sessions SET status = 'reviewing', updated_at_ms = ? WHERE id = ?",
+        "UPDATE word_import_sessions \
+         SET status = 'reviewing', updated_at_ms = MAX(created_at_ms, ?) WHERE id = ?",
     )
     .bind(now)
     .bind(session_id)
@@ -593,7 +815,7 @@ pub(crate) async fn delete_word_import_draft(pool: &SqlitePool) -> CommandResult
 fn document_question_record_from_row(
     row: DocumentQuestionDraftRow,
 ) -> CommandResult<DocumentQuestionDraftRecordApi> {
-    let record_id = canonical_uuid(&row.id, "文档式录入草稿记录 ID")
+    let record_id = normalize_uuid_field(&row.id, "文档式录入草稿记录 ID")
         .map_err(|error| corrupted(format!("文档式录入草稿记录 ID 无效：{}", error.message)))?;
     if record_id != row.id || row.draft_key != DOCUMENT_QUESTION_DRAFT_KEY {
         return Err(corrupted("文档式录入草稿使用了无效的记录 ID 或固定键。"));
@@ -725,7 +947,7 @@ fn validate_document_question_payload(
     let mut ids = HashSet::with_capacity(payload.items.len());
     let mut resource_node_ids = HashSet::new();
     for (index, item) in payload.items.iter().enumerate() {
-        let canonical_id = canonical_uuid(&item.id, &format!("第 {} 项的 ID", index + 1))?;
+        let canonical_id = normalize_uuid_field(&item.id, &format!("第 {} 项的 ID", index + 1))?;
         if canonical_id != item.id || !ids.insert(item.id.as_str()) {
             return Err(CommandError::validation(
                 "文档式录入草稿中的题目 ID 必须是唯一的规范 UUID。",
@@ -752,7 +974,7 @@ fn validate_document_question_payload(
         }
     }
     if let Some(active_item_id) = payload.active_item_id.as_deref() {
-        let canonical = canonical_uuid(active_item_id, "当前题目 ID")?;
+        let canonical = normalize_uuid_field(active_item_id, "当前题目 ID")?;
         if canonical != active_item_id || !ids.contains(active_item_id) {
             return Err(CommandError::validation(
                 "当前题目 ID 不属于这份文档式录入草稿。",
@@ -763,7 +985,7 @@ fn validate_document_question_payload(
 }
 
 fn word_import_record_from_row(row: WordImportDraftRow) -> CommandResult<WordImportDraftRecordApi> {
-    let record_id = canonical_uuid(&row.id, "Word 导入草稿记录 ID")
+    let record_id = normalize_uuid_field(&row.id, "Word 导入草稿记录 ID")
         .map_err(|error| corrupted(format!("Word 导入草稿记录 ID 无效：{}", error.message)))?;
     if record_id != row.id {
         return Err(corrupted("Word 导入草稿记录 ID 必须使用规范 UUID 格式。"));
@@ -827,7 +1049,7 @@ fn normalized_word_import_payload(
     normalized.source_file_name = normalized_source_file_name(&payload.source_file_name)?;
     normalized.parser_version = normalized_parser_version(&payload.parser_version)?;
     if let Some(session_id) = payload.import_session_id.as_deref() {
-        normalized.import_session_id = Some(canonical_uuid(session_id, "Word 导入会话 ID")?);
+        normalized.import_session_id = Some(normalize_uuid_field(session_id, "Word 导入会话 ID")?);
     }
     Ok(normalized)
 }
@@ -849,7 +1071,7 @@ fn validate_word_import_payload(payload: &WordImportDraftPayloadApi) -> CommandR
         ));
     }
     if let Some(session_id) = payload.import_session_id.as_deref()
-        && canonical_uuid(session_id, "Word 导入会话 ID")? != session_id
+        && normalize_uuid_field(session_id, "Word 导入会话 ID")? != session_id
     {
         return Err(CommandError::validation(
             "Word 导入会话 ID 必须使用规范 UUID 格式。",
@@ -906,7 +1128,7 @@ fn validate_word_import_payload(payload: &WordImportDraftPayloadApi) -> CommandR
         }
     }
     if let Some(active_item_id) = payload.active_item_id.as_deref() {
-        let active_item_id = canonical_uuid(active_item_id, "当前审查题目 ID")?;
+        let active_item_id = normalize_uuid_field(active_item_id, "当前审查题目 ID")?;
         if payload.active_item_id.as_deref() != Some(active_item_id.as_str()) {
             return Err(CommandError::validation(
                 "当前审查题目 ID 必须使用规范 UUID 格式。",
@@ -922,7 +1144,7 @@ fn validate_word_import_payload(payload: &WordImportDraftPayloadApi) -> CommandR
 }
 
 fn validate_word_import_item(item: &WordImportDraftItemApi, index: usize) -> CommandResult<()> {
-    let canonical_id = canonical_uuid(&item.id, &format!("第 {} 项的 ID", index + 1))?;
+    let canonical_id = normalize_uuid_field(&item.id, &format!("第 {} 项的 ID", index + 1))?;
     if canonical_id != item.id {
         return Err(CommandError::validation(format!(
             "第 {} 项的 ID 必须使用规范 UUID 格式。",
@@ -965,7 +1187,7 @@ fn validate_word_import_item(item: &WordImportDraftItemApi, index: usize) -> Com
         ))
     })?;
     if let Some(draft_id) = item.payload.id.as_deref()
-        && canonical_uuid(draft_id, &format!("第 {} 项的题目草稿 ID", index + 1))? != draft_id
+        && normalize_uuid_field(draft_id, &format!("第 {} 项的题目草稿 ID", index + 1))? != draft_id
     {
         return Err(CommandError::validation(format!(
             "第 {} 项的题目草稿 ID 必须使用规范 UUID 格式。",
@@ -1021,7 +1243,7 @@ fn validate_duplicate_candidate(
     candidate: &QuestionDuplicateCandidateApi,
     item_index: usize,
 ) -> CommandResult<()> {
-    if canonical_uuid(&candidate.id, "重复候选题 ID")? != candidate.id {
+    if normalize_uuid_field(&candidate.id, "重复候选题 ID")? != candidate.id {
         return Err(CommandError::validation(format!(
             "第 {} 项的重复候选题 ID 必须使用规范 UUID 格式。",
             item_index + 1
@@ -1170,15 +1392,15 @@ fn validate_required_bounded_text(value: &str, max_chars: usize, label: &str) ->
     Ok(())
 }
 
-fn canonical_uuid(value: &str, label: &str) -> CommandResult<String> {
+/// 宽松解析并规范化 UUID 字段为 36 字符小写标准格式，拒绝前后空白字符。
+fn normalize_uuid_field(value: &str, label: &str) -> CommandResult<String> {
     if value.trim() != value {
         return Err(CommandError::validation(format!(
             "{label}前后不能包含空白字符。"
         )));
     }
-    Uuid::parse_str(value)
-        .map(|id| id.to_string())
-        .map_err(|_| CommandError::validation(format!("{label}无效。")))
+    crate::infra::normalize_uuid(value)
+        .ok_or_else(|| CommandError::validation(format!("{label}无效。")))
 }
 
 fn exceeds_char_limit(value: &str, max_chars: usize) -> bool {
@@ -1321,6 +1543,16 @@ fn stored_identity(row: &DraftRow, payload: &QuestionDraftApi) -> CommandResult<
 }
 
 fn validate_draft_shape(draft: &QuestionDraftApi, identity: &DraftIdentity) -> CommandResult<()> {
+    validate_draft_shape_inner(draft, identity, true)
+}
+
+/// 校验题目草稿结构；当 `check_resource_refs` 为 `false` 时跳过对账前的 `resource_refs` 形状校验，
+/// 仅供 `save_question_draft` 在 `reconcile_question_resource_refs` 之前做前置边界检查使用。
+fn validate_draft_shape_inner(
+    draft: &QuestionDraftApi,
+    identity: &DraftIdentity,
+    check_resource_refs: bool,
+) -> CommandResult<()> {
     if draft.question_type.trim().is_empty() || draft.question_type.len() > 64 {
         return Err(CommandError::validation("题型标识无效。"));
     }
@@ -1384,7 +1616,9 @@ fn validate_draft_shape(draft: &QuestionDraftApi, identity: &DraftIdentity) -> C
         validate_optional_uuid(&option.id, &format!("选项 {} 的 ID", index + 1))?;
         validate_rich_content(&format!("选项 {}", index + 1), &option.content)?;
     }
-    resources::validate_resource_ref_shape(&draft.resource_refs, &option_ids)?;
+    if check_resource_refs {
+        resources::validate_resource_ref_shape(&draft.resource_refs, &option_ids)?;
+    }
     for tag_id in &draft.tag_ids {
         validate_optional_uuid(tag_id, "标签 ID")?;
     }
@@ -1486,15 +1720,6 @@ fn corrupted(message: impl Into<String>) -> CommandError {
     CommandError::new("DRAFT_CORRUPTED", message)
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,11 +1743,20 @@ mod tests {
             source_file_name: "课堂练习.docx".to_owned(),
             source_file_size: 1_024,
             parser_version: "w1-ooxml-1".to_owned(),
+            choice_answer_review_version: None,
             import_session_id: None,
             source_item_count: Some(1),
             omitted_item_count: 0,
             active_item_id: Some(item_id.clone()),
             items: vec![WordImportDraftItemApi {
+                unresolved_excel_type: None,
+                source_option_text: None,
+                legacy_tag_text: None,
+                field_column_review: None,
+                tag_column_review: None,
+                tag_sources: vec![],
+                pending_tag_names: Vec::new(),
+                excel_answer_column_review_required: false,
                 unresolved_unit_name: None,
                 id: item_id,
                 ordinal: 1,
@@ -1822,6 +2056,80 @@ mod tests {
         assert!(validate_word_import_payload(&payload).is_err());
     }
 
+    #[tokio::test]
+    async fn unresolved_excel_type_and_source_letters_survive_a_native_draft_reload() {
+        use crate::api::{
+            excel_import,
+            models::{ExcelImportRequestApi, QuestionOptionApi},
+        };
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/excel-option-gap.xlsx");
+        let source = excel_import::prepare_import(ExcelImportRequestApi {
+            input_path: file.to_string_lossy().into_owned(),
+            sheet_name: None,
+        })
+        .unwrap();
+        let started = resources::begin_excel_import(&pool, source).await.unwrap();
+        let mut payload = started.draft.payload;
+        let mut item = word_import_payload().items.remove(0);
+        item.unresolved_excel_type = Some("K型题".into());
+        item.source_option_text = Some("A. Intro\nC. Lewis in 1942.\nB. End".into());
+        item.pending_tag_names = vec!["新课程".into()];
+        item.legacy_tag_text = Some("古文、诗词".into());
+        item.field_column_review = Some("题干与题目列不一致".into());
+        item.tag_column_review = Some("标签　甲\n标签（JSON）　[]".into());
+        item.payload.options = started.analysis.rows[0]
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, text)| QuestionOptionApi {
+                id: Uuid::now_v7().to_string(),
+                position: i as u32,
+                content: rich(text, text),
+            })
+            .collect();
+        item.payload.answer = rich("C", "C");
+        payload.items.push(item);
+        save_word_import_draft(&pool, &payload).await.unwrap();
+        let recovered = get_word_import_draft(&pool).await.unwrap().unwrap();
+        let item = &recovered.payload.items[0];
+        assert_eq!(item.unresolved_excel_type.as_deref(), Some("K型题"));
+        assert_eq!(
+            item.source_option_text.as_deref(),
+            Some("A. Intro\nC. Lewis in 1942.\nB. End")
+        );
+        assert_eq!(item.pending_tag_names, ["新课程"]);
+        assert_eq!(item.legacy_tag_text.as_deref(), Some("古文、诗词"));
+        assert_eq!(
+            item.field_column_review.as_deref(),
+            Some("题干与题目列不一致")
+        );
+        assert_eq!(
+            item.tag_column_review.as_deref(),
+            Some("标签　甲\n标签（JSON）　[]")
+        );
+        assert_eq!(
+            item.payload
+                .options
+                .iter()
+                .map(|o| o.content.plain_text.as_str())
+                .collect::<Vec<_>>(),
+            ["甲", "", "丙", "丁"]
+        );
+        assert_eq!(item.payload.answer.plain_text, "C");
+        let (name, tag): (String, String) = sqlx::query_as("SELECT json_extract(validation_json, '$.unresolvedExcelType'), json_extract(validation_json, '$.pendingTagNames[0]') FROM word_import_items WHERE id=?")
+            .bind(&item.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(name, "K型题");
+        assert_eq!(tag, "新课程");
+        pool.close().await;
+    }
+
     #[test]
     fn word_import_truncation_metadata_must_cover_retained_items() {
         let mut payload = word_import_payload();
@@ -1888,5 +2196,192 @@ mod tests {
             .unwrap()
             .insert("draftKey".to_owned(), serde_json::json!("client-owned"));
         assert!(serde_json::from_value::<WordImportDraftPayloadApi>(value).is_err());
+    }
+
+    #[test]
+    fn lossy_image_collectors_preserve_valid_ids_when_sibling_id_is_corrupted() {
+        let valid_html_id = "018f4c1a-1234-7abc-8def-0123456789aa";
+        let valid_json_id = "018f4c1a-1234-7abc-8def-0123456789bb";
+        let content = RichContentApi {
+            schema_version: 2,
+            editor: Some("tiptap".into()),
+            editor_version: Some("1".into()),
+            html: format!(
+                r#"<p><img data-resource-id="not-a-uuid" src="x"><img data-resource-id="{valid_html_id}" data-node-id="bad-node" src="y"></p>"#
+            ),
+            plain_text: String::new(),
+            document: Some(serde_json::json!({
+                "type": "doc",
+                "content": [{
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "image", "attrs": { "resourceId": "broken-id" } },
+                        { "type": "image", "attrs": { "resourceId": valid_json_id } }
+                    ]
+                }]
+            })),
+            source_ooxml: None,
+        };
+        assert_eq!(
+            resources::managed_image_resource_ids_lossy(&content),
+            vec![valid_html_id.to_owned(), valid_json_id.to_owned()]
+        );
+        let mut from_json = HashSet::new();
+        collect_tiptap_image_resource_ids_lossy(content.document.as_ref().unwrap(), &mut from_json);
+        assert!(from_json.contains(valid_json_id));
+        assert_eq!(from_json.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clock_rollback_does_not_corrupt_question_document_or_import_drafts() {
+        use crate::db::remove_test_root;
+
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-draft-clock-rollback-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let pool = database.pool();
+        let future_ts = now_millis().saturating_add(3_600_000);
+
+        // 1. 单题草稿时钟回拨覆写
+        let mut question_draft = word_import_payload().items.remove(0).payload;
+        save_question_draft(pool, &question_draft).await.unwrap();
+        sqlx::query(
+            "UPDATE drafts SET created_at_ms = ?, updated_at_ms = ?, autosaved_at_ms = ? \
+             WHERE draft_key = ?",
+        )
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(CREATE_DRAFT_KEY)
+        .execute(pool)
+        .await
+        .unwrap();
+        question_draft.stem = rich("<p>回拨后单题草稿</p>", "回拨后单题草稿");
+        let saved_question = save_question_draft(pool, &question_draft).await.unwrap();
+        assert_eq!(saved_question.created_at, future_ts);
+        assert!(saved_question.updated_at >= saved_question.created_at);
+        assert_eq!(saved_question.autosaved_at, saved_question.updated_at);
+        let reloaded_question = get_question_draft(pool, None).await.unwrap().unwrap();
+        assert_eq!(reloaded_question.payload.stem.plain_text, "回拨后单题草稿");
+
+        // 2. 文档式录入草稿时钟回拨覆写
+        let mut document_payload = document_question_payload();
+        save_document_question_draft(pool, &document_payload)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE document_question_drafts \
+             SET created_at_ms = ?, updated_at_ms = ?, autosaved_at_ms = ? \
+             WHERE draft_key = ?",
+        )
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(DOCUMENT_QUESTION_DRAFT_KEY)
+        .execute(pool)
+        .await
+        .unwrap();
+        document_payload.items[0].payload.stem = rich("<p>回拨后文档草稿</p>", "回拨后文档草稿");
+        let saved_document = save_document_question_draft(pool, &document_payload)
+            .await
+            .unwrap();
+        assert_eq!(saved_document.created_at, future_ts);
+        assert!(saved_document.updated_at >= saved_document.created_at);
+        assert_eq!(saved_document.autosaved_at, saved_document.updated_at);
+        let reloaded_document = get_document_question_draft(pool).await.unwrap().unwrap();
+        assert_eq!(
+            reloaded_document.payload.items[0].payload.stem.plain_text,
+            "回拨后文档草稿"
+        );
+
+        // 3. Word/Excel 批量导入草稿时钟回拨覆写
+        let mut import_payload = word_import_payload();
+        save_word_import_draft(pool, &import_payload).await.unwrap();
+        sqlx::query(
+            "UPDATE drafts SET created_at_ms = ?, updated_at_ms = ?, autosaved_at_ms = ? \
+             WHERE draft_key = ?",
+        )
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(WORD_IMPORT_DRAFT_KEY)
+        .execute(pool)
+        .await
+        .unwrap();
+        import_payload.items[0].payload.stem = rich("<p>回拨后导入草稿</p>", "回拨后导入草稿");
+        let saved_import = save_word_import_draft(pool, &import_payload).await.unwrap();
+        assert_eq!(saved_import.created_at, future_ts);
+        assert!(saved_import.updated_at >= saved_import.created_at);
+        assert_eq!(saved_import.autosaved_at, saved_import.updated_at);
+        let reloaded_import = get_word_import_draft(pool).await.unwrap().unwrap();
+        assert_eq!(
+            reloaded_import.payload.items[0].payload.stem.plain_text,
+            "回拨后导入草稿"
+        );
+
+        database.close().await;
+        drop(database);
+        remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn save_question_draft_reconciles_stale_deleted_option_image_refs_before_validation() {
+        use super::super::models::{QuestionOptionApi, QuestionResourceRefApi};
+        use crate::db::remove_test_root;
+
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-draft-reconcile-option-ref-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let pool = database.pool();
+
+        let resource_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO resources \
+             (id, sha256, resource_kind, mime_type, storage_rel_path, byte_size, availability_status, created_at_ms) \
+             VALUES (?, zeroblob(32), 'image', 'image/png', 'ab/deleted-option.png', 16, 'ready', 1)",
+        )
+        .bind(&resource_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let kept_option_id = Uuid::now_v7().to_string();
+        let deleted_option_id = Uuid::now_v7().to_string();
+        let mut draft = word_import_payload().items.remove(0).payload;
+        draft.question_type = "single_choice".to_owned();
+        draft.options = vec![QuestionOptionApi {
+            id: kept_option_id,
+            position: 0,
+            content: rich("<p>仅保留的文本选项</p>", "仅保留的文本选项"),
+        }];
+        // 客户端删除带图选项后仍残留该选项的旧引用：保存草稿应先对账清理，再完整校验通过。
+        draft.resource_refs = vec![QuestionResourceRefApi {
+            node_id: Uuid::now_v7().to_string(),
+            resource_id,
+            content_slot: "option".to_owned(),
+            option_id: Some(deleted_option_id),
+        }];
+
+        // 其他读库场景继续使用 validate_draft_shape，仍应拒绝未对账的悬空选项引用。
+        let create_identity = draft_identity(None).unwrap();
+        assert_eq!(
+            validate_draft_shape(&draft, &create_identity)
+                .expect_err("direct validate_draft_shape must still reject dangling option ref")
+                .code,
+            "VALIDATION_ERROR"
+        );
+
+        let saved = save_question_draft(pool, &draft).await.unwrap();
+        assert!(saved.payload.resource_refs.is_empty());
+        let reloaded = get_question_draft(pool, None).await.unwrap().unwrap();
+        assert!(reloaded.payload.resource_refs.is_empty());
+
+        database.close().await;
+        drop(database);
+        remove_test_root(&root).await;
     }
 }

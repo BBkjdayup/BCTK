@@ -1,4 +1,3 @@
-import { paperLayoutSourceSignature } from '../utils/paperSourceSignature'
 import { defineStore } from 'pinia'
 import { computed, ref, watch, onScopeDispose } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -36,11 +35,12 @@ function sortablePosition(item: PaperItem) {
  * paper numbering identical.
  */
 export function normalizePaperItems(items: readonly PaperItem[]): PaperItem[] {
+  const unknownTypeRank = Math.max(QUESTION_TYPES.length, questionTypeOrder.size)
   return items
     .map((item, originalIndex) => ({ item, originalIndex }))
     .sort((left, right) => {
-      const typeDifference = (questionTypeOrder.get(left.item.snapshot.type) ?? QUESTION_TYPES.length)
-        - (questionTypeOrder.get(right.item.snapshot.type) ?? QUESTION_TYPES.length)
+      const typeDifference = (questionTypeOrder.get(left.item.snapshot.type) ?? unknownTypeRank)
+        - (questionTypeOrder.get(right.item.snapshot.type) ?? unknownTypeRank)
       if (typeDifference !== 0) return typeDifference
       return sortablePosition(left.item) - sortablePosition(right.item) || left.originalIndex - right.originalIndex
     })
@@ -165,6 +165,8 @@ function emptyPaper(): Paper {
 
 export const usePaperStore = defineStore('paper', () => {
   const current = ref<Paper>(emptyPaper())
+  // 仅在切换、重置或恢复为另一份试卷时递增；同卷另存/导出 fork 换 ID 不递增，避免中断排版预览会话。
+  const sessionSequence = ref(0)
   const papers = ref<PaperSummary[]>([])
   const historyTotal = ref(0)
   const saving = ref(false)
@@ -184,6 +186,7 @@ export const usePaperStore = defineStore('paper', () => {
   let promptOpen = false
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined
   let recoveryInterval: ReturnType<typeof setInterval> | undefined
+  let historyLoadSequence = 0
 
   function queueRecovery<T>(work: () => Promise<T>): Promise<T> {
     const task = recoveryQueue.then(work)
@@ -194,7 +197,15 @@ export const usePaperStore = defineStore('paper', () => {
   async function checkpoint() {
     if (!recoveryReady.value || pendingRecovery.value) return
     await queueRecovery(async () => {
-      if (!isDirty.value || transitioning.value) return
+      if (transitioning.value || pendingRecovery.value) return
+      if (!isDirty.value) {
+        try { await clearOwnedRecovery() }
+        catch (reason) {
+          recoveryError.value = errorMessage(reason, '已撤销的试卷草稿清理失败，将在下次自动保存时重试')
+          throw reason
+        }
+        return
+      }
       const signature = paperEditableSignature(current.value)
       if (signature === checkpointSignature) return
       try {
@@ -211,12 +222,16 @@ export const usePaperStore = defineStore('paper', () => {
   }
 
   async function clearRecovery() {
-    await queueRecovery(async () => {
-      if (recoveryRevision) await backend.clearPaperRecovery(recoveryRevision)
-      recoveryRevision = null
-      checkpointSignature = ''
-      recoverySavedAt.value = null
-    })
+    await queueRecovery(clearOwnedRecovery)
+  }
+
+  async function clearOwnedRecovery() {
+    if (!recoveryRevision) return
+    await backend.clearPaperRecovery(recoveryRevision)
+    recoveryRevision = null
+    checkpointSignature = ''
+    recoverySavedAt.value = null
+    recoveryError.value = null
   }
 
   async function initializeRecovery() {
@@ -239,28 +254,16 @@ export const usePaperStore = defineStore('paper', () => {
       if (!(await confirmLeave('恢复上次试卷'))) return false
       // Recover as a fresh draft: the original history row may have been edited
       // or deleted since the crash. Never overwrite it with an old row version.
-      const recovered = normalizePaper(clonePlain(record.paper))
-      const oldSignature = paperLayoutSourceSignature(recovered)
-      const itemIds = new Map(recovered.items.map((item) => [item.id, crypto.randomUUID()]))
-      recovered.id = crypto.randomUUID()
-      recovered.items = recovered.items.map((item) => ({ ...item, id: itemIds.get(item.id)! }))
-      if (recovered.layout) {
-        const pending: unknown[] = [recovered.layout.data]
-        while (pending.length) {
-          const node = pending.pop()
-          if (!node || typeof node !== 'object') continue
-          const record = node as Record<string, unknown>
-          if (typeof record.paperItemId === 'string' && itemIds.has(record.paperItemId)) record.paperItemId = itemIds.get(record.paperItemId)!
-          pending.push(...Object.values(record))
-        }
-        if (recovered.layout.sourceSignature === oldSignature) recovered.layout.sourceSignature = paperLayoutSourceSignature(recovered)
-      }
+      const normalized = normalizePaper(record.paper)
+      const itemIds = new Map(normalized.items.map((item) => [item.id, crypto.randomUUID()]))
+      const recovered = reidentifyPaper(normalized, crypto.randomUUID(), itemIds)
       recovered.status = 'draft'
       recovered.rowVersion = 0
       recovered.savedAt = null
       recovered.lastSavedAt = null
       recovered.createdAt = Date.now()
       current.value = recovered
+      sessionSequence.value += 1
       savedSignature.value = ''
       recoveryRevision = record.revision
       pendingRecovery.value = null
@@ -273,20 +276,28 @@ export const usePaperStore = defineStore('paper', () => {
 
   async function discardPendingRecovery() {
     const record = pendingRecovery.value
-    if (!record) return
+    if (!record || transitioning.value) return
+    transitioning.value = true
+    let discarded = false
     try {
-      await ElMessageBox.confirm('确定丢弃上次未保存的试卷草稿吗？', '丢弃恢复草稿', {
-        type: 'warning', confirmButtonText: '丢弃草稿', cancelButtonText: '取消',
-      })
-    } catch { return }
-    await queueRecovery(() => backend.clearPaperRecovery(record.revision))
-    pendingRecovery.value = null
-    await checkpoint()
+      try {
+        await ElMessageBox.confirm('确定丢弃上次未保存的试卷草稿吗？', '丢弃恢复草稿', {
+          type: 'warning', confirmButtonText: '丢弃草稿', cancelButtonText: '取消',
+        })
+      } catch { return }
+      await queueRecovery(() => backend.clearPaperRecovery(record.revision))
+      pendingRecovery.value = null
+      discarded = true
+    } finally {
+      transitioning.value = false
+    }
+    if (discarded) await checkpoint().catch(() => undefined)
   }
 
   watch(() => paperEditableSignature(current.value), () => {
     clearTimeout(recoveryTimer)
-    recoveryTimer = setTimeout(() => { void checkpoint().catch(() => undefined) }, 1000)
+    if (isDirty.value) recoveryTimer = setTimeout(() => { void checkpoint().catch(() => undefined) }, 1000)
+    else void checkpoint().catch(() => undefined)
   })
   onScopeDispose(() => {
     clearTimeout(recoveryTimer)
@@ -338,6 +349,7 @@ export const usePaperStore = defineStore('paper', () => {
       await clearRecovery()
       if (signature !== paperEditableSignature(current.value)) return null
       current.value = next
+      sessionSequence.value += 1
       savedSignature.value = paperEditableSignature(next)
       return next
     } finally {
@@ -472,6 +484,18 @@ export const usePaperStore = defineStore('paper', () => {
     }
   }
 
+  async function syncExternallySavedPaper(saved: Paper) {
+    const normalized = normalizePaper(saved)
+    if (current.value.id !== normalized.id) return
+    if (isDirty.value) {
+      current.value = mergeSavedPaperMetadata(current.value, normalized)
+    } else {
+      current.value = normalized
+    }
+    savedSignature.value = paperEditableSignature(normalized)
+    if (!isDirty.value) await clearRecovery()
+  }
+
   async function loadPaper(id: string) {
     error.value = null
     return replaceCurrent(() => readStored(id))
@@ -486,36 +510,50 @@ export const usePaperStore = defineStore('paper', () => {
   async function loadPapers(filters: PaperFilters = {
     keyword: '', status: 'all', page: 1, pageSize: 500,
   }) {
+    const sequence = ++historyLoadSequence
     historyLoading.value = true
     error.value = null
     try {
       const result = await backend.listPapers(filters)
-      papers.value = result.items
-      historyTotal.value = result.total
+      if (sequence === historyLoadSequence) {
+        papers.value = result.items
+        historyTotal.value = result.total
+      }
       return result
     } catch (reason) {
-      error.value = errorMessage(reason, '加载试卷列表失败')
+      if (sequence === historyLoadSequence) {
+        error.value = errorMessage(reason, '加载试卷列表失败')
+      }
       throw reason
     } finally {
-      historyLoading.value = false
+      if (sequence === historyLoadSequence) {
+        historyLoading.value = false
+      }
     }
   }
 
   async function loadAllPapers(filters: PaperFilters = {
     keyword: '', status: 'all', page: 1, pageSize: PAPER_HISTORY_PAGE_SIZE,
   }) {
+    const sequence = ++historyLoadSequence
     historyLoading.value = true
     error.value = null
     try {
       const result = await fetchAllPaperSummaries(backend.listPapers, filters)
-      papers.value = result
-      historyTotal.value = result.length
+      if (sequence === historyLoadSequence) {
+        papers.value = result
+        historyTotal.value = result.length
+      }
       return result
     } catch (reason) {
-      error.value = errorMessage(reason, '加载完整试卷列表失败')
+      if (sequence === historyLoadSequence) {
+        error.value = errorMessage(reason, '加载完整试卷列表失败')
+      }
       throw reason
     } finally {
-      historyLoading.value = false
+      if (sequence === historyLoadSequence) {
+        historyLoading.value = false
+      }
     }
   }
 
@@ -551,6 +589,7 @@ export const usePaperStore = defineStore('paper', () => {
 
   return {
     current,
+    sessionSequence,
     papers,
     historyTotal,
     saving,
@@ -576,6 +615,7 @@ export const usePaperStore = defineStore('paper', () => {
     clear,
     newPaper,
     save,
+    syncExternallySavedPaper,
     loadPaper,
     readStored,
     loadPapers,

@@ -149,7 +149,10 @@ export const useMiniProgramCloudStore = defineStore('miniProgramCloud', () => {
     return result
   }
   async function login(account: string, password: string, register = false) {
-    user.value = await miniCloud.login(account.trim(), password, register)
+    const generation = ++accountGeneration
+    const loggedIn = await miniCloud.login(account.trim(), password, register)
+    if (generation !== accountGeneration) return
+    user.value = loggedIn
     reset(); await refresh()
   }
   async function logout() {
@@ -187,6 +190,7 @@ export const useMiniProgramCloudStore = defineStore('miniProgramCloud', () => {
         miniProgramPaper(paper, useAppStore().questionTypes, undefined, true)
         const { prepareMedia } = await import('../utils/miniProgramMedia')
         const media = await prepareMedia(paper, {
+          questionTypes: useAppStore().questionTypes,
           getImage: backend.getManagedImage,
           upload: image => { ensureAccount(); return miniCloud.request('POST', '/assets', image) },
           cache: mediaCache,

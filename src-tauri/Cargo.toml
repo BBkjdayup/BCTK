@@ -1,6 +1,6 @@
 [package]
 name = "zhitiku-desktop"
-version = "0.1.107"
+version = "0.1.113"
 description = "TK试题题库 Windows 离线题库管理软件"
 authors = ["Zhitiku"]
 license = "MIT"
@@ -19,6 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3.27"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
@@ -33,7 +34,7 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v7", "serde"] }
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-calamine = { version = "0.36.1", default-features = false }
+calamine = { version = "0.38.0", default-features = false }
 cfb = "0.14"
 scraper = { version = "0.27", default-features = false }
 ego-tree = "0.11"

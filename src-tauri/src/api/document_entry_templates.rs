@@ -1,8 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use sqlx::{FromRow, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+use crate::infra::now_millis_i64 as now_millis;
 
 use super::models::{
     CommandError, CommandResult, DocumentEntryTemplateApi, DocumentEntryTemplateConfigApi,
@@ -109,20 +109,23 @@ pub(crate) async fn save(
     let is_default =
         request.set_as_default || existing.as_ref().is_some_and(|row| row.is_default != 0);
 
+    let updated_at = now.max(created_at);
+
     sqlx::query(
         "INSERT INTO document_entry_templates \
              (id, name, config_json, is_builtin, is_default, created_at_ms, updated_at_ms) \
          VALUES (?, ?, ?, 0, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET \
              name = excluded.name, config_json = excluded.config_json, \
-             is_default = excluded.is_default, updated_at_ms = excluded.updated_at_ms",
+             is_default = excluded.is_default, \
+             updated_at_ms = MAX(created_at_ms, excluded.updated_at_ms)",
     )
     .bind(&id)
     .bind(&name)
     .bind(config_json)
     .bind(i64::from(is_default))
     .bind(created_at)
-    .bind(now)
+    .bind(updated_at)
     .execute(&mut *transaction)
     .await
     .map_err(CommandError::database)?;
@@ -151,7 +154,8 @@ pub(crate) async fn set_default(
         .await
         .map_err(CommandError::database)?;
     sqlx::query(
-        "UPDATE document_entry_templates SET is_default = 1, updated_at_ms = ? WHERE id = ?",
+        "UPDATE document_entry_templates \
+         SET is_default = 1, updated_at_ms = MAX(created_at_ms, ?) WHERE id = ?",
     )
     .bind(now_millis())
     .bind(id)
@@ -184,7 +188,8 @@ pub(crate) async fn delete(pool: &SqlitePool, id: &str) -> CommandResult<()> {
             .await
             .map_err(CommandError::database)?;
         sqlx::query(
-            "UPDATE document_entry_templates SET is_default = 1, updated_at_ms = ? WHERE id = ?",
+            "UPDATE document_entry_templates \
+             SET is_default = 1, updated_at_ms = MAX(created_at_ms, ?) WHERE id = ?",
         )
         .bind(now_millis())
         .bind(DEFAULT_DOCUMENT_ENTRY_TEMPLATE_ID)
@@ -326,32 +331,23 @@ pub(crate) fn validate_template_id(id: &str) -> CommandResult<()> {
 }
 
 fn canonical_custom_id(id: &str) -> CommandResult<&str> {
-    let parsed = Uuid::parse_str(id).map_err(|_| CommandError::validation("录题模板 ID 无效。"))?;
-    if parsed.to_string() != id {
+    if crate::infra::parse_strict_canonical_uuid(id).is_some() {
+        return Ok(id);
+    }
+    if Uuid::parse_str(id).is_ok() {
         return Err(CommandError::validation("录题模板 ID 必须使用规范 UUID。"));
     }
-    Ok(id)
+    Err(CommandError::validation("录题模板 ID 无效。"))
 }
 
 fn corrupted(message: impl Into<String>) -> CommandError {
     CommandError::new("DATABASE_CORRUPTED", message)
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::models::DocumentEntryOptionStyleApi;
-    use crate::db::Database;
-    use std::fs;
 
     fn config() -> DocumentEntryTemplateConfigApi {
         DocumentEntryTemplateConfigApi {
@@ -411,7 +407,7 @@ mod tests {
             "zhitiku-document-entry-template-{}",
             Uuid::now_v7().simple()
         ));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let initial = list(database.pool()).await.unwrap();
         assert_eq!(initial.len(), 1);
         assert!(initial[0].is_built_in);
@@ -444,15 +440,75 @@ mod tests {
 
         database.close().await;
         drop(database);
-        for attempt in 0..20 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 19 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => panic!("failed to clean template test directory: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn clock_rollback_preserves_monotonic_timestamps_on_save_set_default_and_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-document-entry-template-clock-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let pool = database.pool();
+
+        let mut custom_config = config();
+        custom_config.type_marker = "【题型】".to_owned();
+        custom_config.stem_marker = "【题目】".to_owned();
+        custom_config.answer_marker = "【答案】".to_owned();
+        custom_config.explanation_marker = "【解析】".to_owned();
+        let created = save(
+            pool,
+            &SaveDocumentEntryTemplateRequestApi {
+                id: None,
+                name: "时钟回拨模板".to_owned(),
+                config: custom_config.clone(),
+                set_as_default: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 将创建时间推进到未来以模拟系统时钟回拨
+        let future_ts = now_millis().saturating_add(3_600_000);
+        sqlx::query(
+            "UPDATE document_entry_templates SET created_at_ms = ?, updated_at_ms = ? WHERE id IN (?, ?)",
+        )
+        .bind(future_ts)
+        .bind(future_ts)
+        .bind(&created.id)
+        .bind(DEFAULT_DOCUMENT_ENTRY_TEMPLATE_ID)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let updated = save(
+            pool,
+            &SaveDocumentEntryTemplateRequestApi {
+                id: Some(created.id.clone()),
+                name: "时钟回拨模板-已修改".to_owned(),
+                config: custom_config,
+                set_as_default: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.created_at, future_ts);
+        assert!(updated.updated_at >= updated.created_at);
+
+        let defaulted = set_default(pool, &created.id).await.unwrap();
+        assert!(defaulted.is_default);
+        assert!(defaulted.updated_at >= defaulted.created_at);
+
+        delete(pool, &created.id).await.unwrap();
+        let remaining = list(pool).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, DEFAULT_DOCUMENT_ENTRY_TEMPLATE_ID);
+        assert!(remaining[0].is_default);
+        assert!(remaining[0].updated_at >= remaining[0].created_at);
+
+        database.close().await;
+        drop(database);
+        crate::db::remove_test_root(&root).await;
     }
 }

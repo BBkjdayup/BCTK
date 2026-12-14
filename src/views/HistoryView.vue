@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowLeft, Delete, DocumentChecked, Plus, Search } from '@element-plus/icons-vue'
+import { ArrowLeft, Delete, DocumentChecked, EditPen, Files, Plus, Search } from '@element-plus/icons-vue'
 import PageHeader from '../components/PageHeader.vue'
 import PaperExportDialog from '../components/PaperExportDialog.vue'
 import QuestionStemSummary from '../components/QuestionStemSummary.vue'
@@ -11,6 +11,7 @@ import { useAppStore } from '../stores/app'
 import { backend } from '../services/backend'
 import { errorMessage } from '../services/errors'
 import { type Paper, type PaperItem, type PaperSummary } from '../types/domain'
+import { formatDate, formatDateTime } from '../utils/formatters'
 import { questionTypeLabel } from '../utils/questionTypes'
 
 const router = useRouter()
@@ -82,28 +83,23 @@ onMounted(async () => {
   }
 })
 
-function formatDate(value: number) {
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(value)
-}
-
-function formatDateTime(value: number) {
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-    hour12: false,
-  }).format(value)
-}
-
 function compositionLabel(value: Paper['compositionMode']) {
   return value === 'automatic' ? '自动组卷' : '手动组卷'
 }
 
+let detailRequest = 0
+function closeDetail() {
+  detailRequest++
+  selectedPaper.value = null
+}
+onBeforeUnmount(closeDetail)
 async function openPaper(paper: PaperSummary) {
+  const request = ++detailRequest
   try {
-    selectedPaper.value = await paperStore.readStored(paper.id)
+    const detail = await paperStore.readStored(paper.id)
+    if (request === detailRequest) selectedPaper.value = detail
   } catch (reason) {
-    ElMessage.error(errorMessage(reason, '读取试卷详情失败'))
+    if (request === detailRequest) ElMessage.error(errorMessage(reason, '读取试卷详情失败'))
   }
 }
 
@@ -128,7 +124,12 @@ async function reEdit(paper: PaperSummary | Paper) {
   }
 }
 
+const deletingPaper = ref(false)
+let confirmingDelete = false
+
 async function deletePaper(paper: PaperSummary | Paper) {
+  if (deletingPaper.value || bulkDeleting.value || confirmingDelete) return
+  confirmingDelete = true
   try {
     await ElMessageBox.confirm(
       `当前数据库结构没有试卷回收站，删除后不能恢复。确定永久删除“${paper.title}”吗？题库原题不会被删除。`,
@@ -137,14 +138,20 @@ async function deletePaper(paper: PaperSummary | Paper) {
     )
   } catch {
     return
+  } finally {
+    confirmingDelete = false
   }
+  if (deletingPaper.value || bulkDeleting.value) return
+  deletingPaper.value = true
   try {
     await paperStore.deleteStored(paper.id, paper.rowVersion)
-    selectedPaper.value = null
+    closeDetail()
     selectedPapers.value = selectedPapers.value.filter((item) => item.id !== paper.id)
     ElMessage.success('试卷及其题目快照已永久删除')
   } catch (reason) {
     ElMessage.error(errorMessage(reason, '删除试卷失败'))
+  } finally {
+    deletingPaper.value = false
   }
 }
 
@@ -153,8 +160,9 @@ function updatePaperSelection(rows: PaperSummary[]) {
 }
 
 async function deleteSelectedPapers() {
-  if (!selectedPapers.value.length || bulkDeleting.value) return
+  if (!selectedPapers.value.length || bulkDeleting.value || deletingPaper.value || confirmingDelete) return
   const targets = [...selectedPapers.value]
+  confirmingDelete = true
   try {
     await ElMessageBox.confirm(
       `确定永久删除选中的 ${targets.length} 份试卷吗？题库原题不会被删除，此操作无法恢复。`,
@@ -163,7 +171,10 @@ async function deleteSelectedPapers() {
     )
   } catch {
     return
+  } finally {
+    confirmingDelete = false
   }
+  if (bulkDeleting.value || deletingPaper.value) return
 
   bulkDeleting.value = true
   try {
@@ -186,7 +197,8 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
     status: 'saved',
     items: normalizePaperItems(paper.items),
   })
-  selectedPaper.value = saved
+  if (selectedPaper.value?.id === paper.id) selectedPaper.value = saved
+  await paperStore.syncExternallySavedPaper(saved)
   await paperStore.loadAllPapers()
   return saved
 }
@@ -198,25 +210,28 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
       <div class="sidebar-title">历史试卷</div>
       <nav class="sidebar-menu">
         <button
+          type="button"
           class="sidebar-menu__item"
           :class="{ 'is-active': activeSection === 'all' }"
-          @click="activeSection = 'all'; selectedPaper = null"
+          @click="activeSection = 'all'; closeDetail()"
         >
-          <span class="nav-icon" />全部试卷
+          <el-icon><Files /></el-icon><span>全部试卷</span>
         </button>
         <button
+          type="button"
           class="sidebar-menu__item"
           :class="{ 'is-active': activeSection === 'saved' }"
-          @click="activeSection = 'saved'; selectedPaper = null"
+          @click="activeSection = 'saved'; closeDetail()"
         >
-          <span class="nav-icon" />已保存试卷
+          <el-icon><DocumentChecked /></el-icon><span>已保存试卷</span>
         </button>
         <button
+          type="button"
           class="sidebar-menu__item"
           :class="{ 'is-active': activeSection === 'draft' }"
-          @click="activeSection = 'draft'; selectedPaper = null"
+          @click="activeSection = 'draft'; closeDetail()"
         >
-          <span class="nav-icon" />试卷草稿
+          <el-icon><EditPen /></el-icon><span>试卷草稿</span>
         </button>
       </nav>
       <div class="sidebar-note">
@@ -238,16 +253,6 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
         <div class="filter-actions">
           <span class="filter-total">共 {{ filteredPapers.length }} 份试卷</span>
           <el-button type="primary" :icon="Plus" @click="startPaper">开始组卷</el-button>
-          <el-button
-            type="danger"
-            plain
-            :icon="Delete"
-            :disabled="!selectedPapers.length"
-            :loading="bulkDeleting"
-            @click="deleteSelectedPapers"
-          >
-            批量删除{{ selectedPapers.length ? `（${selectedPapers.length}）` : '' }}
-          </el-button>
         </div>
       </div>
 
@@ -262,9 +267,12 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
           @row-dblclick="openPaper"
         >
           <el-table-column type="selection" width="48" />
-          <el-table-column label="预览" width="72">
-            <template #default>
-              <div class="paper-thumb"><i v-for="line in 5" :key="line" /></div>
+          <el-table-column label="标识" width="76">
+            <template #default="{ row }">
+              <div class="paper-badge" :class="row.status === 'saved' ? 'is-saved' : 'is-draft'">
+                <el-icon><DocumentChecked v-if="row.status === 'saved'" /><EditPen v-else /></el-icon>
+                <span class="tabular-nums">{{ row.questionCount }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="试卷名称" min-width="320">
@@ -297,7 +305,12 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
             </template>
           </el-table-column>
           <template #empty>
-            <div class="history-empty">没有符合当前条件的历史试卷</div>
+            <div class="tk-empty-state">
+              <div class="tk-empty-state__icon"><el-icon><Files /></el-icon></div>
+              <strong>没有符合当前条件的历史试卷</strong>
+              <p>完成选题并保存试卷后，系统会自动留存题目快照，随时可重新编辑或导出 Word。</p>
+              <el-button type="primary" :icon="Plus" @click="startPaper">立即开始组卷</el-button>
+            </div>
           </template>
         </el-table>
         <div class="table-footer">
@@ -305,6 +318,19 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
           <el-pagination v-model:current-page="currentPage" background layout="prev, pager, next" :page-size="pageSize" :total="filteredPapers.length" />
         </div>
       </div>
+
+      <Transition name="dock-slide">
+        <div v-if="selectedPapers.length" class="floating-dock" role="region" aria-label="批量操作">
+          <span class="floating-dock__count">已选 <strong>{{ selectedPapers.length }}</strong> 份试卷</span>
+          <span class="floating-dock__divider" />
+          <button type="button" class="floating-dock__btn floating-dock__btn--danger" :disabled="bulkDeleting" @click="deleteSelectedPapers">
+            <el-icon><Delete /></el-icon>批量删除
+          </button>
+          <button type="button" class="floating-dock__btn floating-dock__btn--ghost" @click="clearPaperSelection">
+            取消选择
+          </button>
+        </div>
+      </Transition>
     </section>
 
     <section v-else class="page-main detail-page">
@@ -359,7 +385,7 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
             <div><dt>创建时间</dt><dd>{{ formatDateTime(selectedPaper.createdAt) }}</dd></div>
             <div><dt>最近保存</dt><dd>{{ selectedPaper.lastSavedAt ? formatDateTime(selectedPaper.lastSavedAt) : '尚未保存' }}</dd></div>
           </dl>
-          <el-button class="back-button" :icon="ArrowLeft" @click="selectedPaper = null">返回试卷列表</el-button>
+          <el-button class="back-button" :icon="ArrowLeft" @click="closeDetail()">返回试卷列表</el-button>
         </aside>
       </div>
     </section>
@@ -378,26 +404,19 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
   padding-top: 2px;
 }
 
-.nav-icon {
-  width: 18px;
-  height: 18px;
-  border: 1.5px solid #94a3b8;
-  border-radius: 5px;
-}
-
-.sidebar-menu__item.is-active .nav-icon {
-  border-color: #3b82f6;
+.history-sidebar .sidebar-menu__item .el-icon {
+  font-size: 16px;
 }
 
 .sidebar-note {
-  margin: 22px 14px;
-  padding: 13px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fff;
-  color: #526176;
-  font-size: 11px;
-  line-height: 1.75;
+  margin: 18px 12px;
+  padding: 13px 14px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  line-height: 1.7;
 }
 
 .history-page,
@@ -408,15 +427,15 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
 
 .breadcrumb {
   margin-bottom: 8px;
-  color: #94a3b8;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .filter-bar {
   margin-bottom: 12px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   display: grid;
-  grid-template-columns: minmax(260px, 1.2fr) 150px 190px 1fr;
+  grid-template-columns: minmax(220px, 1.3fr) 150px 150px auto;
   align-items: center;
   gap: 10px;
 }
@@ -426,147 +445,171 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .filter-total {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .history-table {
   min-height: 430px;
   flex: 1;
   display: grid;
-  grid-template-rows: minmax(360px, 1fr) 50px;
+  grid-template-rows: minmax(360px, 1fr) 52px;
   overflow: hidden;
 }
 
-.paper-thumb {
-  width: 38px;
-  height: 50px;
-  padding: 9px 6px;
+.paper-badge {
+  position: relative;
+  width: 42px;
+  height: 46px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  border: 1px solid #cbd5e1;
-  border-radius: 3px;
-  background: #fff;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: 10px;
+  font-size: 16px;
 }
 
-.paper-thumb i {
-  height: 3px;
-  display: block;
-  background: #dbe3ed;
+.paper-badge.is-saved {
+  border: 1px solid var(--tk-brand-200);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+}
+
+.paper-badge.is-draft {
+  border: 1px solid var(--tk-warning-border);
+  background: var(--tk-warning-soft);
+  color: var(--tk-warning);
+}
+
+.paper-badge span {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .paper-title {
-  margin: 0 0 7px;
+  margin: 0 0 6px;
   padding: 0;
   border: 0;
   background: none;
-  color: #18233a;
-  font-size: 13px;
-  font-weight: 700;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
+  font-weight: 600;
   text-align: left;
+  transition: color var(--tk-dur-fast) ease;
 }
 
 .paper-title:hover {
-  color: var(--blue-600);
+  color: var(--tk-brand-600);
 }
 
 .table-footer {
-  padding: 0 14px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-top: 1px solid #edf1f5;
-  color: #64748b;
-  font-size: 11px;
+  border-top: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .snapshot-banner {
-  margin-bottom: 12px;
-  padding: 9px 13px;
-  border: 1px solid #ddd6fe;
-  border-radius: 7px;
-  background: #f5f3ff;
-  color: #6d28d9;
-  font-size: 11px;
+  margin-bottom: 14px;
+  padding: 11px 14px;
+  border: 1px solid var(--tk-violet-border);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-violet-soft);
+  color: var(--tk-violet);
+  font-size: var(--tk-text-sm);
 }
 
 .snapshot-banner span {
   margin-right: 8px;
+  font-weight: 700;
 }
 
 .detail-grid {
   min-height: 0;
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
+  grid-template-columns: minmax(0, 1fr) 290px;
   gap: 14px;
 }
 
 .question-panel {
   min-height: 500px;
-  padding: 18px;
+  padding: 18px 20px;
   overflow: auto;
 }
 
 .question-panel__top {
-  margin-bottom: 15px;
+  margin-bottom: 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .question-group h3 {
-  margin: 17px 0 10px;
-  color: #172033;
-  font-size: 13px;
+  margin: 18px 0 10px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
 }
 
 .snapshot-question {
   margin-bottom: 8px;
-  padding: 11px 12px;
+  padding: 12px 14px;
   display: flex;
-  gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fff;
+  gap: 12px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-sidebar);
 }
 
 .question-number {
-  width: 22px;
-  height: 22px;
-  flex: 0 0 22px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #64748b;
-  font-size: 10px;
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .snapshot-question__stem {
-  margin: 1px 0 7px;
-  color: #1f2937;
-  font-size: 12px;
+  margin: 1px 0 8px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .snapshot-question .el-tag + .el-tag {
-  margin-left: 5px;
+  margin-left: 6px;
 }
 
 .paper-info {
   align-self: stretch;
-  padding: 18px;
+  padding: 20px;
 }
 
 .paper-info h3 {
   margin: 0 0 14px;
-  font-size: 14px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-md);
 }
 
 .paper-info dl {
@@ -578,18 +621,19 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  border-bottom: 1px solid #edf1f5;
-  font-size: 11px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  font-size: var(--tk-text-sm);
 }
 
 .paper-info dt {
-  color: #64748b;
+  color: var(--tk-ink-muted);
 }
 
 .paper-info dd {
   margin: 0;
-  color: #111827;
+  color: var(--tk-ink-primary);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
@@ -600,13 +644,13 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
 
 .history-empty {
   padding: 70px 0;
-  color: #94a3b8;
+  color: var(--tk-ink-muted);
   text-align: center;
 }
 
 @media (max-width: 1280px) {
   .filter-bar {
-    grid-template-columns: minmax(220px, 1fr) 140px 170px;
+    grid-template-columns: minmax(160px, 1fr) 132px 132px auto;
   }
 
   .filter-total {
@@ -614,7 +658,7 @@ async function prepareSelectedPaperForExport(): Promise<Paper> {
   }
 
   .detail-grid {
-    grid-template-columns: minmax(0, 1fr) 245px;
+    grid-template-columns: minmax(0, 1fr) 250px;
   }
 }
 </style>

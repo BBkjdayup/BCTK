@@ -1,6 +1,7 @@
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import SupportContactDialog from './SupportContactDialog.vue'
+import { parseSupportContact } from '../services/supportContact'
 
 const request = vi.hoisted(() => vi.fn())
 vi.mock('../services/miniProgramCloud', () => ({ miniCloud: { request } }))
@@ -38,4 +39,19 @@ it('rejects remote image URLs and keeps a usable bundled contact if the service 
   expect(view.text()).toContain('Ai_chatgpt_01')
   expect(view.text()).toContain('暂时无法更新联系方式')
   expect(view.get('img').attributes('src')).not.toContain('untrusted.example')
+})
+
+it('aligns display_name and service_hours Unicode code point limits and control-char checks with cloud rules', () => {
+  // 40 个非 BMP emoji 码点数为 40（UTF-16 长度为 80），与云端 chars().count() <= 40 一致应放行
+  const emojiName40 = '😀'.repeat(40)
+  const emojiHours80 = '⏰'.repeat(80)
+  expect(parseSupportContact({ ...remote, display_name: emojiName40, service_hours: emojiHours80 })).toMatchObject({
+    display_name: emojiName40,
+    service_hours: emojiHours80,
+  })
+  // 超过云端 40 / 80 码点上限或含控制字符必须拒绝
+  expect(() => parseSupportContact({ ...remote, display_name: 'a'.repeat(41) })).toThrow('客服信息格式无效')
+  expect(() => parseSupportContact({ ...remote, service_hours: 'a'.repeat(81) })).toThrow('客服信息格式无效')
+  expect(() => parseSupportContact({ ...remote, display_name: '客服\t名称' })).toThrow('客服信息格式无效')
+  expect(() => parseSupportContact({ ...remote, service_hours: '周一\n周二' })).toThrow('客服信息格式无效')
 })

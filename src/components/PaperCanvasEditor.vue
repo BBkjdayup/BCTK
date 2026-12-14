@@ -13,6 +13,7 @@ import {
   Search,
 } from '@element-plus/icons-vue'
 import Editor, {
+  EDITOR_CLIPBOARD,
   ElementType,
   EditorMode,
   EditorZone,
@@ -28,8 +29,8 @@ import Editor, {
   type IEditorResult,
   type IRangeStyle,
 } from '@hufe921/canvas-editor'
-import { backend } from '../services/backend'
 import { errorMessage } from '../services/errors'
+import { loadManagedImage } from '../services/managedImageCache'
 import {
   type Paper,
   type PaperLayout,
@@ -45,10 +46,13 @@ import {
   PAPER_FORMULA_RENDER_SCALE_VERSION,
   createPaperCanvasData,
   createPaperCanvasOptions,
+  htmlToSanitizedCanvasElementsWithReport,
+  isImageOnlyWrapperHtml,
   isPaperCanvasFormulaReference,
   normalizeCanvasLatex,
   paperManagedImageResourceIds,
   paperLayoutSourceSignature,
+  withCanvasFooterSpacing,
   type PaperCanvasFormulaChange,
   type PaperCanvasFormulaReference,
   type PaperCanvasImageSource,
@@ -58,6 +62,7 @@ const props = defineProps<{
   paper: Paper
   templatePreview?: TemplateLayoutPreview | null
   questionTypes?: readonly QuestionTypeDefinition[]
+  applyFormulaChange?: (change: PaperCanvasFormulaChange) => boolean
 }>()
 const layout = defineModel<PaperLayout | null | undefined>({ required: true })
 const emit = defineEmits<{
@@ -68,6 +73,7 @@ const emit = defineEmits<{
 
 const container = ref<HTMLDivElement | null>(null)
 const scrollContainer = ref<HTMLDivElement | null>(null)
+const toolbarRef = ref<HTMLElement | null>(null)
 const imageInput = ref<HTMLInputElement | null>(null)
 const ready = ref(false)
 const initializing = ref(true)
@@ -111,6 +117,7 @@ let fitFrame = 0
 let workspaceResizeObserver: ResizeObserver | null = null
 let imageLoadGeneration = 0
 let componentDestroyed = false
+let columnOverride: IEditorOption['column'] | null | undefined = undefined
 const managedImageSources = new Map<string, PaperCanvasImageSource>()
 
 const LARGE_PAPER_QUESTION_COUNT = 100
@@ -277,7 +284,11 @@ function saveFormulaEdit() {
     ElMessage.error('没有在当前排版中找到该公式，请重新生成排版后重试。')
     return
   }
-  emit('formulaChange', { reference, latex })
+  const change: PaperCanvasFormulaChange = { reference, latex }
+  if (props.applyFormulaChange && !props.applyFormulaChange(change)) {
+    return
+  }
+  emit('formulaChange', change)
   const options = editor.command.getOptions()
   formulaDialogOpen.value = false
   editingFormulaReference.value = null
@@ -308,6 +319,10 @@ function containsLegacyInlineMath(data: IEditorData): boolean {
 }
 
 function toLayout(result: IEditorResult, sourceSignature = currentSignature.value): PaperLayout {
+  const options = result.options as PaperLayout['options']
+  const resolvedOptions: PaperLayout['options'] = columnOverride !== undefined
+    ? { ...options, column: columnOverride }
+    : options
   return {
     schemaVersion: 1,
     editor: 'canvas-editor',
@@ -316,7 +331,7 @@ function toLayout(result: IEditorResult, sourceSignature = currentSignature.valu
     // canvas-editor's getValue APIs already return detached plain data. Avoid
     // cloning the full document a second time for long papers.
     data: result.data as PaperLayout['data'],
-    options: result.options as PaperLayout['options'],
+    options: resolvedOptions,
     pageSetup: pageSetupOverride.value
       ? {
           widthMm: pageSetupOverride.value.widthMm,
@@ -414,18 +429,36 @@ function withInitialPreviewScale(options: IEditorOption): IEditorOption {
 
 function captureLayout() {
   if (!editor || applyingExternalValue) return
+  const result = editor.command.getValue()
+  const options = withCanvasFooterSpacing(result.options, result.data.footer)
+  if (options !== result.options) {
+    // 更新选项会重置选区，只在页脚首次出现或清空时重排，并恢复正在编辑的位置。
+    const range = { ...editor.command.getRange() }
+    editor.command.executeUpdateOptions(options)
+    if (range.startIndex >= 0) editor.command.executeReplaceRange(range)
+    result.options = options
+  }
   layout.value = toLayout(
-    editor.command.getValue(),
+    result,
     layout.value?.sourceSignature ?? currentSignature.value,
   )
   void refreshMetrics()
   emit('changed')
 }
 
+function flushLayout() {
+  captureLayout()
+}
+
 function templateLockedOptions(base: IEditorOption, stored?: PaperLayout['options']): IEditorOption {
+  const hasStoredColumn = Boolean(stored && Object.prototype.hasOwnProperty.call(stored, 'column'))
+  const resolvedColumn = hasStoredColumn
+    ? ((stored?.column as IEditorOption['column'] | null | undefined) ?? undefined)
+    : base.column
   const merged = {
     ...base,
     ...(stored ?? {}),
+    column: resolvedColumn,
     locale: 'zhCN',
   } as IEditorOption
   if (!props.templatePreview) return merged
@@ -435,7 +468,7 @@ function templateLockedOptions(base: IEditorOption, stored?: PaperLayout['option
     height: base.height,
     margins: base.margins,
     paperDirection: base.paperDirection,
-    column: base.column,
+    column: resolvedColumn,
     header: base.header,
     footer: base.footer,
     pageNumber: base.pageNumber,
@@ -462,6 +495,473 @@ function canvasInitializationDetail(reason: unknown) {
   return `${code}${detail ? ` · ${detail}` : ''}`
 }
 
+function canvasInnerWidth(options: IEditorOption) {
+  const width = Number(options.width ?? DEFAULT_CANVAS_EDITOR_OPTIONS.width ?? 794)
+  const height = Number(options.height ?? DEFAULT_CANVAS_EDITOR_OPTIONS.height ?? 1123)
+  const landscape = options.paperDirection === PaperDirection.HORIZONTAL
+  const pageWidth = landscape ? height : width
+  const margins = options.margins ?? DEFAULT_CANVAS_EDITOR_OPTIONS.margins ?? [72, 72, 72, 72]
+  // 横向模式下 canvas-editor 会旋转 margins 顺序，此时左右边距对应索引 0 与 2
+  const horizontalMargins = landscape
+    ? (margins[0] ?? 72) + (margins[2] ?? 72)
+    : (margins[1] ?? 72) + (margins[3] ?? 72)
+  return Math.max(120, Math.round(pageWidth - horizontalMargins))
+}
+
+function readInternalCanvasClipboard(): { text: string; elementList: IElement[] } | null {
+  try {
+    const raw = window.localStorage.getItem(EDITOR_CLIPBOARD)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { text?: unknown; elementList?: unknown }
+    if (typeof parsed?.text === 'string' && Array.isArray(parsed.elementList)) {
+      return { text: parsed.text, elementList: parsed.elementList as IElement[] }
+    }
+  } catch {
+    // 忽略损坏或受限的本地存储
+  }
+  return null
+}
+
+function clearInternalCanvasClipboard() {
+  try {
+    window.localStorage.removeItem(EDITOR_CLIPBOARD)
+  } catch {
+    // 忽略存储异常
+  }
+}
+
+function normalizeClipboardNewlines(value: string) {
+  return value.replace(/\r\n?/g, '\n')
+}
+
+function isActiveEditorInstance(instance: Editor): boolean {
+  return !componentDestroyed && editor === instance
+}
+
+const EXPORTABLE_CANVAS_IMAGE_DATA_URL = /^data:image\/(?:png|jpe?g);base64,/iu
+
+function notifySkippedCanvasImages(count: number) {
+  if (count <= 0) return
+  ElMessage.warning(
+    `已跳过 ${count} 张无法直接随 Word 导出的网络外链或不受支持格式图片，建议截图或保存本地后粘贴`,
+  )
+}
+
+function hasPendingCanvasImageConversion(elements: readonly IElement[]): boolean {
+  for (const element of elements) {
+    if (
+      element.type === ElementType.IMAGE
+      && !EXPORTABLE_CANVAS_IMAGE_DATA_URL.test(element.value)
+    ) {
+      return true
+    }
+    if (Array.isArray(element.valueList) && hasPendingCanvasImageConversion(element.valueList)) {
+      return true
+    }
+    if (Array.isArray(element.trList)) {
+      for (const row of element.trList) {
+        for (const cell of row.tdList) {
+          if (Array.isArray(cell.value) && hasPendingCanvasImageConversion(cell.value)) {
+            return true
+          }
+        }
+      }
+    }
+    if (
+      element.control
+      && Array.isArray(element.control.value)
+      && hasPendingCanvasImageConversion(element.control.value)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 将粘贴 HTML 中待转码的 WebP/GIF/BMP 或 Blob 图片转为 PNG；外链或转码失败的图片返回 null 以便剥离 */
+async function convertCanvasImageElementToPng(element: IElement): Promise<IElement | null> {
+  if (EXPORTABLE_CANVAS_IMAGE_DATA_URL.test(element.value)) {
+    return element
+  }
+  if (/^https?:\/\//iu.test(element.value)) {
+    return null
+  }
+  return await new Promise<IElement | null>((resolve) => {
+    const image = new Image()
+    image.onload = () => {
+      const converted = normalizeExportableImageDataUrl(element.value, image)
+      if (!EXPORTABLE_CANVAS_IMAGE_DATA_URL.test(converted)) {
+        resolve(null)
+        return
+      }
+      resolve({
+        ...element,
+        value: converted,
+        width: element.width || Math.max(1, image.naturalWidth || 240),
+        height: element.height || Math.max(1, image.naturalHeight || 160),
+      })
+    }
+    image.onerror = () => resolve(null)
+    image.src = element.value
+  })
+}
+
+/** 递归规范化待插入画布的元素树：统一将非 PNG/JPEG 本地图片转码为 PNG，剥离转码失败或外链图并统计跳过张数 */
+async function prepareExportableCanvasElements(
+  elements: readonly IElement[],
+): Promise<{ elements: IElement[]; failedImageCount: number }> {
+  let failedImageCount = 0
+
+  async function visit(list: readonly IElement[]): Promise<IElement[]> {
+    const result: IElement[] = []
+    for (const source of list) {
+      if (source.type === ElementType.IMAGE) {
+        const converted = await convertCanvasImageElementToPng(source)
+        if (!converted) {
+          failedImageCount += 1
+          continue
+        }
+        result.push(converted)
+        continue
+      }
+      const element: IElement = { ...source }
+      if (Array.isArray(element.valueList)) {
+        element.valueList = await visit(element.valueList)
+      }
+      if (Array.isArray(element.trList)) {
+        element.trList = await Promise.all(
+          element.trList.map(async (row) => ({
+            ...row,
+            tdList: await Promise.all(
+              row.tdList.map(async (cell) => ({
+                ...cell,
+                value: await visit(cell.value ?? []),
+              })),
+            ),
+          })),
+        )
+      }
+      if (element.control && Array.isArray(element.control.value)) {
+        element.control = {
+          ...element.control,
+          value: await visit(element.control.value),
+        }
+      }
+      result.push(element)
+    }
+    return result
+  }
+
+  return {
+    elements: await visit(elements),
+    failedImageCount,
+  }
+}
+
+async function insertSanitizedHtmlIntoCanvasAsync(
+  instance: Editor,
+  html: string,
+): Promise<{ inserted: boolean; skippedImageCount: number }> {
+  if (!isActiveEditorInstance(instance)) return { inserted: false, skippedImageCount: 0 }
+  const { elements, skippedImageCount } = htmlToSanitizedCanvasElementsWithReport(
+    html,
+    canvasInnerWidth(instance.command.getOptions()),
+  )
+  if (!isActiveEditorInstance(instance)) return { inserted: false, skippedImageCount: 0 }
+  if (!elements.length) {
+    return { inserted: false, skippedImageCount }
+  }
+  if (!hasPendingCanvasImageConversion(elements)) {
+    instance.command.executeInsertElementList(elements)
+    notifySkippedCanvasImages(skippedImageCount)
+    return { inserted: true, skippedImageCount }
+  }
+  const { elements: prepared, failedImageCount } = await prepareExportableCanvasElements(elements)
+  if (!isActiveEditorInstance(instance)) return { inserted: false, skippedImageCount: 0 }
+  const totalSkipped = skippedImageCount + failedImageCount
+  if (!prepared.length) {
+    return { inserted: false, skippedImageCount: totalSkipped }
+  }
+  instance.command.executeInsertElementList(prepared)
+  notifySkippedCanvasImages(totalSkipped)
+  return { inserted: true, skippedImageCount: totalSkipped }
+}
+
+function normalizeExportableImageDataUrl(
+  dataUrl: string,
+  image: HTMLImageElement,
+): string {
+  // 后端 Word 导出支持 PNG/JPEG；若用户插入或粘贴了 WebP/GIF/BMP，自动通过离屏画布转为 PNG。
+  if (/^data:image\/(?:png|jpe?g);base64,/iu.test(dataUrl)) return dataUrl
+  try {
+    const width = Math.max(1, image.naturalWidth || 240)
+    const height = Math.max(1, image.naturalHeight || 160)
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return dataUrl
+    ctx.drawImage(image, 0, 0, width, height)
+    const pngUrl = canvas.toDataURL('image/png')
+    return /^data:image\/png;base64,/iu.test(pngUrl) ? pngUrl : dataUrl
+  } catch {
+    return dataUrl
+  }
+}
+
+async function insertImageBlobIntoCanvas(instance: Editor, blob: Blob) {
+  if (!isActiveEditorInstance(instance)) return false
+  const rawDataUrl = await new Promise<string>((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => resolve('')
+    reader.readAsDataURL(blob)
+  })
+  if (!isActiveEditorInstance(instance) || !rawDataUrl) return false
+  const prepared = await new Promise<{ value: string; width: number; height: number }>((resolve) => {
+    const image = new Image()
+    image.onload = () => resolve({
+      value: normalizeExportableImageDataUrl(rawDataUrl, image),
+      width: Math.max(1, image.naturalWidth || 240),
+      height: Math.max(1, image.naturalHeight || 160),
+    })
+    image.onerror = () => resolve({ value: rawDataUrl, width: 240, height: 160 })
+    image.src = rawDataUrl
+  })
+  if (!isActiveEditorInstance(instance)) return false
+  instance.command.executeImage(prepared)
+  return true
+}
+
+async function pasteSanitizedFromNavigatorClipboard(
+  instance: Editor,
+  options: { isPlainText?: boolean } = {},
+) {
+  if (typeof navigator === 'undefined' || !isActiveEditorInstance(instance)) return
+  try {
+    // 纯文本粘贴选项：严禁强转富文本，规范化 Windows 裸 \r 后直接插入纯文本；不误清内部剪贴板记录
+    if (options.isPlainText) {
+      let plainText = ''
+      if (typeof navigator.clipboard?.readText === 'function') {
+        plainText = await navigator.clipboard.readText()
+        if (!isActiveEditorInstance(instance)) return
+      } else if (typeof navigator.clipboard?.read === 'function') {
+        const items = await navigator.clipboard.read()
+        if (!isActiveEditorInstance(instance)) return
+        const plainItem = items.find((item) => item.types.includes('text/plain'))
+        if (plainItem) {
+          const plainBlob = await plainItem.getType('text/plain')
+          if (!isActiveEditorInstance(instance)) return
+          plainText = await plainBlob.text()
+          if (!isActiveEditorInstance(instance)) return
+        }
+      }
+      if (!isActiveEditorInstance(instance)) return
+      const normalized = normalizeClipboardNewlines(plainText)
+      if (normalized) {
+        instance.command.executeInsertElementList([{ value: normalized }])
+      }
+      return
+    }
+
+    if (typeof navigator.clipboard?.read !== 'function') return
+    const items = await navigator.clipboard.read()
+    if (!isActiveEditorInstance(instance)) return
+    const hasImageFile = items.some((item) => item.types.some((type) => type.startsWith('image/')))
+
+    // 先从本次读取的 items 中提取 text/plain，避免二次调用 navigator.clipboard.readText() 引发 TOCTOU 竞态
+    let plainContent = ''
+    for (const item of items) {
+      if (item.types.includes('text/plain')) {
+        const plainBlob = await item.getType('text/plain')
+        if (!isActiveEditorInstance(instance)) return
+        plainContent = await plainBlob.text()
+        if (!isActiveEditorInstance(instance)) return
+        break
+      }
+    }
+
+    const stored = readInternalCanvasClipboard()
+    // 仅当剪贴板无新图片且内部记录含非空文本并与本次读取的 text/plain 完全匹配时才回放旧内部对象，防止外部纯图片误贴旧对象
+    if (
+      !hasImageFile
+      && stored
+      && stored.text.trim().length > 0
+      && plainContent.length > 0
+      && normalizeClipboardNewlines(plainContent) === normalizeClipboardNewlines(stored.text)
+    ) {
+      instance.command.executeInsertElementList(stored.elementList)
+      return
+    }
+    clearInternalCanvasClipboard()
+
+    let htmlContent = ''
+    let imageBlob: Blob | null = null
+    for (const item of items) {
+      if (!htmlContent && item.types.includes('text/html')) {
+        const htmlBlob = await item.getType('text/html')
+        if (!isActiveEditorInstance(instance)) return
+        htmlContent = await htmlBlob.text()
+        if (!isActiveEditorInstance(instance)) return
+      }
+      if (!imageBlob) {
+        const imageType = item.types.find((type) => type.startsWith('image/'))
+        if (imageType) {
+          imageBlob = await item.getType(imageType)
+          if (!isActiveEditorInstance(instance)) return
+        }
+      }
+    }
+
+    if (!isActiveEditorInstance(instance)) return
+
+    // 混合剪贴板不吞图：若 HTML 仅为单图包装（无实质正文），优先粘贴真实图片文件
+    if (imageBlob && (!htmlContent || isImageOnlyWrapperHtml(htmlContent))) {
+      if (await insertImageBlobIntoCanvas(instance, imageBlob)) return
+      if (!isActiveEditorInstance(instance)) return
+    }
+
+    let skippedHtmlImages = 0
+    if (htmlContent) {
+      const htmlResult = await insertSanitizedHtmlIntoCanvasAsync(instance, htmlContent)
+      if (!isActiveEditorInstance(instance)) return
+      if (htmlResult.inserted) return
+      skippedHtmlImages = htmlResult.skippedImageCount
+    }
+
+    // HTML 解析为空时继续顺延尝试真实图片文件与纯文本，不做互斥拦截
+    if (imageBlob) {
+      if (await insertImageBlobIntoCanvas(instance, imageBlob)) return
+      if (!isActiveEditorInstance(instance)) return
+    }
+
+    if (!isActiveEditorInstance(instance)) return
+    notifySkippedCanvasImages(skippedHtmlImages)
+    const normalizedPlain = normalizeClipboardNewlines(plainContent)
+    if (normalizedPlain) {
+      instance.command.executeInsertElementList([{ value: normalizedPlain }])
+    }
+  } catch (reason) {
+    console.warn('canvas-editor 读取剪贴板失败', reason)
+  }
+}
+
+type PasteOverrideArg = ClipboardEvent | { isPlainText?: boolean } | undefined
+
+function isClipboardEventArg(arg: PasteOverrideArg): arg is ClipboardEvent {
+  return Boolean(arg && typeof arg === 'object' && 'clipboardData' in arg)
+}
+
+function handleCanvasPaste(
+  instance: Editor,
+  eventOrPayload?: PasteOverrideArg,
+  pendingPlainText = false,
+) {
+  if (!isClipboardEventArg(eventOrPayload)) {
+    const isPlainText = Boolean(pendingPlainText || eventOrPayload?.isPlainText)
+    const canReadPlain = typeof navigator !== 'undefined' && (
+      typeof navigator.clipboard?.readText === 'function'
+      || typeof navigator.clipboard?.read === 'function'
+    )
+    const canReadRich = typeof navigator !== 'undefined' && typeof navigator.clipboard?.read === 'function'
+    if (isPlainText ? canReadPlain : canReadRich) {
+      void pasteSanitizedFromNavigatorClipboard(instance, { isPlainText })
+      return { preventDefault: true }
+    }
+    return { preventDefault: false }
+  }
+
+  const clipboardData = eventOrPayload.clipboardData
+  if (!clipboardData) return { preventDefault: false }
+  const items = Array.from(clipboardData.items ?? [])
+  const hasFile = items.some((item) => item.kind === 'file')
+  const imageItem = items.find((item) => item.kind === 'file' && item.type.startsWith('image/'))
+  const plainText = clipboardData.getData('text/plain') || clipboardData.getData('text')
+
+  if (!hasFile) {
+    const stored = readInternalCanvasClipboard()
+    if (
+      stored
+      && stored.text.trim().length > 0
+      && normalizeClipboardNewlines(plainText) === normalizeClipboardNewlines(stored.text)
+    ) {
+      return { preventDefault: false }
+    }
+  }
+
+  const html = clipboardData.getData('text/html')
+  if (!html) {
+    if (!hasFile && plainText.includes('\r')) {
+      clearInternalCanvasClipboard()
+      instance.command.executeInsertElementList([{ value: normalizeClipboardNewlines(plainText) }])
+      return { preventDefault: true }
+    }
+    return { preventDefault: false }
+  }
+
+  clearInternalCanvasClipboard()
+  // 混合剪贴板中若 HTML 仅为单图包装（无实质正文），优先走真实图片文件粘贴，防止外链/坏图吞掉本地截图；
+  // 只要 text/html 非空，任何分支都绝不可返回 { preventDefault: false } 放行给原生未净化解析器。
+  if (hasFile && isImageOnlyWrapperHtml(html)) {
+    const imageFile = imageItem && typeof imageItem.getAsFile === 'function' ? imageItem.getAsFile() : null
+    if (imageFile) {
+      void insertImageBlobIntoCanvas(instance, imageFile)
+      return { preventDefault: true }
+    }
+  }
+
+  const fallbackImageFile = hasFile && imageItem && typeof imageItem.getAsFile === 'function'
+    ? imageItem.getAsFile()
+    : null
+  const normalizedPlain = normalizeClipboardNewlines(plainText)
+
+  if (isActiveEditorInstance(instance)) {
+    const { elements, skippedImageCount } = htmlToSanitizedCanvasElementsWithReport(
+      html,
+      canvasInnerWidth(instance.command.getOptions()),
+    )
+    if (!hasPendingCanvasImageConversion(elements)) {
+      if (elements.length && isActiveEditorInstance(instance)) {
+        instance.command.executeInsertElementList(elements)
+        notifySkippedCanvasImages(skippedImageCount)
+        return { preventDefault: true }
+      }
+      if (fallbackImageFile) {
+        void insertImageBlobIntoCanvas(instance, fallbackImageFile)
+        return { preventDefault: true }
+      }
+      notifySkippedCanvasImages(skippedImageCount)
+      if (normalizedPlain && isActiveEditorInstance(instance)) {
+        instance.command.executeInsertElementList([{ value: normalizedPlain }])
+      }
+      return { preventDefault: true }
+    }
+
+    // 包含待转码的 WebP/GIF/BMP 或 Blob 图片时走异步离屏转码管线，仍同步拦截原生默认粘贴
+    void (async () => {
+      const { elements: prepared, failedImageCount } = await prepareExportableCanvasElements(elements)
+      if (!isActiveEditorInstance(instance)) return
+      const totalSkipped = skippedImageCount + failedImageCount
+      if (prepared.length) {
+        instance.command.executeInsertElementList(prepared)
+        notifySkippedCanvasImages(totalSkipped)
+        return
+      }
+      if (fallbackImageFile) {
+        const inserted = await insertImageBlobIntoCanvas(instance, fallbackImageFile)
+        if (!isActiveEditorInstance(instance) || inserted) return
+      }
+      notifySkippedCanvasImages(totalSkipped)
+      if (normalizedPlain && isActiveEditorInstance(instance)) {
+        instance.command.executeInsertElementList([{ value: normalizedPlain }])
+      }
+    })()
+    return { preventDefault: true }
+  }
+
+  return { preventDefault: true }
+}
+
 function mountEditor(
   data: IEditorData,
   options: IEditorOption,
@@ -472,7 +972,11 @@ function mountEditor(
   const inspection = inspectEditorData(data)
   wordCount.value = inspection.characterCount
   try {
-    const createInstance = () => new Editor(container.value!, toRaw(data), toRaw(options))
+    const createInstance = () => new Editor(
+      container.value!,
+      toRaw(data),
+      withCanvasFooterSpacing(toRaw(options), data.footer),
+    )
     let instance = createInstance()
     editor = instance
     if (inspection.hasFormula) {
@@ -496,6 +1000,25 @@ function mountEditor(
     instance.listener.zoneChange = (zone) => { currentZone.value = zone }
     instance.listener.rangeStyleChange = applyRangeStyle
     instance.eventBus.on('imageDblclick', ({ element }) => openFormulaEditor(element))
+    let pendingPlainTextPaste = false
+    if (typeof instance.command.executePaste === 'function') {
+      const originalExecutePaste = instance.command.executePaste.bind(instance.command)
+      instance.command.executePaste = (payload) => {
+        pendingPlainTextPaste = Boolean(payload?.isPlainText)
+        try {
+          return originalExecutePaste(payload)
+        } finally {
+          pendingPlainTextPaste = false
+        }
+      }
+    }
+    if (instance.override) {
+      instance.override.paste = (event) => handleCanvasPaste(
+        instance,
+        event as PasteOverrideArg,
+        pendingPlainTextPaste,
+      )
+    }
 
     const resolved = instance.command.getOptions()
     pageScale.value = Math.round(resolved.scale * 100)
@@ -528,13 +1051,13 @@ async function loadManagedImageSources() {
   if (!missingIds.length) return
   const request = ++imageLoadGeneration
   const results = await Promise.allSettled(missingIds.map(async (resourceId) => {
-    const payload = await backend.getManagedImage(resourceId)
+    const cached = await loadManagedImage(resourceId)
     return {
       resourceId,
       source: {
-        src: `data:${payload.mimeType};base64,${payload.dataBase64}`,
-        widthPx: payload.widthPx,
-        heightPx: payload.heightPx,
+        src: cached.src,
+        widthPx: cached.widthPx,
+        heightPx: cached.heightPx,
       } satisfies PaperCanvasImageSource,
     }
   }))
@@ -571,6 +1094,11 @@ async function createEditor(forceFresh = false) {
     if (componentDestroyed || !container.value) return false
   }
   pageSetupOverride.value = storedLayout?.pageSetup ?? null
+  // 同一模板下（切换模板时上游已清空 paper.layout），即使因改题触发自动重排也继续保留显式分栏覆盖
+  columnOverride = storedLayout?.options
+    && Object.prototype.hasOwnProperty.call(storedLayout.options, 'column')
+    ? ((storedLayout.options.column as IEditorOption['column'] | null | undefined) ?? null)
+    : undefined
   const baseOptions = createPaperCanvasOptions(props.templatePreview, pageSetupOverride.value)
   operationMessage.value = useStoredLayout
     ? '正在恢复已保存的排版…'
@@ -586,7 +1114,9 @@ async function createEditor(forceFresh = false) {
   ) as IEditorData
   const options = withInitialPreviewScale(templateLockedOptions(
     baseOptions,
-    useStoredLayout ? storedLayout?.options : undefined,
+    useStoredLayout
+      ? storedLayout?.options
+      : (columnOverride !== undefined ? ({ column: columnOverride } as PaperLayout['options']) : undefined),
   ))
   operationMessage.value = `正在计算 ${props.paper.items.length} 道题的分页…`
   await yieldForPaint()
@@ -640,6 +1170,7 @@ async function regenerate() {
   try {
     operationMessage.value = '正在读取试题图片…'
     await yieldForPaint()
+    if (componentDestroyed || !container.value) return
     await loadManagedImageSources()
     if (componentDestroyed || !container.value) return
     operationMessage.value = '正在重新转换试题内容…'
@@ -662,13 +1193,21 @@ async function regenerate() {
     }
     applyingExternalValue = true
     editor.command.executeSetValue(data, { isSetCursor: false })
+    if (inspectEditorData(data).hasFormula) {
+      try {
+        normalizeEditorFormulaDimensions(editor)
+      } catch (reason) {
+        console.warn('canvas-editor 重新生成公式尺寸兼容处理失败，已使用原始尺寸', reason)
+      }
+    }
     layout.value = toLayout(editor.command.getValue(), currentSignature.value)
     void refreshMetrics()
     emit('changed')
   } catch (reason) {
+    if (componentDestroyed) return
     console.error('canvas-editor 重新生成失败', reason)
     initializationDetail.value = canvasInitializationDetail(reason)
-    if (!data || !mountEditor(
+    if (!container.value || !data || !mountEditor(
       data,
       withInitialPreviewScale(templateLockedOptions(createPaperCanvasOptions(
         props.templatePreview,
@@ -676,6 +1215,7 @@ async function regenerate() {
       ))),
       true,
     )) {
+      if (componentDestroyed) return
       initializationError.value = '重新生成排版失败，请返回后重试。'
       ElMessage.error(initializationError.value)
     }
@@ -745,17 +1285,40 @@ function fitWidth() {
   fitMode.value = 'width'
   scheduleFitMode()
 }
-function insertTable() { editor?.command.executeInsertTable(tableRows.value, tableColumns.value) }
+function clampTableDimension(value: unknown, min: number, max: number, fallback = 3) {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return fallback
+  }
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(numeric)))
+}
+function insertTable() {
+  const rows = clampTableDimension(tableRows.value, 1, 20, 3)
+  const cols = clampTableDimension(tableColumns.value, 1, 12, 3)
+  tableRows.value = rows
+  tableColumns.value = cols
+  editor?.command.executeInsertTable(rows, cols)
+}
 function toggleToolMenu(menu: 'insert' | 'table' | 'page') {
-  openToolMenu.value = openToolMenu.value === menu ? null : menu
+  const next = openToolMenu.value === menu ? null : menu
+  if (next) closeSearch()
+  openToolMenu.value = next
 }
 function setColumns(count: number) {
-  editor?.command.executeSetColumns(count === 1 ? null : {
-    count,
-    gap: props.templatePreview
-      ? Math.round(props.templatePreview.page.columnGapTwips * (96 / 1440))
-      : 24,
-  })
+  if (!editor) return
+  const nextColumn = count === 1
+    ? null
+    : {
+        count,
+        gap: props.templatePreview
+          ? Math.round(props.templatePreview.page.columnGapTwips * (96 / 1440))
+          : 24,
+        separator: props.templatePreview?.page.columnSeparator ?? false,
+      }
+  columnOverride = nextColumn
+  editor.command.executeSetColumns(nextColumn)
+  captureLayout()
 }
 
 function selectPaperSizePreset() {
@@ -789,6 +1352,11 @@ function applyPaperSize() {
     ElMessage.warning('纸张宽度和高度必须在 90～600 毫米之间。')
     return
   }
+  const currentOptions = editor.command.getOptions()
+  const prevLandscape = currentOptions.paperDirection === PaperDirection.HORIZONTAL
+  const prevMargins = Array.isArray(currentOptions.margins) && currentOptions.margins.length === 4
+    ? [...currentOptions.margins] as [number, number, number, number]
+    : null
   const shortEdge = Math.min(widthMm, heightMm)
   const longEdge = Math.max(widthMm, heightMm)
   const landscape = pageOrientation.value === 'landscape'
@@ -804,6 +1372,15 @@ function applyPaperSize() {
   editor.command.executePaperDirection(
     landscape ? PaperDirection.HORIZONTAL : PaperDirection.VERTICAL,
   )
+  if (prevLandscape !== landscape && prevMargins) {
+    // canvas-editor 横向存 [left, top, right, bottom]、纵向存 [top, right, bottom, left]；
+    // 切换纸张方向时反向旋转 margins，确保视觉上的上/右/下/左边距保持原值不发生 90° 错位。
+    const [m0, m1, m2, m3] = prevMargins
+    const rotatedMargins: [number, number, number, number] = landscape
+      ? [m3, m0, m1, m2]
+      : [m1, m2, m3, m0]
+    editor.command.executeSetPaperMargin(rotatedMargins)
+  }
   syncPageControls(editor.command.getOptions())
   captureLayout()
   scheduleFitMode()
@@ -827,14 +1404,20 @@ function search() {
   editor?.command.executeSearch(searchKeyword.value.trim() || null)
 }
 
+function handleSearchInput() {
+  if (!searchKeyword.value.trim()) {
+    editor?.command.executeSearch(null)
+  }
+}
+
 function toggleSearch() {
-  searchExpanded.value = !searchExpanded.value
   if (searchExpanded.value) {
-    nextTick(() => searchInput.value?.focus())
+    closeSearch()
     return
   }
-  searchKeyword.value = ''
-  editor?.command.executeSearch(null)
+  openToolMenu.value = null
+  searchExpanded.value = true
+  nextTick(() => searchInput.value?.focus())
 }
 
 function closeSearch() {
@@ -844,8 +1427,37 @@ function closeSearch() {
   editor?.command.executeSearch(null)
 }
 
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!openToolMenu.value && !searchExpanded.value) return
+  const target = event.target
+  const targetElement = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  if (targetElement && toolbarRef.value?.contains(targetElement)) {
+    const insideOpenMenu = Boolean(targetElement.closest('.tool-menu[open]'))
+    const insideSearch = Boolean(targetElement.closest('.search-tool'))
+    if (insideOpenMenu || insideSearch) return
+  }
+  openToolMenu.value = null
+  // 有非空查找关键词时保留查找框与画布高亮，方便拖动滚动条或点击画布浏览命中项；
+  // 仅在关键词为空时点击外部自动收起，用户仍可通过点击查找图标或按 Esc 主动关闭并清除高亮。
+  if (searchExpanded.value && !searchKeyword.value.trim()) {
+    closeSearch()
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (!openToolMenu.value && !searchExpanded.value) return
+  openToolMenu.value = null
+  closeSearch()
+}
+
 async function addHyperlink() {
-  if (!editor) return
+  const activeEditor = editor
+  if (!activeEditor || !isActiveEditorInstance(activeEditor)) return
   try {
     const { value } = await ElMessageBox.prompt(
       '请输入链接地址，例如 https://example.com',
@@ -857,8 +1469,9 @@ async function addHyperlink() {
         cancelButtonText: '取消',
       },
     )
-    const selectedText = editor.command.getRangeText().trim()
-    editor.command.executeHyperlink({
+    if (!isActiveEditorInstance(activeEditor)) return
+    const selectedText = activeEditor.command.getRangeText().trim()
+    activeEditor.command.executeHyperlink({
       valueList: [{ value: selectedText || value }],
       url: value,
     })
@@ -875,7 +1488,8 @@ async function insertImage(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || !editor) return
+  const activeEditor = editor
+  if (!file || !activeEditor || !isActiveEditorInstance(activeEditor)) return
   if (file.size > 10 * 1024 * 1024) {
     ElMessage.warning('单张图片不能超过 10 MB。')
     return
@@ -886,41 +1500,56 @@ async function insertImage(event: Event) {
     reader.onerror = () => reject(reader.error)
     reader.readAsDataURL(file)
   }).catch(() => '')
+  if (!isActiveEditorInstance(activeEditor)) return
   if (!dataUrl) {
     ElMessage.error('图片读取失败。')
     return
   }
-  const imageSize = await new Promise<{ width: number, height: number }>((resolve) => {
+  const prepared = await new Promise<{ value: string; width: number; height: number }>((resolve) => {
     const image = new Image()
     image.onload = () => {
       const ratio = Math.min(1, 480 / Math.max(1, image.naturalWidth))
       resolve({
+        value: normalizeExportableImageDataUrl(dataUrl, image),
         width: Math.max(32, Math.round(image.naturalWidth * ratio)),
         height: Math.max(32, Math.round(image.naturalHeight * ratio)),
       })
     }
-    image.onerror = () => resolve({ width: 240, height: 160 })
+    image.onerror = () => resolve({ value: dataUrl, width: 240, height: 160 })
     image.src = dataUrl
   })
-  editor.command.executeImage({ value: dataUrl, ...imageSize })
+  if (!isActiveEditorInstance(activeEditor)) return
+  activeEditor.command.executeImage(prepared)
 }
 
 async function print() {
-  if (!editor || printing.value) return
+  const activeEditor = editor
+  if (
+    !activeEditor
+    || !isActiveEditorInstance(activeEditor)
+    || printing.value
+    || regenerating.value
+    || initializing.value
+  ) {
+    return
+  }
   printing.value = true
   try {
     captureLayout()
-    const options = editor.command.getOptions()
-    const pageImages = await editor.command.getImage({
+    const options = activeEditor.command.getOptions()
+    const pageImages = await activeEditor.command.getImage({
       pixelRatio: options.printPixelRatio,
       mode: EditorMode.PRINT,
     })
+    if (!isActiveEditorInstance(activeEditor)) return
     const landscape = options.paperDirection === PaperDirection.HORIZONTAL
     await printCanvasPages(pageImages, {
       width: landscape ? options.height : options.width,
       height: landscape ? options.width : options.height,
     })
+    if (!isActiveEditorInstance(activeEditor)) return
   } catch (reason) {
+    if (!isActiveEditorInstance(activeEditor)) return
     ElMessage.error(errorMessage(reason, '打印失败'))
   } finally {
     printing.value = false
@@ -935,6 +1564,8 @@ watch([formulaInput, formulaDialogOpen], async ([latex, open]) => {
 })
 
 onMounted(async () => {
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+  document.addEventListener('keydown', handleDocumentKeydown)
   const startedAt = performance.now()
   try {
     await yieldForPaint()
@@ -968,6 +1599,8 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   componentDestroyed = true
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
   imageLoadGeneration += 1
   workspaceResizeObserver?.disconnect()
   workspaceResizeObserver = null
@@ -975,13 +1608,13 @@ onBeforeUnmount(() => {
   destroyEditor()
 })
 
-defineExpose({ regenerate, print })
+defineExpose({ regenerate, print, flushLayout })
 </script>
 
 <template>
   <div class="paper-canvas-shell" :class="{ 'has-settings': $slots.settings }">
     <section class="paper-canvas-main">
-      <div class="paper-canvas-toolbar" aria-label="试卷排版工具栏">
+      <div ref="toolbarRef" class="paper-canvas-toolbar" aria-label="试卷排版工具栏">
       <div class="toolbar-row">
         <button
           type="button"
@@ -1143,6 +1776,8 @@ defineExpose({ regenerate, print })
             type="search"
             placeholder="查找"
             aria-label="查找内容"
+            @input="handleSearchInput"
+            @search="search"
             @keyup.enter="search"
             @keyup.esc="closeSearch"
           >
@@ -1156,7 +1791,13 @@ defineExpose({ regenerate, print })
           :disabled="printing || initializing || regenerating"
           @click="regenerate"
         ><Refresh aria-hidden="true" /><span>{{ regenerating ? '正在生成…' : '重新生成' }}</span></button>
-        <button type="button" class="toolbar-print" :disabled="!ready || printing" title="打印" @click="print">
+        <button
+          type="button"
+          class="toolbar-print"
+          :disabled="!ready || printing || regenerating || initializing"
+          title="打印"
+          @click="print"
+        >
           <Printer aria-hidden="true" /><span>{{ printing ? '准备打印…' : '打印' }}</span>
         </button>
         <input ref="imageInput" class="hidden-file-input" type="file" accept="image/*" @change="insertImage">
@@ -1260,15 +1901,15 @@ defineExpose({ regenerate, print })
 }
 
 .paper-formula-dialog > label {
-  color: #475569;
-  font-size: 13px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
   font-weight: 600;
 }
 
 .paper-formula-dialog > p {
   margin: 0;
-  color: #64748b;
-  font-size: 13px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
 }
 
 .paper-formula-preview {
@@ -1278,20 +1919,20 @@ defineExpose({ regenerate, print })
   align-items: center;
   grid-template-columns: auto 1fr;
   gap: 16px;
-  border: 1px solid #dbeafe;
-  border-radius: 8px;
-  background: #f8fbff;
+  border: 1px solid var(--tk-brand-200);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-brand-50);
 }
 
 .paper-formula-preview span,
 .paper-formula-preview em {
-  color: #64748b;
-  font-size: 13px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
   font-style: normal;
 }
 
 .paper-formula-preview strong {
-  color: #0f172a;
+  color: var(--tk-ink-primary);
   font-size: 20px;
   font-weight: 500;
 }
@@ -1317,10 +1958,10 @@ defineExpose({ regenerate, print })
     "warning"
     "workspace"
     "status";
-  grid-template-rows: auto auto minmax(0, 1fr) 34px;
-  border: 1px solid #d9e2ee;
-  border-radius: 10px;
-  background: #eef2f7;
+  grid-template-rows: auto auto minmax(0, 1fr) 36px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-paper-desk);
 }
 
 .paper-canvas-shell.has-settings {
@@ -1331,8 +1972,8 @@ defineExpose({ regenerate, print })
   grid-area: toolbar;
   position: relative;
   z-index: 12;
-  border-bottom: 1px solid #d9e2ee;
-  background: #fff;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-surface);
 }
 
 .toolbar-row {
@@ -1340,8 +1981,9 @@ defineExpose({ regenerate, print })
   padding: 4px 7px;
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 2px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 2px;
   overflow: visible;
 }
 
@@ -1357,9 +1999,9 @@ defineExpose({ regenerate, print })
   justify-content: center;
   border: 1px solid transparent;
   border-radius: 5px;
-  background: #fff;
-  color: #334155;
-  font-size: 12px;
+  background: transparent;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -1393,9 +2035,9 @@ defineExpose({ regenerate, print })
 .tool-menu summary:hover,
 .color-tool:hover,
 .toolbar-row button.active {
-  border-color: #bfdbfe;
-  background: #eff6ff;
-  color: #1d4ed8;
+  border-color: var(--tk-brand-200);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
 }
 
 .toolbar-row button:disabled {
@@ -1405,11 +2047,11 @@ defineExpose({ regenerate, print })
 
 .toolbar-row select {
   height: 28px;
-  border: 1px solid #dbe3ee;
+  border: 1px solid var(--tk-border-solid);
   border-radius: 5px;
-  background: #fff;
-  color: #334155;
-  font-size: 12px;
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
 }
 
 .toolbar-row select:first-of-type {
@@ -1429,7 +2071,7 @@ defineExpose({ regenerate, print })
   width: 1px;
   height: 20px;
   margin: 0 2px;
-  background: #dbe3ee;
+  background: var(--tk-border-base);
 }
 
 .color-tool {
@@ -1449,7 +2091,7 @@ defineExpose({ regenerate, print })
 }
 
 .highlight-tool {
-  background: #fff8b5;
+  background: var(--tk-warning-soft);
 }
 
 .tool-menu {
@@ -1465,9 +2107,9 @@ defineExpose({ regenerate, print })
 }
 
 .tool-menu[open] summary {
-  border-color: #93c5fd;
-  background: #eff6ff;
-  color: #1d4ed8;
+  border-color: var(--tk-brand-300);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
 }
 
 .tool-menu-panel {
@@ -1480,14 +2122,14 @@ defineExpose({ regenerate, print })
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
-  border: 1px solid #dbe3ee;
-  border-radius: 8px;
-  background: #fff;
-  box-shadow: 0 12px 30px rgb(15 23 42 / 16%);
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-surface);
+  box-shadow: var(--tk-shadow-md);
 }
 
 .tool-menu-panel button {
-  border-color: #e2e8f0;
+  border-color: var(--tk-border-solid);
   justify-content: flex-start;
 }
 
@@ -1496,27 +2138,29 @@ defineExpose({ regenerate, print })
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #64748b;
-  font-size: 12px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .tool-menu-panel input[type="number"] {
   width: 72px;
   height: 28px;
-  border: 1px solid #dbe3ee;
+  border: 1px solid var(--tk-border-solid);
   border-radius: 5px;
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-primary);
 }
 
 .tool-menu-panel .primary-action {
   grid-column: 1 / -1;
   justify-content: center;
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #fff;
+  border-color: var(--tk-brand-btn);
+  background: var(--tk-brand-btn);
+  color: #ffffff;
 }
 
 .tool-menu-panel .danger-action {
-  color: #b91c1c;
+  color: var(--tk-danger);
 }
 
 .page-panel {
@@ -1531,10 +2175,10 @@ defineExpose({ regenerate, print })
   width: 190px;
   height: 28px;
   min-width: 0;
-  border: 1px solid #dbe3ee;
+  border: 1px solid var(--tk-border-solid);
   border-radius: 5px;
-  background: #fff;
-  color: #334155;
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-secondary);
 }
 
 .page-dimensions {
@@ -1575,33 +2219,34 @@ defineExpose({ regenerate, print })
   height: 28px;
   min-width: 0;
   padding: 0 7px;
-  border: 1px solid #dbe3ee;
+  border: 1px solid var(--tk-border-strong);
   border-radius: 5px;
-  background: #fff;
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-primary);
   outline: 0;
-  font-size: 12px;
-  box-shadow: 0 8px 20px rgb(15 23 42 / 14%);
+  font-size: var(--tk-text-xs);
+  box-shadow: var(--tk-shadow-md);
 }
 
 .search-tool input:focus {
-  border-color: #93c5fd;
-  box-shadow: 0 0 0 2px rgb(59 130 246 / 10%);
+  border-color: var(--tk-brand-600);
+  box-shadow: 0 0 0 2px var(--tk-brand-glow);
 }
 
 .toolbar-row .toolbar-regenerate {
   margin-left: 2px;
-  border-color: #dbe3ee;
+  border-color: var(--tk-border-solid);
 }
 
 .toolbar-row .toolbar-print {
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #fff;
+  border-color: var(--tk-brand-btn);
+  background: var(--tk-brand-btn);
+  color: #ffffff;
 }
 
 .toolbar-row .toolbar-print:hover:not(:disabled) {
-  background: #1d4ed8;
-  color: #fff;
+  background: var(--tk-brand-btn-hover);
+  color: #ffffff;
 }
 
 .align-icon {
@@ -1647,10 +2292,10 @@ defineExpose({ regenerate, print })
 .paper-canvas-warning {
   grid-area: warning;
   padding: 9px 14px;
-  border-bottom: 1px solid #fde68a;
-  background: #fffbeb;
-  color: #92400e;
-  font-size: 13px;
+  border-bottom: 1px solid var(--tk-warning-border);
+  background: var(--tk-warning-soft);
+  color: var(--tk-warning);
+  font-size: var(--tk-text-sm);
   line-height: 1.6;
 }
 
@@ -1672,6 +2317,7 @@ defineExpose({ regenerate, print })
   min-width: max-content;
   min-height: 100%;
   margin: 0 auto;
+  color-scheme: light;
 }
 
 .paper-canvas-progress {
@@ -1684,10 +2330,10 @@ defineExpose({ regenerate, print })
   align-items: center;
   justify-content: center;
   gap: 10px;
-  background: rgb(238 242 247 / 92%);
-  color: #334155;
+  background: var(--tk-bg-glass);
+  color: var(--tk-ink-primary);
   text-align: center;
-  backdrop-filter: blur(2px);
+  backdrop-filter: blur(4px);
 }
 
 .paper-canvas-progress strong {
@@ -1696,36 +2342,38 @@ defineExpose({ regenerate, print })
 
 .paper-canvas-progress p {
   margin: 0;
-  color: #64748b;
-  font-size: 13px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
 }
 
 .paper-canvas-progress .paper-canvas-error-detail {
   max-width: min(720px, 90%);
-  color: #b45309;
+  color: var(--tk-warning);
   overflow-wrap: anywhere;
 }
 
 .paper-canvas-progress.is-error {
-  background: rgb(255 247 237 / 96%);
-  color: #9a3412;
+  background: var(--tk-bg-surface);
+  background: color-mix(in srgb, var(--tk-bg-surface) 94%, var(--tk-warning));
+  border: 1px solid var(--tk-warning-border);
+  color: var(--tk-warning);
 }
 
 .paper-canvas-progress button {
   height: 32px;
   padding: 0 16px;
-  border: 1px solid #fdba74;
-  border-radius: 6px;
-  background: #fff;
-  color: #c2410c;
+  border: 1px solid var(--tk-warning-border);
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-bg-surface);
+  color: var(--tk-warning);
   cursor: pointer;
 }
 
 .paper-canvas-spinner {
   width: 28px;
   height: 28px;
-  border: 3px solid #bfdbfe;
-  border-top-color: #2563eb;
+  border: 3px solid var(--tk-brand-200);
+  border-top-color: var(--tk-brand-600);
   border-radius: 50%;
   animation: paper-canvas-spin 0.8s linear infinite;
 }
@@ -1737,14 +2385,15 @@ defineExpose({ regenerate, print })
 .paper-canvas-status {
   grid-area: status;
   min-width: 0;
-  padding: 0 10px;
+  padding: 0 12px;
   display: grid;
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  border-top: 1px solid #d9e2ee;
-  background: #fff;
-  color: #475569;
-  font-size: 11px;
+  border-top: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .paper-canvas-status > div:first-child {
@@ -1753,7 +2402,7 @@ defineExpose({ regenerate, print })
 }
 
 .paper-canvas-status > strong {
-  color: #64748b;
+  color: var(--tk-ink-muted);
   font-weight: 500;
 }
 
@@ -1771,30 +2420,31 @@ defineExpose({ regenerate, print })
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: #334155;
+  color: var(--tk-ink-secondary);
   cursor: pointer;
 }
 
 .scale-control button:hover {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--tk-bg-hover);
+  color: var(--tk-brand-600);
 }
 
 .scale-control button.active {
-  background: #e8f1ff;
-  color: #1d4ed8;
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
 }
 
 .scale-control .fit-control {
   min-width: auto;
   padding: 0 7px;
-  border: 1px solid #dbe3ee;
-  font-size: 10px;
+  border: 1px solid var(--tk-border-solid);
+  font-size: 11px;
   white-space: nowrap;
 }
 
 .scale-control input {
   width: 76px;
+  accent-color: var(--tk-brand-600);
 }
 
 .paper-canvas-settings-slot {
@@ -1812,7 +2462,7 @@ defineExpose({ regenerate, print })
 
 @media (max-width: 1500px) {
   .toolbar-row {
-    gap: 1px;
+    column-gap: 1px;
   }
 
   .toolbar-row button,
@@ -1839,7 +2489,7 @@ defineExpose({ regenerate, print })
 
 @media (max-width: 1350px) {
   .toolbar-row {
-    gap: 0;
+    column-gap: 0;
   }
 
   .toolbar-row select:first-of-type {

@@ -28,6 +28,9 @@ pub struct TemplateAnchor {
     /// Complete `w:sdt` or `w:p` source range.
     pub container_span: ByteSpan,
     pub paragraph_index: Option<usize>,
+    /// 当内容控件包含自闭合空标签（如 `<w:sdtContent/>`）时记录原始标签名，
+    /// 替换阶段据此展开为 `<w:sdtContent>...</w:sdtContent>`。
+    pub empty_content_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +56,7 @@ struct SdtBuilder {
     properties_depth: usize,
     content_start: Option<usize>,
     content_end: Option<usize>,
+    empty_content_tag: Option<String>,
 }
 
 /// Discovers anchors and diagnoses every required missing name.  Duplicate
@@ -97,6 +101,7 @@ fn discover_and_check(
                 replacement_span: paragraph.source_span,
                 container_span: paragraph.source_span,
                 paragraph_index: Some(paragraph.index),
+                empty_content_tag: None,
             });
         }
     }
@@ -176,6 +181,7 @@ fn scan_content_controls(
                             properties_depth: 0,
                             content_start: None,
                             content_end: None,
+                            empty_content_tag: None,
                         }),
                         b"sdtPr" => {
                             if let Some(control) = controls.last_mut() {
@@ -202,8 +208,11 @@ fn scan_content_controls(
                         b"tag" => set_control_tag(&reader, start, &mut controls)?,
                         b"sdtContent" => {
                             if let Some(control) = controls.last_mut() {
-                                control.content_start = Some(event_end);
+                                control.content_start = Some(event_start);
                                 control.content_end = Some(event_end);
+                                control.empty_content_tag = Some(
+                                    String::from_utf8_lossy(start.name().as_ref()).into_owned(),
+                                );
                             }
                         }
                         _ => {}
@@ -304,6 +313,7 @@ fn finish_control(control: SdtBuilder, end: usize, report: &mut TemplateAnchorRe
                 replacement_span: ByteSpan::new(content_start, content_end),
                 container_span: ByteSpan::new(control.start, end),
                 paragraph_index: None,
+                empty_content_tag: control.empty_content_tag,
             });
         }
         _ => report.diagnostics.push(Diagnostic::error(

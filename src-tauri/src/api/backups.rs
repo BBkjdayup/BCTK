@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     backup::{self, BackupInspection, BackupLimits, BackupMetadata, CreateBackupRequest},
     db::{APPLICATION_ID, Database},
+    infra::{lower_hex, now_millis_i64 as now_millis},
 };
 
 use super::models::{
@@ -428,22 +429,35 @@ async fn prune_old_automatic_backups(
     retention_count: u32,
     app_version: &str,
 ) -> CommandResult<u32> {
+    // 倒序读取全部自动备份记录，按磁盘真实可用文件数计保留名额，
+    // 避免外部误删部分较新备份文件后按 SQL OFFSET 顺延误删剩余可用的旧备份。
     let rows = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT id, archive_rel_path FROM backup_records \
          WHERE backup_kind = 'automatic' AND status = 'ready' \
-         ORDER BY completed_at_ms DESC, id DESC LIMIT -1 OFFSET ?",
+         ORDER BY completed_at_ms DESC, id DESC",
     )
-    .bind(i64::from(retention_count))
     .fetch_all(database.pool())
     .await
     .map_err(CommandError::database)?;
 
+    let retention_limit = usize::try_from(retention_count).unwrap_or(usize::MAX);
+    let backup_dir = database.paths().backup_dir();
+    let mut available_retained = 0usize;
     let mut pruned = 0u32;
     for (id, relative) in rows {
+        let file_available = relative
+            .as_deref()
+            .is_some_and(|value| managed_backup_file_available(backup_dir, value));
+        if available_retained < retention_limit {
+            if file_available {
+                available_retained += 1;
+            }
+            continue;
+        }
         let Some(relative) = relative.filter(|value| is_safe_backup_relative(value)) else {
             continue;
         };
-        let path = database.paths().backup_dir().join(&relative);
+        let path = backup_dir.join(&relative);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 fs::remove_file(&path).map_err(|error| {
@@ -508,15 +522,6 @@ async fn record_automatic_backup_failure(
     Ok(())
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 fn reject_backup_destination_inside_managed_payload(
     database: &Database,
     output_path: &Path,
@@ -570,62 +575,76 @@ async fn verify_database_snapshot(
                 format!("数据库快照无法重新打开：{error}"),
             )
         })?;
-    let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
-        .fetch_one(&mut connection)
-        .await
-        .map_err(CommandError::database)?;
-    if application_id != APPLICATION_ID {
-        return Err(CommandError::new(
-            "BACKUP_SNAPSHOT_APPLICATION_ID_INVALID",
-            "数据库快照不是本软件的题库文件。",
-        ));
-    }
-    let quick_check: String = sqlx::query_scalar("PRAGMA quick_check")
-        .fetch_one(&mut connection)
-        .await
-        .map_err(CommandError::database)?;
-    if quick_check != "ok" {
-        return Err(CommandError::new(
-            "BACKUP_SNAPSHOT_INTEGRITY_FAILED",
-            format!("数据库快照完整性检查失败：{quick_check}"),
-        ));
-    }
-    let foreign_key_violations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+    let verification: CommandResult<()> = async {
+        let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
             .fetch_one(&mut connection)
             .await
             .map_err(CommandError::database)?;
-    if foreign_key_violations != 0 {
-        return Err(CommandError::new(
-            "BACKUP_SNAPSHOT_FOREIGN_KEY_FAILED",
-            format!("数据库快照包含 {foreign_key_violations} 条无效关联。"),
-        ));
-    }
-    let schema_version: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
-    )
-    .fetch_one(&mut connection)
-    .await
-    .map_err(CommandError::database)?;
-    if schema_version != expected_schema_version {
-        return Err(CommandError::new(
-            "BACKUP_SNAPSHOT_SCHEMA_MISMATCH",
-            "数据库快照版本与当前题库不一致。",
-        ));
-    }
-    let database_uuid: String =
-        sqlx::query_scalar("SELECT database_uuid FROM app_meta WHERE singleton_id = 1")
+        if application_id != APPLICATION_ID {
+            return Err(CommandError::new(
+                "BACKUP_SNAPSHOT_APPLICATION_ID_INVALID",
+                "数据库快照不是本软件的题库文件。",
+            ));
+        }
+        let quick_check: String = sqlx::query_scalar("PRAGMA quick_check")
             .fetch_one(&mut connection)
             .await
             .map_err(CommandError::database)?;
-    if database_uuid != expected_database_uuid {
-        return Err(CommandError::new(
-            "BACKUP_SNAPSHOT_IDENTITY_MISMATCH",
-            "数据库快照身份与当前题库不一致。",
-        ));
+        if quick_check != "ok" {
+            return Err(CommandError::new(
+                "BACKUP_SNAPSHOT_INTEGRITY_FAILED",
+                format!("数据库快照完整性检查失败：{quick_check}"),
+            ));
+        }
+        let foreign_key_violations: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check")
+                .fetch_one(&mut connection)
+                .await
+                .map_err(CommandError::database)?;
+        if foreign_key_violations != 0 {
+            return Err(CommandError::new(
+                "BACKUP_SNAPSHOT_FOREIGN_KEY_FAILED",
+                format!("数据库快照包含 {foreign_key_violations} 条无效关联。"),
+            ));
+        }
+        let schema_version: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .map_err(CommandError::database)?;
+        if schema_version != expected_schema_version {
+            return Err(CommandError::new(
+                "BACKUP_SNAPSHOT_SCHEMA_MISMATCH",
+                "数据库快照版本与当前题库不一致。",
+            ));
+        }
+        let database_uuid: String =
+            sqlx::query_scalar("SELECT database_uuid FROM app_meta WHERE singleton_id = 1")
+                .fetch_one(&mut connection)
+                .await
+                .map_err(CommandError::database)?;
+        if database_uuid != expected_database_uuid {
+            return Err(CommandError::new(
+                "BACKUP_SNAPSHOT_IDENTITY_MISMATCH",
+                "数据库快照身份与当前题库不一致。",
+            ));
+        }
+        Ok(())
     }
-    connection.close().await.map_err(CommandError::database)?;
-    Ok(())
+    .await;
+
+    // 无论校验成功或提前失败，退出前都必须显式关闭 SQLite 连接以立即释放文件句柄（避免 Windows 上清理失败）。
+    match verification {
+        Ok(()) => {
+            connection.close().await.map_err(CommandError::database)?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.close().await;
+            Err(error)
+        }
+    }
 }
 
 async fn write_ready_record(
@@ -803,7 +822,7 @@ fn is_safe_backup_relative(value: &str) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("tqb"))
 }
 
-fn decode_sha256(value: &str) -> CommandResult<Vec<u8>> {
+pub(crate) fn decode_sha256(value: &str) -> CommandResult<Vec<u8>> {
     if value.len() != 64
         || value
             .bytes()
@@ -834,23 +853,12 @@ fn stored_hash_hex(value: Option<Vec<u8>>) -> CommandResult<Option<String>> {
         .transpose()
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
 fn backup_error(error: backup::BackupError) -> CommandError {
     CommandError::new("BACKUP_ARCHIVE_REJECTED", error.to_string())
 }
 
 #[cfg(test)]
 mod automatic_backup_tests {
-    use std::fs;
 
     use super::*;
 
@@ -864,7 +872,7 @@ mod automatic_backup_tests {
     #[tokio::test]
     async fn automatic_backup_is_due_aware_and_prunes_only_automatic_records() {
         let root = test_root("retention");
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         sqlx::query(
             "UPDATE app_settings SET automatic_backup_interval_days = 1, \
              automatic_backup_retention_count = 1 WHERE singleton_id = 1",
@@ -930,14 +938,140 @@ mod automatic_backup_tests {
         assert_eq!(disabled.outcome, "disabled");
 
         database.close().await;
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => panic!("failed to clean automatic backup test directory: {error}"),
-            }
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn verify_database_snapshot_closes_connection_on_error_so_file_can_be_removed() {
+        let root = test_root("snapshot-close-on-error");
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let schema_version = database.schema_version().await.unwrap();
+        let database_uuid = database.database_uuid().await.unwrap();
+
+        // 1. 身份不匹配的快照在校验失败返回后必须立即可被删除（无 SQLite 文件句柄泄漏）
+        let snapshot_path = database
+            .paths()
+            .backup_dir()
+            .join(format!(".test-snapshot-{}.sqlite3", Uuid::now_v7()));
+        sqlx::query("VACUUM INTO ?")
+            .bind(snapshot_path.to_str().unwrap())
+            .execute(database.pool())
+            .await
+            .unwrap();
+
+        let identity_err = verify_database_snapshot(
+            &snapshot_path,
+            schema_version,
+            "00000000-0000-0000-0000-000000000000",
+        )
+        .await
+        .expect_err("mismatched database uuid must fail verification");
+        assert_eq!(identity_err.code, "BACKUP_SNAPSHOT_IDENTITY_MISMATCH");
+        fs::remove_file(&snapshot_path)
+            .expect("snapshot file must be removable immediately after identity error");
+
+        // 2. 非本软件 SQLite 文件（application_id 不匹配）在早期失败返回后同样必须立即可删
+        let foreign_path = database
+            .paths()
+            .backup_dir()
+            .join(format!(".test-foreign-{}.sqlite3", Uuid::now_v7()));
+        let foreign_options = SqliteConnectOptions::new()
+            .filename(&foreign_path)
+            .create_if_missing(true);
+        let foreign_conn = SqliteConnection::connect_with(&foreign_options)
+            .await
+            .unwrap();
+        foreign_conn.close().await.unwrap();
+
+        let app_id_err = verify_database_snapshot(&foreign_path, schema_version, &database_uuid)
+            .await
+            .expect_err("foreign sqlite file must fail application_id check");
+        assert_eq!(app_id_err.code, "BACKUP_SNAPSHOT_APPLICATION_ID_INVALID");
+        fs::remove_file(&foreign_path)
+            .expect("foreign snapshot file must be removable immediately after early error");
+
+        database.close().await;
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn automatic_backup_prune_counts_only_available_files_for_retention() {
+        let root = test_root("prune-available-only");
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        sqlx::query(
+            "UPDATE app_settings SET automatic_backup_interval_days = 1, \
+             automatic_backup_retention_count = 5 WHERE singleton_id = 1",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+        let mut records = Vec::new();
+        for index in 1_i64..=4 {
+            let run = run_automatic_backup_if_due(&database, "test")
+                .await
+                .unwrap();
+            assert_eq!(run.outcome, "created");
+            let record = run.record.expect("automatic backup record");
+            // 显式写入有序旧时间戳，确保下一次立即到期并保持 b1 < b2 < b3 < b4 的倒序关系
+            sqlx::query("UPDATE backup_records SET completed_at_ms = ? WHERE id = ?")
+                .bind(index * 1_000)
+                .bind(&record.id)
+                .execute(database.pool())
+                .await
+                .unwrap();
+            let path = database.paths().backup_dir().join(&record.display_filename);
+            assert!(path.is_file());
+            records.push((record.id, path));
         }
+
+        // 模拟外部误删次新备份 b3 的磁盘文件；倒序为 [b4(可用), b3(缺失), b2(可用), b1(可用)]
+        fs::remove_file(&records[2].1).unwrap();
+        assert!(!records[2].1.exists());
+
+        // 保留 2 份真实可用自动备份时，必须保留 b4 与 b2，仅裁剪更早的 b1
+        let pruned = prune_old_automatic_backups(&database, 2, "test")
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            records[3].1.is_file(),
+            "newest available backup b4 must stay"
+        );
+        assert!(
+            records[1].1.is_file(),
+            "second available backup b2 must not be pruned when b3 file is missing"
+        );
+        assert!(
+            !records[0].1.exists(),
+            "oldest backup b1 beyond 2 available copies must be pruned"
+        );
+
+        let remaining_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM backup_records WHERE backup_kind = 'automatic' \
+             ORDER BY completed_at_ms ASC",
+        )
+        .fetch_all(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining_ids,
+            vec![
+                records[1].0.clone(),
+                records[2].0.clone(),
+                records[3].0.clone(),
+            ]
+        );
+
+        // 再删掉 b2 后真实可用不足 2 份，再次清理不应删除任何剩余备份
+        fs::remove_file(&records[1].1).unwrap();
+        let pruned_again = prune_old_automatic_backups(&database, 2, "test")
+            .await
+            .unwrap();
+        assert_eq!(pruned_again, 0);
+        assert!(records[3].1.is_file());
+
+        database.close().await;
+        crate::db::remove_test_root(&root).await;
     }
 }

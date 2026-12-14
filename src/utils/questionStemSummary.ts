@@ -1,14 +1,6 @@
-const INLINE_FORMULA_PATTERN = /\\\(([\s\S]*?)\\\)/g
+import { escapeHtml } from './formatters'
 
-function escapeHtml(value: string) {
-  return value.replace(/[&<>"']/g, (character) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[character] ?? character)
-}
+const INLINE_FORMULA_PATTERN = /\\\(([\s\S]*?)\\\)/g
 
 export function plainTextQuestionSummaryHtml(value: string) {
   const parts: string[] = []
@@ -44,11 +36,8 @@ export function compactQuestionStemHtml(value: string) {
   if (!value.trim()) return ''
   if (typeof DOMParser === 'undefined') return escapeHtml(value)
 
-  const document = new DOMParser().parseFromString(
-    `<div data-question-stem-summary-root>${value}</div>`,
-    'text/html',
-  )
-  const root = document.querySelector<HTMLElement>('[data-question-stem-summary-root]')
+  const document = new DOMParser().parseFromString(value, 'text/html')
+  const root = document.body
   if (!root) return escapeHtml(value)
 
   root.querySelectorAll('script, style, iframe, object, embed, svg, math, link, meta, input, button, textarea, select').forEach((node) => node.remove())
@@ -88,8 +77,13 @@ export function compactQuestionStemHtml(value: string) {
       continue
     }
     const classes = [...element.classList].filter((name) => name.startsWith('question-stem-summary__'))
+    const isAsset = classes.includes('question-stem-summary__asset')
+    const ariaLabel = isAsset ? element.getAttribute('aria-label') : null
+    const title = isAsset ? element.getAttribute('title') : null
     for (const attribute of [...element.attributes]) element.removeAttribute(attribute.name)
     if (classes.length) element.className = classes.join(' ')
+    if (ariaLabel) element.setAttribute('aria-label', ariaLabel)
+    if (title) element.setAttribute('title', title)
   }
   return root.innerHTML.trim()
 }

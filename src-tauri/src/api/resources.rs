@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::{
     db::DatabasePaths,
     docx::{ExtractedImageOccurrence, inspect_raster_image},
+    infra::{is_symlink_or_reparse_point, lower_hex, now_millis_i64 as now_millis},
 };
 
 use super::models::{
@@ -26,7 +27,7 @@ use super::models::{
 
 const WORD_IMPORT_DRAFT_KEY: &str = "word_import:active";
 const WORD_IMPORT_DRAFT_KIND: &str = "word_import_preview";
-const WORD_IMPORT_PARSER_VERSION: &str = "w1-ooxml-images-formulas-tables-11";
+const WORD_IMPORT_PARSER_VERSION: &str = "w1-ooxml-images-formulas-tables-28";
 const MAX_RESOURCE_REFS_PER_QUESTION: usize = 512;
 const MAX_WPS_CLIPBOARD_IMAGES: usize = 512;
 const MAX_WPS_CLIPBOARD_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -131,6 +132,7 @@ pub(crate) async fn begin_word_import(
         source_file_name: source_filename.clone(),
         source_file_size: source_size,
         parser_version: WORD_IMPORT_PARSER_VERSION.to_owned(),
+        choice_answer_review_version: None,
         import_session_id: Some(session_id.clone()),
         source_item_count: None,
         omitted_item_count: 0,
@@ -200,6 +202,7 @@ pub(crate) async fn begin_word_import(
     let tables = extracted_tables
         .into_iter()
         .map(|table| DocxTableOccurrenceApi {
+            hidden_paragraphs: table.hidden_paragraphs.clone(),
             table_index: u32::try_from(table.index).unwrap_or(u32::MAX),
             width_px: table.width_px,
             column_widths_px: table.column_widths_px,
@@ -210,6 +213,9 @@ pub(crate) async fn begin_word_import(
                 .map(|row| {
                     row.into_iter()
                         .map(|cell| DocxTableCellApi {
+                            col_span: cell.col_span,
+                            row_span: cell.row_span,
+                            grid_column: cell.grid_column,
                             paragraph_indices: cell
                                 .paragraph_indices
                                 .into_iter()
@@ -269,6 +275,7 @@ pub(crate) async fn begin_excel_import(
         source_file_name: source_filename.clone(),
         source_file_size: source_size,
         parser_version: super::excel_import::EXCEL_IMPORT_PARSER_VERSION.to_owned(),
+        choice_answer_review_version: None,
         import_session_id: Some(session_id.clone()),
         source_item_count: Some(analysis.source_item_count),
         omitted_item_count: analysis.omitted_item_count,
@@ -382,7 +389,7 @@ async fn prepare_resources(
     let mut occurrence_hashes = Vec::with_capacity(extracted.len());
     for mut occurrence in extracted {
         let sha256 = Sha256::digest(&occurrence.bytes).to_vec();
-        let sha256_hex = hex_lower(&sha256);
+        let sha256_hex = lower_hex(&sha256);
         let byte_size = u64::try_from(occurrence.bytes.len()).unwrap_or(u64::MAX);
         occurrence.byte_size = byte_size;
         let resource_bytes = std::mem::take(&mut occurrence.bytes);
@@ -438,8 +445,8 @@ async fn prepare_resources(
     let now = now_millis();
     let mut transaction = pool.begin().await.map_err(CommandError::database)?;
     for resource in &new_resources {
-        sqlx::query(
-            "INSERT INTO resources (id, sha256, resource_kind, mime_type, storage_rel_path, \
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO resources (id, sha256, resource_kind, mime_type, storage_rel_path, \
                  original_filename, byte_size, intrinsic_width_px, intrinsic_height_px, \
                  availability_status, created_at_ms, last_verified_at_ms) \
              VALUES (?, ?, 'image', ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
@@ -457,6 +464,23 @@ async fn prepare_resources(
         .execute(&mut *transaction)
         .await
         .map_err(CommandError::database)?;
+        // 并发写入同一哈希图片时，若已有先行事务落库则同事务回查权威记录并复用其 ID。
+        if inserted.rows_affected() == 0 {
+            let existing = sqlx::query_as::<_, ResourceRow>(
+                "SELECT id, sha256, resource_kind, mime_type, storage_rel_path, byte_size, \
+                        intrinsic_width_px, intrinsic_height_px, availability_status \
+                 FROM resources WHERE sha256 = ?",
+            )
+            .bind(&resource.sha256)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?
+            .ok_or_else(|| {
+                CommandError::database("并发保存图片资源后未能回查到已存在的权威记录。")
+            })?;
+            validate_existing_resource(paths, &existing, resource)?;
+            ids_by_hash.insert(resource.sha256.clone(), existing.id);
+        }
     }
     transaction.commit().await.map_err(CommandError::database)?;
 
@@ -574,12 +598,23 @@ fn commit_new_resource_files(
         })?;
         drop(file);
         verify_file(&staged, &resource.sha256, resource.byte_size)?;
-        fs::rename(&staged, &final_path).map_err(|error| {
-            CommandError::new(
+        if let Err(error) = fs::rename(&staged, &final_path) {
+            // 并发提交同一哈希图片时，若目标文件已由其他写入方落盘且校验通过，则清理本次暂存并复用。
+            if path_exists(&final_path)? {
+                verify_file(&final_path, &resource.sha256, resource.byte_size)?;
+                fs::remove_file(&staged).map_err(|remove_error| {
+                    CommandError::new(
+                        "RESOURCE_STAGING_CLEANUP_FAILED",
+                        format!("无法清理重复的图片暂存文件：{remove_error}"),
+                    )
+                })?;
+                continue;
+            }
+            return Err(CommandError::new(
                 "RESOURCE_COMMIT_FAILED",
                 format!("无法把图片提交到受管资源目录：{error}"),
-            )
-        })?;
+            ));
+        }
         verify_file(&final_path, &resource.sha256, resource.byte_size)?;
     }
     fs::remove_dir(&operation_dir).map_err(|error| {
@@ -597,7 +632,7 @@ pub(crate) async fn get_managed_image(
     paths: &DatabasePaths,
     resource_id: &str,
 ) -> CommandResult<ManagedImagePayloadApi> {
-    let resource_id = canonical_uuid(resource_id, "图片资源 ID")?;
+    let resource_id = normalize_uuid_field(resource_id, "图片资源 ID")?;
     let row = sqlx::query_as::<_, ResourceRow>(
         "SELECT id, sha256, resource_kind, mime_type, storage_rel_path, byte_size, \
                 intrinsic_width_px, intrinsic_height_px, availability_status \
@@ -706,6 +741,13 @@ fn normalized_image_filename(value: Option<&str>) -> CommandResult<Option<String
 pub(crate) fn read_wps_clipboard_images(
     request: ReadWpsClipboardImagesRequestApi,
 ) -> CommandResult<Vec<WpsClipboardImagePayloadApi>> {
+    read_wps_clipboard_images_with_max_total(request, MAX_WPS_CLIPBOARD_TOTAL_BYTES)
+}
+
+fn read_wps_clipboard_images_with_max_total(
+    request: ReadWpsClipboardImagesRequestApi,
+    max_total_bytes: u64,
+) -> CommandResult<Vec<WpsClipboardImagePayloadApi>> {
     if request.paths.is_empty() || request.paths.len() > MAX_WPS_CLIPBOARD_IMAGES {
         return Err(CommandError::validation(format!(
             "一次最多读取 {MAX_WPS_CLIPBOARD_IMAGES} 个 WPS 剪贴板图片。"
@@ -725,24 +767,16 @@ pub(crate) fn read_wps_clipboard_images(
             return Err(CommandError::validation("WPS 剪贴板图片路径不能重复。"));
         }
         let canonical = canonical_wps_clipboard_image(&temp_root, &source_path)?;
-        let metadata = fs::metadata(&canonical).map_err(|error| {
-            CommandError::new(
-                "WPS_CLIPBOARD_IMAGE_UNREADABLE",
-                format!("无法读取 WPS 剪贴板图片：{error}"),
-            )
-        })?;
-        if !metadata.is_file() || metadata.len() > MAX_WPS_CLIPBOARD_IMAGE_BYTES {
-            return Err(CommandError::validation(
-                "WPS 剪贴板图片不是普通文件或大小超过 4 MB。",
-            ));
-        }
-        total_bytes = total_bytes.saturating_add(metadata.len());
-        if total_bytes > MAX_WPS_CLIPBOARD_TOTAL_BYTES {
+        // 传入剩余总量预算并在读取后按实际 bytes.len() 累加，彻底消除 metadata.len() TOCTOU。
+        let remaining_total_bytes = max_total_bytes.saturating_sub(total_bytes);
+        let bytes = read_wps_clipboard_image_bounded(&canonical, remaining_total_bytes)?;
+        let actual_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        total_bytes = total_bytes.saturating_add(actual_bytes);
+        if total_bytes > max_total_bytes {
             return Err(CommandError::validation(
                 "本次 WPS 剪贴板图片总大小超过 32 MB。",
             ));
         }
-        let bytes = read_wps_clipboard_image_bounded(&canonical)?;
         let (mime_type, width_px, height_px) = inspect_raster_image(&bytes).map_err(|error| {
             CommandError::new(
                 "WPS_CLIPBOARD_IMAGE_INVALID",
@@ -814,15 +848,31 @@ fn canonical_wps_clipboard_image(temp_root: &Path, source_path: &str) -> Command
     Ok(canonical)
 }
 
-fn read_wps_clipboard_image_bounded(path: &Path) -> CommandResult<Vec<u8>> {
+fn read_wps_clipboard_image_bounded(
+    path: &Path,
+    remaining_total_bytes: u64,
+) -> CommandResult<Vec<u8>> {
     let file = File::open(path).map_err(|error| {
         CommandError::new(
             "WPS_CLIPBOARD_IMAGE_UNREADABLE",
             format!("无法打开 WPS 剪贴板图片：{error}"),
         )
     })?;
+    let metadata = file.metadata().map_err(|error| {
+        CommandError::new(
+            "WPS_CLIPBOARD_IMAGE_UNREADABLE",
+            format!("无法读取 WPS 剪贴板图片信息：{error}"),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(CommandError::validation("WPS 剪贴板图片不是普通文件。"));
+    }
+    if metadata.len() > MAX_WPS_CLIPBOARD_IMAGE_BYTES {
+        return Err(CommandError::validation("WPS 剪贴板图片大小超过 4 MB。"));
+    }
+    let read_limit = MAX_WPS_CLIPBOARD_IMAGE_BYTES.min(remaining_total_bytes);
     let mut bytes = Vec::new();
-    file.take(MAX_WPS_CLIPBOARD_IMAGE_BYTES + 1)
+    file.take(read_limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| {
             CommandError::new(
@@ -830,9 +880,15 @@ fn read_wps_clipboard_image_bounded(path: &Path) -> CommandResult<Vec<u8>> {
                 format!("无法读取 WPS 剪贴板图片：{error}"),
             )
         })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_WPS_CLIPBOARD_IMAGE_BYTES {
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if actual_len > MAX_WPS_CLIPBOARD_IMAGE_BYTES {
         return Err(CommandError::validation(
             "WPS 剪贴板图片读取过程中超过 4 MB。",
+        ));
+    }
+    if actual_len > remaining_total_bytes {
+        return Err(CommandError::validation(
+            "本次 WPS 剪贴板图片总大小超过 32 MB。",
         ));
     }
     Ok(bytes)
@@ -845,7 +901,7 @@ pub(crate) async fn validate_resource_refs(
 ) -> CommandResult<()> {
     validate_resource_ref_shape(refs, option_ids)?;
     for item in refs {
-        let resource_id = canonical_uuid(&item.resource_id, "图片资源 ID")?;
+        let resource_id = normalize_uuid_field(&item.resource_id, "图片资源 ID")?;
         let status: Option<(String, String)> = sqlx::query_as::<_, (String, String)>(
             "SELECT resource_kind, availability_status FROM resources WHERE id = ?",
         )
@@ -869,14 +925,14 @@ struct ManagedImageNode {
     node_id: Option<String>,
 }
 
-fn managed_image_nodes(content: &RichContentApi) -> CommandResult<Vec<ManagedImageNode>> {
-    let fragment = Html::parse_fragment(&content.html);
+fn html_managed_image_nodes(html: &str) -> CommandResult<Vec<ManagedImageNode>> {
+    let fragment = Html::parse_fragment(html);
     let selector = Selector::parse("img[data-resource-id]")
         .map_err(|_| CommandError::database("无法建立受管图片校验规则。"))?;
     fragment
         .select(&selector)
         .map(|image| {
-            let resource_id = canonical_uuid(
+            let resource_id = normalize_uuid_field(
                 image
                     .value()
                     .attr("data-resource-id")
@@ -889,7 +945,7 @@ fn managed_image_nodes(content: &RichContentApi) -> CommandResult<Vec<ManagedIma
                 .attr("data-node-id")
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .map(|value| canonical_uuid(value, "图片节点 ID"))
+                .map(|value| normalize_uuid_field(value, "图片节点 ID"))
                 .transpose()?;
             Ok(ManagedImageNode {
                 resource_id,
@@ -899,9 +955,154 @@ fn managed_image_nodes(content: &RichContentApi) -> CommandResult<Vec<ManagedIma
         .collect()
 }
 
+/// 从 Tiptap 节点属性对象中按优先级读取非空且已去首尾空白的字符串属性。
+fn tiptap_attr_trimmed<'a>(
+    attrs: &'a serde_json::Map<String, serde_json::Value>,
+    primary: &str,
+    fallback: &str,
+) -> Option<&'a str> {
+    attrs
+        .get(primary)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            attrs
+                .get(fallback)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// 按文档自然顺序（深度优先前序）扫描 Tiptap JSON 树，提取所有携带非空受管图片资源 ID 的
+/// `"image"`（不区分 ASCII 大小写）节点原始属性 `(raw_resource_id, raw_node_id)`。
+fn tiptap_raw_managed_image_attrs(root: &serde_json::Value) -> Vec<(&str, Option<&str>)> {
+    let mut attrs_list = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let Some(object) = node.as_object() else {
+            continue;
+        };
+        if object
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+            && let Some(attrs) = object.get("attrs").and_then(serde_json::Value::as_object)
+            && let Some(raw_resource_id) =
+                tiptap_attr_trimmed(attrs, "resourceId", "data-resource-id")
+        {
+            let raw_node_id = tiptap_attr_trimmed(attrs, "nodeId", "data-node-id");
+            attrs_list.push((raw_resource_id, raw_node_id));
+        }
+        if let Some(children) = object.get("content").and_then(serde_json::Value::as_array) {
+            for child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    attrs_list
+}
+
+fn tiptap_managed_image_nodes(root: &serde_json::Value) -> CommandResult<Vec<ManagedImageNode>> {
+    tiptap_raw_managed_image_attrs(root)
+        .into_iter()
+        .map(|(raw_resource_id, raw_node_id)| {
+            let resource_id = normalize_uuid_field(raw_resource_id, "图片资源 ID")?;
+            let node_id = raw_node_id
+                .map(|value| normalize_uuid_field(value, "图片节点 ID"))
+                .transpose()?;
+            Ok(ManagedImageNode {
+                resource_id,
+                node_id,
+            })
+        })
+        .collect()
+}
+
+/// 严格扫描 Tiptap JSON 树并收集所有规范化后的受管图片资源 ID；遇到非法 UUID 时立即报错。
+pub(crate) fn collect_tiptap_image_resource_ids(
+    root: &serde_json::Value,
+    out: &mut HashSet<String>,
+) -> CommandResult<()> {
+    for (raw_resource_id, _) in tiptap_raw_managed_image_attrs(root) {
+        out.insert(normalize_uuid_field(raw_resource_id, "图片资源 ID")?);
+    }
+    Ok(())
+}
+
+/// 容错扫描 Tiptap JSON 树并收集所有合法受管图片资源 ID，遇到单个格式损坏的 UUID 时跳过以保留同级有效 ID。
+pub(crate) fn collect_tiptap_image_resource_ids_lossy(
+    root: &serde_json::Value,
+    out: &mut HashSet<String>,
+) {
+    for (raw_resource_id, _) in tiptap_raw_managed_image_attrs(root) {
+        if let Some(canonical) = crate::infra::normalize_uuid(raw_resource_id) {
+            out.insert(canonical);
+        }
+    }
+}
+
+fn managed_image_nodes(content: &RichContentApi) -> CommandResult<Vec<ManagedImageNode>> {
+    let html_nodes = html_managed_image_nodes(&content.html)?;
+    if content.schema_version == 2
+        && let Some(doc) = content.document.as_ref()
+    {
+        let doc_nodes = tiptap_managed_image_nodes(doc)?;
+        let html_ids: Vec<&str> = html_nodes.iter().map(|n| n.resource_id.as_str()).collect();
+        let doc_ids: Vec<&str> = doc_nodes.iter().map(|n| n.resource_id.as_str()).collect();
+        if html_ids != doc_ids {
+            return Err(CommandError::new(
+                "QUESTION_RESOURCE_RELATIONSHIP_MISMATCH",
+                "题目文档 JSON 与 HTML 中的受管图片不一致，请重新打开题目后再保存。",
+            ));
+        }
+        // 合并保留双方更完整的 node_id
+        let merged = doc_nodes
+            .into_iter()
+            .zip(html_nodes)
+            .map(|(doc_node, html_node)| ManagedImageNode {
+                resource_id: doc_node.resource_id,
+                node_id: doc_node.node_id.or(html_node.node_id),
+            })
+            .collect();
+        return Ok(merged);
+    }
+    Ok(html_nodes)
+}
+
 pub(crate) fn managed_image_resource_ids(content: &RichContentApi) -> CommandResult<Vec<String>> {
     managed_image_nodes(content)
         .map(|nodes| nodes.into_iter().map(|node| node.resource_id).collect())
+}
+
+/// 容错提取富文本 HTML 与 Tiptap JSON 中的全部合法受管图片资源 ID，跳过单个格式损坏的 UUID，
+/// 专用于升级迁移回填草稿引用，避免单条脏节点或仅存于 document 的图片漏登记。
+pub(crate) fn managed_image_resource_ids_lossy(content: &RichContentApi) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let fragment = Html::parse_fragment(&content.html);
+    if let Ok(selector) = Selector::parse("img[data-resource-id]") {
+        for image in fragment.select(&selector) {
+            if let Some(raw) = image.value().attr("data-resource-id").map(str::trim)
+                && !raw.is_empty()
+                && let Some(valid) = crate::infra::normalize_uuid(raw)
+                && seen.insert(valid.clone())
+            {
+                ids.push(valid);
+            }
+        }
+    }
+    if let Some(doc) = content.document.as_ref() {
+        for (raw_resource_id, _) in tiptap_raw_managed_image_attrs(doc) {
+            if let Some(valid) = crate::infra::normalize_uuid(raw_resource_id)
+                && seen.insert(valid.clone())
+            {
+                ids.push(valid);
+            }
+        }
+    }
+    ids
 }
 
 pub(crate) fn reconcile_question_resource_refs(
@@ -1033,8 +1234,8 @@ pub(crate) fn validate_resource_ref_shape(
     }
     let mut node_ids = HashSet::with_capacity(refs.len());
     for item in refs {
-        let node_id = canonical_uuid(&item.node_id, "图片节点 ID")?;
-        let resource_id = canonical_uuid(&item.resource_id, "图片资源 ID")?;
+        let node_id = normalize_uuid_field(&item.node_id, "图片节点 ID")?;
+        let resource_id = normalize_uuid_field(&item.resource_id, "图片资源 ID")?;
         if node_id != item.node_id || resource_id != item.resource_id {
             return Err(CommandError::validation(
                 "图片节点和资源 ID 必须使用规范 UUID 格式。",
@@ -1052,7 +1253,7 @@ pub(crate) fn validate_resource_ref_shape(
                     .option_id
                     .as_deref()
                     .ok_or_else(|| CommandError::validation("选项图片必须关联具体选项。"))?;
-                let option_id = canonical_uuid(option_id, "图片关联选项 ID")?;
+                let option_id = normalize_uuid_field(option_id, "图片关联选项 ID")?;
                 if item.option_id.as_deref() != Some(option_id.as_str()) {
                     return Err(CommandError::validation(
                         "图片关联选项 ID 必须使用规范 UUID 格式。",
@@ -1147,7 +1348,53 @@ pub(crate) fn read_managed_resource_file(
 ) -> CommandResult<Vec<u8>> {
     validate_relative_resource_path(rel_path)?;
     let root = canonical_directory(resources_root, "资源目录")?;
-    let candidate = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // 在 canonicalize 之前先对受管资源根目录下的每一级相对路径组件及目标文件执行
+    // symlink_metadata 与重解析点校验，防止符号链接或目录联接点被提前解引用绕过检查。
+    let components = Path::new(rel_path)
+        .components()
+        .map(|component| match component {
+            Component::Normal(segment) => Ok(segment),
+            _ => Err(CommandError::new(
+                "RESOURCE_PATH_UNSAFE",
+                "数据库中的图片资源路径不安全。",
+            )),
+        })
+        .collect::<CommandResult<Vec<_>>>()?;
+    if components.is_empty() {
+        return Err(CommandError::new(
+            "RESOURCE_PATH_UNSAFE",
+            "数据库中的图片资源路径不安全。",
+        ));
+    }
+    let mut candidate = root.clone();
+    for (index, segment) in components.iter().enumerate() {
+        candidate.push(segment);
+        let metadata = fs::symlink_metadata(&candidate).map_err(|error| {
+            CommandError::new(
+                "RESOURCE_FILE_UNAVAILABLE",
+                format!("图片资源文件无法访问：{error}"),
+            )
+        })?;
+        if is_symlink_or_reparse_point(&metadata) {
+            return Err(CommandError::new(
+                "RESOURCE_PATH_UNSAFE",
+                "图片资源路径包含符号链接或重解析点。",
+            ));
+        }
+        let is_leaf = index + 1 == components.len();
+        if is_leaf && !metadata.is_file() {
+            return Err(CommandError::new(
+                "RESOURCE_FILE_INVALID",
+                "图片资源不是安全的普通文件，或文件大小与数据库不一致。",
+            ));
+        }
+        if !is_leaf && !metadata.is_dir() {
+            return Err(CommandError::new(
+                "RESOURCE_PATH_UNSAFE",
+                "图片资源中间路径不是安全的真实目录。",
+            ));
+        }
+    }
     let canonical = fs::canonicalize(&candidate).map_err(|error| {
         CommandError::new(
             "RESOURCE_FILE_UNAVAILABLE",
@@ -1188,7 +1435,10 @@ fn read_file_bounded(path: &Path, expected_size: u64) -> CommandResult<Vec<u8>> 
             format!("无法读取图片资源信息：{error}"),
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != expected_size {
+    if is_symlink_or_reparse_point(&metadata)
+        || !metadata.is_file()
+        || metadata.len() != expected_size
+    {
         return Err(CommandError::new(
             "RESOURCE_FILE_INVALID",
             "图片资源不是安全的普通文件，或文件大小与数据库不一致。",
@@ -1246,7 +1496,7 @@ fn canonical_directory(path: &Path, label: &str) -> CommandResult<PathBuf> {
             format!("无法检查{label}：{error}"),
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(CommandError::new(
             "RESOURCE_DIRECTORY_UNSAFE",
             format!("{label}不是安全的真实目录。"),
@@ -1269,21 +1519,37 @@ fn ensure_child_directory(parent: &Path, name: &str) -> CommandResult<PathBuf> {
     }
     let path = parent.join(name);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+        Ok(metadata) if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() => {
             return Err(CommandError::new(
                 "RESOURCE_DIRECTORY_UNSAFE",
                 "受管资源子目录不是安全的真实目录。",
             ));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(&path).map_err(|error| {
-                CommandError::new(
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&path) {
+            Ok(()) => {}
+            // 并发写入同一哈希前缀子目录时允许 AlreadyExists，随后复检确认其为安全真实目录。
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&path).map_err(|meta_error| {
+                    CommandError::new(
+                        "RESOURCE_DIRECTORY_UNAVAILABLE",
+                        format!("无法检查受管资源子目录：{meta_error}"),
+                    )
+                })?;
+                if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+                    return Err(CommandError::new(
+                        "RESOURCE_DIRECTORY_UNSAFE",
+                        "受管资源子目录不是安全的真实目录。",
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(CommandError::new(
                     "RESOURCE_DIRECTORY_CREATE_FAILED",
                     format!("无法创建受管资源子目录：{error}"),
-                )
-            })?;
-        }
+                ));
+            }
+        },
         Err(error) => {
             return Err(CommandError::new(
                 "RESOURCE_DIRECTORY_UNAVAILABLE",
@@ -1317,25 +1583,15 @@ fn path_exists(path: &Path) -> CommandResult<bool> {
     }
 }
 
-fn canonical_uuid(value: &str, label: &str) -> CommandResult<String> {
+/// 宽松解析并规范化 UUID 字段为 36 字符小写标准格式，拒绝前后空白字符。
+fn normalize_uuid_field(value: &str, label: &str) -> CommandResult<String> {
     if value.trim() != value {
         return Err(CommandError::validation(format!(
             "{label}前后不能包含空白字符。"
         )));
     }
-    Uuid::parse_str(value)
-        .map(|id| id.to_string())
-        .map_err(|_| CommandError::validation(format!("{label}无效。")))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        result.push(char::from(HEX[usize::from(byte >> 4)]));
-        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    result
+    crate::infra::normalize_uuid(value)
+        .ok_or_else(|| CommandError::validation(format!("{label}无效。")))
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -1365,19 +1621,9 @@ fn encode_base64(bytes: &[u8]) -> String {
     output
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
     use sqlx::Connection;
 
     fn import_payload(filename: &str, parser: &str, session_id: &str) -> WordImportDraftPayloadApi {
@@ -1386,12 +1632,59 @@ mod tests {
             source_file_name: filename.to_owned(),
             source_file_size: 1234,
             parser_version: parser.to_owned(),
+            choice_answer_review_version: None,
             import_session_id: Some(session_id.to_owned()),
             source_item_count: None,
             omitted_item_count: 0,
             active_item_id: None,
             items: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn old_excel_review_progress_round_trips_without_changing_the_import_session() {
+        use super::super::drafts::{get_word_import_draft, save_word_import_draft};
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let draft_id = Uuid::now_v7().to_string();
+        let session_id = Uuid::now_v7().to_string();
+        let mut payload = import_payload("旧题库.xlsx", "xlsx-text-v2", &session_id);
+        let mut tx = pool.begin().await.unwrap();
+        insert_import_session(
+            &mut tx,
+            NewImportSession {
+                draft_id: &draft_id,
+                session_id: &session_id,
+                payload: &payload,
+                source_sha256: &[1; 32],
+                diagnostics_json: "[]",
+                now: 123,
+                conflict_message: "existing import",
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            get_word_import_draft(&pool)
+                .await
+                .unwrap()
+                .unwrap()
+                .payload
+                .choice_answer_review_version,
+            None
+        );
+        payload.choice_answer_review_version = Some(1);
+        save_word_import_draft(&pool, &payload).await.unwrap();
+        let saved = get_word_import_draft(&pool).await.unwrap().unwrap().payload;
+        assert_eq!(saved.import_session_id, Some(session_id));
+        assert_eq!(saved.parser_version, "xlsx-text-v2");
+        assert_eq!(saved.choice_answer_review_version, Some(1));
+        pool.close().await;
     }
 
     #[tokio::test]
@@ -1646,7 +1939,7 @@ mod tests {
     async fn stores_identical_new_images_once_and_reuses_the_resource_id() {
         let root =
             std::env::temp_dir().join(format!("zhitiku-managed-image-{}", Uuid::now_v7().simple()));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let data_base64 = encode_base64(&test_png(32, 16));
         let payloads = store_managed_images(
             database.pool(),
@@ -1682,20 +1975,74 @@ mod tests {
 
         database.close().await;
         drop(database);
-        let retry_delays_ms = [20, 50, 100, 200, 400, 800, 1_000, 1_500];
-        for (attempt, delay_ms) in retry_delays_ms.into_iter().enumerate() {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error)
-                    if matches!(error.raw_os_error(), Some(32 | 33))
-                        && attempt + 1 < retry_delays_ms.len() =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                Err(error) => panic!("failed to clean managed image test directory: {error}"),
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_store_managed_images_converges_on_single_canonical_resource() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-managed-image-concurrent-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = Arc::new(crate::api::open_database(&root, "test").await.unwrap());
+        let data_base64 = encode_base64(&test_png(48, 24));
+        let worker_count = 8usize;
+        let barrier = Arc::new(Barrier::new(worker_count));
+
+        let mut tasks = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let db = Arc::clone(&database);
+            let gate = Arc::clone(&barrier);
+            let payload = data_base64.clone();
+            tasks.push(tokio::spawn(async move {
+                gate.wait().await;
+                store_managed_images(
+                    db.pool(),
+                    db.paths(),
+                    StoreManagedImagesRequestApi {
+                        images: vec![super::super::models::StoreManagedImageInputApi {
+                            data_base64: payload,
+                            original_filename: Some(format!("race-{index}.png")),
+                        }],
+                    },
+                )
+                .await
+            }));
+        }
+
+        let mut canonical_id = None;
+        for task in tasks {
+            let payloads = task
+                .await
+                .expect("concurrent store task must not panic")
+                .expect("concurrent identical image store must succeed");
+            assert_eq!(payloads.len(), 1);
+            if let Some(expected_id) = &canonical_id {
+                assert_eq!(&payloads[0].resource_id, expected_id);
+            } else {
+                canonical_id = Some(payloads[0].resource_id.clone());
             }
         }
+
+        let resource_id = canonical_id.expect("at least one resource id");
+        let resource_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resources")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(resource_count, 1);
+
+        let loaded = get_managed_image(database.pool(), database.paths(), &resource_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.resource_id, resource_id);
+        assert_eq!((loaded.width_px, loaded.height_px), (Some(48), Some(24)));
+
+        database.close().await;
+        drop(database);
+        crate::db::remove_test_root(&root).await;
     }
 
     #[test]
@@ -1727,5 +2074,112 @@ mod tests {
 
         fs::remove_file(image_path).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn wps_clipboard_images_enforce_actual_read_total_budget() {
+        let directory = std::env::temp_dir().join(format!("ksohtml{}", Uuid::now_v7().as_u128()));
+        fs::create_dir(&directory).unwrap();
+        let first_bytes = test_png(30, 16);
+        let second_bytes = test_png(40, 20);
+        let first_path = directory.join("wps1.png");
+        let second_path = directory.join("wps2.png");
+        fs::write(&first_path, &first_bytes).unwrap();
+        fs::write(&second_path, &second_bytes).unwrap();
+
+        let first_len = u64::try_from(first_bytes.len()).unwrap();
+        let second_len = u64::try_from(second_bytes.len()).unwrap();
+
+        // 1. 单文件有界读取在剩余预算不足时立即截断报错，不依赖过期 metadata.len()
+        assert_eq!(
+            read_wps_clipboard_image_bounded(&first_path, first_len)
+                .unwrap()
+                .len(),
+            first_bytes.len()
+        );
+        let budget_err = read_wps_clipboard_image_bounded(&first_path, first_len - 1)
+            .expect_err("file exceeding remaining total budget must be rejected");
+        assert_eq!(budget_err.code, "VALIDATION_ERROR");
+
+        // 2. 多图累加按实读 bytes.len() 精确控制总预算：刚好等于上限时通过，少 1 字节即拒
+        let paths = vec![
+            first_path.to_string_lossy().into_owned(),
+            second_path.to_string_lossy().into_owned(),
+        ];
+        let exact_ok = read_wps_clipboard_images_with_max_total(
+            ReadWpsClipboardImagesRequestApi {
+                paths: paths.clone(),
+            },
+            first_len + second_len,
+        )
+        .unwrap();
+        assert_eq!(exact_ok.len(), 2);
+
+        let over_err = read_wps_clipboard_images_with_max_total(
+            ReadWpsClipboardImagesRequestApi { paths },
+            first_len + second_len - 1,
+        )
+        .expect_err("cumulative actual read bytes exceeding total budget must be rejected");
+        assert_eq!(over_err.code, "VALIDATION_ERROR");
+
+        fs::remove_file(first_path).unwrap();
+        fs::remove_file(second_path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn read_managed_resource_file_rejects_intermediate_reparse_point_before_canonicalize() {
+        let scratch = tempfile::tempdir().unwrap();
+        let resources_root = scratch.path().join("resources");
+        let real_sub = resources_root.join("aa");
+        let linked_sub = resources_root.join("bb");
+        fs::create_dir_all(&real_sub).unwrap();
+
+        let payload = test_png(16, 16);
+        let file_path = real_sub.join("sample.png");
+        fs::write(&file_path, &payload).unwrap();
+        let expected_sha = Sha256::digest(&payload);
+        let expected_size = u64::try_from(payload.len()).unwrap();
+
+        // 在受管资源目录内部创建指向同目录内真实子目录的联接点/软链，
+        // 若先 canonicalize 会因为解析后仍在 root 内而被绕过，必须在 canonicalize 前逐级拦截。
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked_sub)
+                .arg(&real_sub)
+                .status()
+                .expect("failed to invoke mklink /J");
+            assert!(status.success(), "mklink /J must succeed on NTFS");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_sub, &linked_sub)
+                .expect("symlink creation must succeed");
+        }
+
+        let ok_bytes = read_managed_resource_file(
+            &resources_root,
+            "aa/sample.png",
+            expected_sha.as_slice(),
+            expected_size,
+        )
+        .unwrap();
+        assert_eq!(ok_bytes, payload);
+
+        let link_err = read_managed_resource_file(
+            &resources_root,
+            "bb/sample.png",
+            expected_sha.as_slice(),
+            expected_size,
+        )
+        .expect_err("intermediate reparse point / symlink must be rejected before canonicalize");
+        assert_eq!(link_err.code, "RESOURCE_PATH_UNSAFE");
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&linked_sub);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&linked_sub);
     }
 }

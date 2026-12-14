@@ -190,7 +190,10 @@ function request(): RandomDrawRequest {
     countMode: countMode.value,
     totalCount: countMode.value === 'total' ? requestedTotal.value : 0,
     questionTypeCounts: countMode.value === 'by_type'
-      ? Object.fromEntries(enabledTypes.value.map((type) => [type.code, counts.value[type.code] ?? 0]))
+      ? Object.fromEntries(enabledTypes.value.map((type) => [
+          type.code,
+          Math.max(0, Math.trunc(Number(counts.value[type.code]) || 0)),
+        ]))
       : {},
   }
 }
@@ -366,7 +369,7 @@ onBeforeUnmount(() => {
 
       <div v-if="countMode === 'total'" class="batch-draw-total-row">
         <span>本次随机抽取</span>
-        <el-input-number v-model="totalCount" :disabled="drawing" :min="1" :max="MAX_RANDOM_DRAW_QUESTIONS" />
+        <el-input-number v-model="totalCount" :disabled="drawing" :min="1" :max="MAX_RANDOM_DRAW_QUESTIONS" :step="1" :precision="0" step-strictly />
         <span>道</span>
         <span class="available-total">当前剩余可用 {{ loaded ? analysis.availableTotal : analyzing ? '读取中…' : '—' }} 道</span>
       </div>
@@ -379,6 +382,9 @@ onBeforeUnmount(() => {
             :disabled="drawing"
             :min="0"
             :max="MAX_RANDOM_DRAW_QUESTIONS"
+            :step="1"
+            :precision="0"
+            step-strictly
             size="small"
           />
           <span>{{ loaded ? `${analysis.availableByType[definition.code] ?? 0} 道` : analyzing ? '读取中…' : '—' }}</span>
@@ -458,8 +464,8 @@ onBeforeUnmount(() => {
   gap: 12px;
   min-height: 64px;
   padding: 0 16px;
-  border: 1px solid var(--app-border-color, #dcdfe6);
-  border-radius: 8px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
 }
 
 .available-total {
@@ -469,8 +475,8 @@ onBeforeUnmount(() => {
 
 .type-count-table {
   overflow: hidden;
-  border: 1px solid var(--app-border-color, #dcdfe6);
-  border-radius: 8px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
 }
 
 .batch-type-table {
@@ -493,11 +499,11 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 1;
   color: var(--el-text-color-secondary);
-  background: var(--el-fill-color-light);
+  background: var(--tk-bg-sidebar);
 }
 
 .type-count-row + .type-count-row {
-  border-top: 1px solid var(--app-border-color, #dcdfe6);
+  border-top: 1px solid var(--tk-border-subtle);
 }
 
 @media (max-width: 760px) {

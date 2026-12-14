@@ -1,4 +1,5 @@
 import type { NodeViewRenderer } from '@tiptap/core'
+import { normalizeManagedResourceId } from './resourceId'
 
 export interface EditorImageSource {
   src: string
@@ -93,7 +94,9 @@ export function createEditorImageNodeView(sources: ImageSourceProvider): NodeVie
 
     const loadSource = (retry = false) => {
       if (!retry && sourceState !== 'idle') return
-      const resourceId = String(currentNode.attrs.resourceId ?? '').trim()
+      const resourceId = normalizeManagedResourceId(
+        currentNode.attrs.resourceId == null ? null : String(currentNode.attrs.resourceId),
+      )
       if (!resourceId) {
         const src = String(currentNode.attrs.src ?? '')
         if (src) {
@@ -128,7 +131,9 @@ export function createEditorImageNodeView(sources: ImageSourceProvider): NodeVie
 
     const updateDom = () => {
       const attrs = currentNode.attrs as Record<string, unknown>
-      const resourceId = String(attrs.resourceId ?? '').trim()
+      const resourceId = normalizeManagedResourceId(
+        attrs.resourceId == null ? null : String(attrs.resourceId),
+      )
       const src = String(attrs.src ?? '')
       const identity = resourceId ? `resource:${resourceId}` : `src:${src}`
       if (identity !== sourceIdentity) {
@@ -193,6 +198,7 @@ export function createEditorImageNodeView(sources: ImageSourceProvider): NodeVie
     }
 
     const commitSize = (width: number, ratio: number | null) => {
+      if (!editor.isEditable) return
       const position = getPos()
       if (destroyed || editor.isDestroyed || typeof position !== 'number') return
       const atPosition = editor.state.doc.nodeAt(position)
@@ -209,6 +215,7 @@ export function createEditorImageNodeView(sources: ImageSourceProvider): NodeVie
     }
 
     handle.addEventListener('pointerdown', (event) => {
+      if (!editor.isEditable) return
       if (event.button > 0 || event.isPrimary === false || !image.getAttribute('src') || sourceState === 'error') return
       event.preventDefault()
       event.stopPropagation()
@@ -262,6 +269,7 @@ export function createEditorImageNodeView(sources: ImageSourceProvider): NodeVie
       try { handle.setPointerCapture?.(event.pointerId) } catch { /* Window listeners also cover an uncaptured pointer. */ }
     })
     handle.addEventListener('keydown', (event) => {
+      if (!editor.isEditable) return
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       event.preventDefault()
       event.stopPropagation()

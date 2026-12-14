@@ -2,3 +2,5 @@
 # stable across Windows and Unix checkouts so CRLF conversion cannot make an
 # existing user database look as if its migration history was modified.
 src-tauri/migrations/*.sql text eol=lf
+website/deploy/*.sh text eol=lf
+website/deploy/*.conf text eol=lf

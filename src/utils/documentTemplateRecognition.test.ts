@@ -331,4 +331,176 @@ describe('labeled document question recognition', () => {
     expect(result.questions).toHaveLength(1)
     expect(result.questions[0]?.draft.stem.plainText).toBe('说明模板兼容功能。')
   })
+
+  it('does not treat separator text followed by an empty-alt image or empty mathNode as a question separator', () => {
+    const source = {
+      schemaVersion: 2 as const,
+      editor: 'tiptap' as const,
+      html: '<p>题目：观察下图</p><p>---<img src="data:image/png;base64,AA" alt=""></p><p>答案：如图所示</p>',
+      plainText: '题目：观察下图\n---\n答案：如图所示',
+      document: {
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: '题目：观察下图' }] },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '---' },
+              { type: 'image', attrs: { src: 'data:image/png;base64,AA', alt: '' } },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：如图所示' }] },
+        ],
+      },
+    }
+    const result = recognizeLabeledQuestionDocument(source)
+
+    expect(result.questions).toHaveLength(1)
+    expect(result.questions[0]?.draft.stem.html).toContain('<img')
+    expect(result.questions[0]?.draft.stem.plainText).toContain('---')
+    expect(result.questions[0]?.draft.answer.plainText).toBe('如图所示')
+  })
+
+  it('recognizes numbered stems immediately followed by mathNode or image without dropping or merging questions', () => {
+    // 覆盖首题 `1. [mathNode]`、续题 `2. [mathNode]`、点后无空格图片以及 `题目：1. [mathNode]`，同时防止小数 `1.2 [mathNode]` 误拆
+    const source: RichContent = {
+      schemaVersion: 2,
+      editor: 'tiptap',
+      editorVersion: '3.31.0',
+      html: '',
+      plainText: '1. x^2+1=0\n答案：无实数解\n解析：1.2 \\times 10^3 不是新题\n2. y=2x\n答案：正比例函数\n题目：1. a+b=c\n答案：等式',
+      document: {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '1. ' },
+              { type: 'mathNode', attrs: { latex: 'x^2+1=0' } },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：无实数解' }] },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '解析：' },
+            ],
+          },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '1.2' },
+              { type: 'mathNode', attrs: { latex: '\\times 10^3' } },
+              { type: 'text', text: ' 不是新题' },
+            ],
+          },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '2.' },
+              { type: 'mathNode', attrs: { latex: 'y=2x' } },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：正比例函数' }] },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '题目：1. ' },
+              { type: 'mathNode', attrs: { latex: 'a+b=c' } },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：等式' }] },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: '4.' },
+              { type: 'image', attrs: { src: 'data:image/png;base64,AA', alt: '几何图' } },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：略' }] },
+        ],
+      },
+    }
+
+    const result = recognizeLabeledQuestionDocument(source)
+
+    expect(result.questions).toHaveLength(4)
+    expect(result.questions[0]?.draft.stem.plainText).toBe('x^2+1=0')
+    expect(result.questions[0]?.draft.stem.html).toContain('data-latex="x^2+1=0"')
+    expect(result.questions[0]?.draft.explanation.plainText).toContain('1.2')
+    expect(result.questions[0]?.draft.explanation.plainText).toContain('\\times 10^3')
+
+    expect(result.questions[1]?.draft.stem.plainText).toBe('y=2x')
+    expect(result.questions[1]?.draft.stem.html).toContain('data-latex="y=2x"')
+    expect(result.questions[1]?.draft.answer.plainText).toBe('正比例函数')
+
+    expect(result.questions[2]?.draft.stem.plainText).toBe('a+b=c')
+    expect(result.questions[2]?.draft.stem.html).toContain('data-latex="a+b=c"')
+    expect(result.questions[2]?.draft.answer.plainText).toBe('等式')
+
+    expect(result.questions[3]?.draft.stem.html).toContain('<img')
+    expect(result.questions[3]?.draft.stem.html).not.toContain('4.')
+    expect(result.questions[3]?.draft.answer.plainText).toBe('略')
+  })
+
+  it('prevents blockquote multi-paragraph separator fusion, sanitizes list styles and keeps reversed start=1', () => {
+    const source: RichContent = {
+      schemaVersion: 2,
+      editor: 'tiptap',
+      editorVersion: '3.31.0',
+      html: '',
+      plainText: '题目：请阅读引用内容\n-\n--\n答案：甲',
+      document: {
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: '题目：请阅读引用内容' }] },
+          {
+            type: 'blockquote',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: '-' }] },
+              { type: 'paragraph', content: [{ type: 'text', text: '--' }] },
+            ],
+          },
+          {
+            type: 'orderedList',
+            attrs: {
+              start: 1,
+              reversed: '' as unknown as boolean,
+              style: 'list-style: decimal inside',
+            },
+            content: [
+              {
+                type: 'listItem',
+                attrs: { style: 'list-style: url(https://evil.test/li.png)' },
+                content: [{ type: 'paragraph', content: [{ type: 'text', text: '条目一' }] }],
+              },
+            ],
+          },
+          {
+            type: 'bulletList',
+            attrs: { style: 'list-style: url(https://evil.test/ul.png)' },
+            content: [
+              {
+                type: 'listItem',
+                attrs: { style: 'list-style-type: upper-alpha' },
+                content: [{ type: 'paragraph', content: [{ type: 'text', text: '条目二' }] }],
+              },
+            ],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '答案：甲' }] },
+        ],
+      },
+    }
+
+    const result = recognizeLabeledQuestionDocument(source)
+
+    expect(result.questions).toHaveLength(1)
+    expect(result.questions[0]?.draft.stem.plainText).toContain('-\n--')
+    expect(result.questions[0]?.draft.stem.html).toContain('<blockquote><p>-</p><p>--</p></blockquote>')
+    expect(result.questions[0]?.draft.stem.html).toContain('<ol start="1" reversed="" style="list-style-type: decimal">')
+    expect(result.questions[0]?.draft.stem.html).toContain('<li style="list-style-type: upper-alpha">')
+    expect(result.questions[0]?.draft.stem.html).not.toContain('evil.test')
+    expect(result.questions[0]?.draft.stem.html).not.toContain('url(')
+    expect(result.questions[0]?.draft.answer.plainText).toBe('甲')
+  })
 })

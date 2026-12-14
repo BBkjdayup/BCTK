@@ -20,12 +20,15 @@ import {
   suggestedPaperDocxName,
   templateExportAvailability,
 } from '../utils/paperExport'
+import { paperLayoutSourceSignature } from '../utils/paperSourceSignature'
 
 export interface PaperExportPreparation {
   title: string
   contentMode: ExportContentMode
   templateId: string
 }
+
+const NO_TEMPLATE_EXPORT_VALUE = ''
 
 const props = defineProps<{
   modelValue: boolean
@@ -54,6 +57,7 @@ const outputPath = ref('')
 const exportResult = ref<PaperDocxExportResult | null>(null)
 const desktopAvailable = isDesktopRuntime()
 const router = useRouter()
+let initializeSequence = 0
 
 const visible = computed({
   get: () => props.modelValue,
@@ -69,6 +73,32 @@ const selectedTemplate = computed(() => templates.value.find((item) => item.id =
 const selectedAvailability = computed(() => selectedTemplate.value
   ? templateExportAvailability(selectedTemplate.value, contentMode.value)
   : null)
+const hasCanvasLayout = computed(() => Boolean(
+  props.paper.layout?.data?.main
+  && Array.isArray(props.paper.layout.data.main)
+  && props.paper.layout.data.main.length > 0,
+))
+const normalizedFormTitle = computed(() => paperTitle.value.trim().normalize('NFKC').trim())
+const normalizedPaperTitle = computed(() => props.paper.title.trim().normalize('NFKC').trim())
+const canvasPreferredTemplateId = computed(() => props.paper.preferredTemplateId ?? NO_TEMPLATE_EXPORT_VALUE)
+const matchesCanvasHeaderAndMode = computed(() => (
+  hasCanvasLayout.value
+  && normalizedFormTitle.value === normalizedPaperTitle.value
+  && contentMode.value === props.paper.exportContentMode
+))
+const canExportWithoutTemplate = computed(() => matchesCanvasHeaderAndMode.value)
+const usingDirectCanvasExport = computed(() => (
+  selectedTemplateId.value === NO_TEMPLATE_EXPORT_VALUE && canExportWithoutTemplate.value
+))
+const willExportCanvasLayout = computed(() => (
+  usingDirectCanvasExport.value
+  || (matchesCanvasHeaderAndMode.value && selectedTemplateId.value === canvasPreferredTemplateId.value)
+))
+const canvasLayoutStale = computed(() => Boolean(
+  hasCanvasLayout.value
+  && props.paper.layout
+  && props.paper.layout.sourceSignature !== paperLayoutSourceSignature(props.paper),
+))
 const contentRisk = computed(() => inspectPaperExportContent(props.paper, contentMode.value))
 const requiredAnchorsText = computed(() => requiredTemplateAnchors(contentMode.value).join('、'))
 const canExport = computed(() => desktopAvailable
@@ -77,7 +107,7 @@ const canExport = computed(() => desktopAvailable
   && Boolean(props.paper.items.length)
   && Boolean(paperTitle.value.trim())
   && Boolean(outputPath.value)
-  && Boolean(selectedAvailability.value?.usable)
+  && Boolean(usingDirectCanvasExport.value || selectedAvailability.value?.usable)
   && !contentRisk.value.hasUnsupportedContent)
 
 watch(
@@ -91,19 +121,27 @@ watch(
 watch(contentMode, () => {
   formError.value = ''
   exportResult.value = null
-  if (!selectedAvailability.value?.usable) selectPreferredTemplate()
+  if (!usingDirectCanvasExport.value && !selectedAvailability.value?.usable) {
+    selectPreferredTemplate()
+  }
 })
 
 function selectPreferredTemplate() {
   const options = usableTemplates.value
+  // 若用户在排版与打印页明确选了“不使用模板（标准 A4）”，默认保持按当前排版直接导出。
+  if (canExportWithoutTemplate.value && !props.paper.preferredTemplateId) {
+    selectedTemplateId.value = NO_TEMPLATE_EXPORT_VALUE
+    return
+  }
   const preferred = options.find(({ template }) => template.id === props.paper.preferredTemplateId)
     ?? options.find(({ template }) => template.id === defaultTemplateId.value)
     ?? options.find(({ template }) => template.isDefault)
     ?? options[0]
-  selectedTemplateId.value = preferred?.template.id ?? ''
+  selectedTemplateId.value = preferred?.template.id ?? NO_TEMPLATE_EXPORT_VALUE
 }
 
 async function initialize() {
+  const sequence = ++initializeSequence
   loading.value = true
   loadError.value = ''
   formError.value = ''
@@ -117,14 +155,16 @@ async function initialize() {
       backend.listTemplates(),
       backend.getSettings(),
     ])
+    if (sequence !== initializeSequence || !props.modelValue) return
     templates.value = loadedTemplates
     defaultTemplateId.value = settings.defaultTemplateId ?? null
     filenamePattern.value = settings.exportFilenamePattern || '{title}_{date}'
     selectPreferredTemplate()
   } catch (reason) {
+    if (sequence !== initializeSequence || !props.modelValue) return
     loadError.value = errorMessage(reason, '读取模板和导出设置失败，请重试。')
   } finally {
-    loading.value = false
+    if (sequence === initializeSequence) loading.value = false
   }
 }
 
@@ -157,7 +197,9 @@ async function exportPaper() {
     const savedPaper = await props.preparePaper(preparation)
     emit('paper-saved', savedPaper)
 
-    exportStage.value = '正在读取模板并生成 Word 文件…'
+    exportStage.value = willExportCanvasLayout.value
+      ? '正在按排版页面格式生成 Word 文件…'
+      : '正在读取模板并生成 Word 文件…'
     const result = await backend.exportPaperDocx({
       paperId: savedPaper.id,
       expectedPaperRowVersion: savedPaper.rowVersion,
@@ -271,7 +313,7 @@ function goToTemplateConfiguration() {
           <div><dt>输出内容</dt><dd>{{ EXPORT_CONTENT_MODE_LABELS[exportResult.contentMode] }}</dd></div>
         </dl>
         <el-alert type="info" :closable="false" show-icon>
-          公式已导出为 Word/WPS 可编辑公式，受管图片和普通表格也会保留；文字继续继承模板样式。请在 Word 或 WPS 中打开文件核对分页后再打印。
+          公式已导出为 Word/WPS 可编辑公式，受管图片、表格及排版格式已写入文档。请在 Word 或 WPS 中打开文件核对分页后再打印。
         </el-alert>
         <div class="result-actions">
           <el-button
@@ -319,6 +361,18 @@ function goToTemplateConfiguration() {
           <el-form-item label="Word 模板" required>
             <el-select v-model="selectedTemplateId" placeholder="请选择可用模板" style="width: 100%">
               <el-option
+                v-if="hasCanvasLayout"
+                label="不使用模板（按当前排版直接导出）"
+                :value="NO_TEMPLATE_EXPORT_VALUE"
+                :disabled="!canExportWithoutTemplate"
+              >
+                <div class="template-option">
+                  <span>不使用模板（按当前排版直接导出）</span>
+                  <small v-if="!canExportWithoutTemplate">修改标题或内容模式后需先返回排版页重新生成</small>
+                  <small v-else>严格输出画布的纸张、分栏、边距与全部样式</small>
+                </div>
+              </el-option>
+              <el-option
                 v-for="option in templateOptions"
                 :key="option.template.id"
                 :label="option.template.name"
@@ -332,15 +386,19 @@ function goToTemplateConfiguration() {
                 </div>
               </el-option>
             </el-select>
-            <div v-if="!loading && !templates.length" class="field-error">
+            <div v-if="!loading && !templates.length && !canExportWithoutTemplate" class="field-error">
               还没有模板。请先导入一个 .docx 模板。
               <el-button link type="primary" @click="goToTemplateConfiguration">前往模板管理</el-button>
             </div>
-            <div v-else-if="!loading && !usableTemplates.length" class="field-error">
+            <div v-else-if="!loading && !usableTemplates.length && !canExportWithoutTemplate" class="field-error">
               当前没有适合“{{ EXPORT_CONTENT_MODE_LABELS[contentMode] }}”的模板，需要唯一的 {{ requiredAnchorsText }} 区域。
               <el-button link type="primary" @click="goToTemplateConfiguration">前往配置替换区域</el-button>
             </div>
-            <div v-else-if="!loading" class="field-help">默认模板会优先选中；不可用模板保留显示，并注明不能使用的原因。</div>
+            <div v-else-if="!loading" class="field-help">
+              {{ willExportCanvasLayout
+                ? '当前设置与「试卷排版与打印」页面一致，导出将严格保留画布排版与全部样式。'
+                : '默认模板会优先选中；不可用模板保留显示，并注明不能使用的原因。' }}
+            </div>
           </el-form-item>
 
           <el-form-item label="输出内容" required>
@@ -349,8 +407,21 @@ function goToTemplateConfiguration() {
                 <span>{{ label }}</span><small>{{ EXPORT_CONTENT_MODE_HELP[value] }}</small>
               </el-radio>
             </el-radio-group>
-            <div class="field-help">当前模式要求模板包含：{{ requiredAnchorsText }}。</div>
+            <div class="field-help">
+              {{ usingDirectCanvasExport
+                ? '将直接输出排版画布中的全部页面、分栏、字体、颜色、表格、图片与公式。'
+                : `当前模式要求模板包含：${requiredAnchorsText}。` }}
+            </div>
           </el-form-item>
+
+          <el-alert
+            v-if="willExportCanvasLayout && canvasLayoutStale"
+            type="warning"
+            :closable="false"
+            show-icon
+          >
+            排版画布生成后试卷题目、标题或显示内容有变动，本次将按画布当前显示的内容导出；如需包含最新变动，请先返回排版页点击“重新生成”。
+          </el-alert>
 
           <el-alert
             v-if="contentRisk.hasUnsupportedContent"
@@ -367,8 +438,11 @@ function goToTemplateConfiguration() {
             </ul>
             <div>更换输出内容模式，或回到提示所对应的题目进行修正。</div>
           </el-alert>
+          <el-alert v-else-if="willExportCanvasLayout" type="success" :closable="false" show-icon>
+            本次将严格按照「试卷排版与打印」页面的排版与格式导出 Word（包含纸张尺寸与方向、分栏、页边距、页眉页脚、字体字号、颜色高亮、段落对齐、行距、分页符、表格、图片及手工编辑），公式保持 Word/WPS 原生可编辑公式。
+          </el-alert>
           <el-alert v-else type="info" :closable="false" show-icon>
-            本次将导出 Word 原生可编辑公式 {{ contentRisk.mathNodeCount }} 个、受管图片 {{ contentRisk.inlineImageCount }} 个、表格 {{ contentRisk.tableCount }} 个；文字继续继承模板格式。分页以最终在 Word 或 WPS 中打开的文件为准。
+            本次将按所选模板重新生成试卷（含 Word 原生可编辑公式 {{ contentRisk.mathNodeCount }} 个、受管图片 {{ contentRisk.inlineImageCount }} 个、表格 {{ contentRisk.tableCount }} 个）；如需按排版页的手工样式导出，请保持标题、内容与模板与排版页一致。
           </el-alert>
 
           <el-form-item label="保存位置" required class="output-field">
@@ -424,37 +498,37 @@ function goToTemplateConfiguration() {
 .paper-export-dialog { min-height: 160px; display: grid; gap: 14px; }
 .export-form { display: grid; gap: 2px; }
 .export-form :deep(.el-form-item) { margin-bottom: 15px; }
-.field-help, .field-error { margin-top: 5px; font-size: 11px; line-height: 1.6; }
-.field-help { color: #64748b; }
-.field-error { color: #dc2626; }
+.field-help, .field-error { margin-top: 5px; font-size: var(--tk-text-xs); line-height: 1.6; }
+.field-help { color: var(--tk-ink-muted); }
+.field-error { color: var(--tk-danger); }
 .template-option { min-width: 0; display: flex; justify-content: space-between; gap: 12px; }
 .template-option span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.template-option em { margin-left: 6px; padding: 1px 5px; border-radius: 4px; background: #dbeafe; color: #2563eb; font-size: 9px; font-style: normal; }
-.template-option small { max-width: 330px; overflow: hidden; color: #94a3b8; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.template-option em { margin-left: 6px; padding: 1px 6px; border-radius: var(--tk-radius-pill); background: var(--tk-brand-100); color: var(--tk-brand-700); font-size: var(--tk-text-xs); font-style: normal; }
+.template-option small { max-width: 330px; overflow: hidden; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .content-mode-list { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-.content-mode-list :deep(.el-radio) { height: auto; margin: 0; padding: 9px 10px; align-items: flex-start; border: 1px solid #e2e8f0; border-radius: 6px; }
+.content-mode-list :deep(.el-radio) { height: auto; margin: 0; padding: 10px 12px; align-items: flex-start; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-sm); background: var(--tk-bg-surface); }
 .content-mode-list :deep(.el-radio__label) { display: grid; gap: 3px; white-space: normal; }
-.content-mode-list small { color: #64748b; font-size: 10px; line-height: 1.45; }
+.content-mode-list small { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.45; }
 .output-picker { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .output-field :deep(.el-form-item__content) { display: block; }
-.export-stage { padding: 11px; border-radius: 6px; background: #eff6ff; color: #1d4ed8; font-size: 12px; text-align: center; }
+.export-stage { padding: 12px; border: 1px solid var(--tk-brand-200); border-radius: var(--tk-radius-sm); background: var(--tk-brand-50); color: var(--tk-brand-700); font-size: var(--tk-text-xs); text-align: center; }
 .risk-list { margin: 6px 0; padding-left: 18px; }
 .export-success { padding: 6px 0 12px; display: flex; align-items: center; justify-content: center; gap: 14px; }
-.export-success__icon { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; background: #dcfce7; color: #15803d; font-size: 24px; font-weight: 700; }
+.export-success__icon { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; background: var(--tk-success-soft); color: var(--tk-success); font-size: 24px; font-weight: 700; }
 .export-success h3 { margin: 0 0 5px; font-size: 18px; }
-.export-success p { margin: 0; color: #64748b; font-size: 11px; }
-.result-details { margin: 0; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; }
-.result-details > div { min-height: 42px; padding: 8px 12px; display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: center; border-bottom: 1px solid #edf1f5; font-size: 11px; }
+.export-success p { margin: 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); }
+.result-details { margin: 0; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-sm); overflow: hidden; background: var(--tk-bg-sidebar); }
+.result-details > div { min-height: 42px; padding: 8px 12px; display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: center; border-bottom: 1px solid var(--tk-border-subtle); font-size: var(--tk-text-xs); }
 .result-details > div:last-child { border-bottom: 0; }
-.result-details dt { color: #64748b; }
-.result-details dd { margin: 0; color: #1f2937; font-weight: 600; }
+.result-details dt { color: var(--tk-ink-muted); }
+.result-details dd { margin: 0; color: var(--tk-ink-primary); font-weight: 600; }
 .path-value { overflow-wrap: anywhere; }
 .result-actions { display: flex; justify-content: center; gap: 8px; }
 .diagnostic-list { display: grid; gap: 7px; }
-.diagnostic-list h4 { margin: 2px 0; font-size: 12px; }
-.diagnostic-list article { padding: 9px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; border: 1px solid #e2e8f0; border-radius: 6px; }
-.diagnostic-list article > div { min-width: 0; display: grid; gap: 3px; font-size: 11px; }
-.diagnostic-list span { color: #64748b; line-height: 1.5; }
-.diagnostic-list code { color: #94a3b8; font-size: 9px; overflow-wrap: anywhere; }
+.diagnostic-list h4 { margin: 2px 0; font-size: var(--tk-text-xs); }
+.diagnostic-list article { padding: 9px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-xs); background: var(--tk-bg-sidebar); }
+.diagnostic-list article > div { min-width: 0; display: grid; gap: 3px; font-size: var(--tk-text-xs); }
+.diagnostic-list span { color: var(--tk-ink-muted); line-height: 1.5; }
+.diagnostic-list code { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); overflow-wrap: anywhere; }
 @media (max-width: 680px) { .content-mode-list { grid-template-columns: 1fr; } }
 </style>

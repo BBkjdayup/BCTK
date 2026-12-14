@@ -32,14 +32,14 @@ describe('expectedWordImportReviewParserVersion', () => {
 
 describe('isDocumentEntryReviewDraft', () => {
   it('recognizes the draft by its stored source instead of the current route', () => {
-    expect(isDocumentEntryReviewDraft('文档式批量录入.docx', '文档式批量录入.docx')).toBe(true)
+    expect(isDocumentEntryReviewDraft('文档式批量录入.docx', '文档式批量录入.docx', 'w1-ooxml-images-5')).toBe(true)
   })
 
   it('treats the DOCX extension as case-insensitive on Windows', () => {
-    expect(isDocumentEntryReviewDraft(' 文档式批量录入.DOCX ', '文档式批量录入.docx')).toBe(true)
+    expect(isDocumentEntryReviewDraft(' 文档式批量录入.DOCX ', '文档式批量录入.docx', 'w1-ooxml-images-5')).toBe(true)
   })
 
   it('does not classify a real Word source as a document-entry draft', () => {
-    expect(isDocumentEntryReviewDraft('期末试题.docx', '文档式批量录入.docx')).toBe(false)
+    expect(isDocumentEntryReviewDraft('期末试题.docx', '文档式批量录入.docx', 'w1-ooxml-images-5')).toBe(false)
   })
 })

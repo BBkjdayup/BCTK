@@ -5,13 +5,21 @@ import { Delete, EditPen, Plus, Search } from '@element-plus/icons-vue'
 import { useAppStore } from '../stores/app'
 import { errorMessage } from '../services/errors'
 import type { Tag } from '../types/domain'
+import { formatDate } from '../utils/formatters'
 
 const appStore = useAppStore()
 const keyword = ref('')
 const currentPage = ref(1)
 const pageSize = 8
 const selectedTagId = ref<string>()
-const palette = ['#2563eb', '#f59e0b', '#0f9f9a', '#7c3aed', '#ec4899', '#16a34a']
+const palette = [
+  'var(--tk-chart-1)',
+  'var(--tk-chart-4)',
+  'var(--tk-chart-3)',
+  'var(--tk-chart-2)',
+  'var(--tk-chart-7)',
+  'var(--tk-chart-5)',
+]
 
 const filteredTags = computed<Tag[]>(() => {
   const query = keyword.value.trim().normalize('NFKC').toLocaleLowerCase('zh-CN')
@@ -121,15 +129,7 @@ async function deleteTag(tag: Tag) {
 function tagColor(tag: Tag) {
   let hash = 0
   for (const character of tag.id) hash = (hash * 31 + character.charCodeAt(0)) >>> 0
-  return palette[hash % palette.length] ?? palette[0] ?? '#2563eb'
-}
-
-function formatDate(value: number) {
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(value)
+  return palette[hash % palette.length] ?? palette[0] ?? 'var(--tk-chart-1)'
 }
 
 function rowClassName({ row }: { row: Tag }) {
@@ -241,8 +241,8 @@ function rowClassName({ row }: { row: Tag }) {
 }
 
 .search-card__actions > span {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   white-space: nowrap;
 }
 
@@ -263,22 +263,23 @@ function rowClassName({ row }: { row: Tag }) {
 
 .tag-chip {
   height: 34px;
-  padding: 0 11px;
+  padding: 0 12px;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  border: 1px solid #dbe3ee;
-  border-radius: 7px;
-  background: white;
-  color: #334155;
-  font-size: 11px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+  transition: border-color var(--tk-dur-fast) ease, background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
 }
 
 .tag-chip:hover,
 .tag-chip.is-active {
-  border-color: #93c5fd;
-  background: #eff6ff;
-  color: #1d4ed8;
+  border-color: var(--tk-brand-300);
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
 }
 
 .tag-chip strong {
@@ -286,7 +287,8 @@ function rowClassName({ row }: { row: Tag }) {
 }
 
 .tag-chip > span:last-child {
-  color: #2563eb;
+  color: var(--tk-brand-600);
+  font-variant-numeric: tabular-nums;
 }
 
 .tag-dot {
@@ -298,8 +300,8 @@ function rowClassName({ row }: { row: Tag }) {
 
 .tag-cloud__empty {
   margin: auto;
-  color: #94a3b8;
-  font-size: 12px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .tag-table-card {
@@ -315,18 +317,21 @@ function rowClassName({ row }: { row: Tag }) {
 }
 
 .tag-table-card :deep(.el-table__header-wrapper th) {
-  background: #f8fafc;
-  color: #64748b;
-  font-size: 11px;
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .tag-table-card :deep(.el-table__row) {
-  height: 60px;
-  font-size: 12px;
+  font-size: var(--tk-text-sm);
+}
+
+.tag-table-card :deep(.el-table__row .el-table__cell) {
+  padding: 13px 0;
 }
 
 .tag-table-card :deep(.el-table__row.is-selected-tag td) {
-  background: #f0f7ff !important;
+  background: var(--tk-bg-selected) !important;
 }
 
 .tag-name-cell {
@@ -336,11 +341,12 @@ function rowClassName({ row }: { row: Tag }) {
 }
 
 .tag-name-cell strong {
-  color: #1f2937;
+  color: var(--tk-ink-primary);
 }
 
 .count-cell {
-  color: #1d4ed8;
+  color: var(--tk-brand-600);
+  font-variant-numeric: tabular-nums;
 }
 
 .tag-pagination {
@@ -350,9 +356,9 @@ function rowClassName({ row }: { row: Tag }) {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  border-top: 1px solid var(--border);
-  color: #64748b;
-  font-size: 11px;
+  border-top: 1px solid var(--tk-border-subtle);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .empty-tags {
@@ -362,11 +368,11 @@ function rowClassName({ row }: { row: Tag }) {
   align-items: center;
   justify-content: center;
   gap: 9px;
-  color: #475569;
+  color: var(--tk-ink-secondary);
 }
 
 .empty-tags span {
-  color: #94a3b8;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 </style>

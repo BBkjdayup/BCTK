@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search, ArrowDown, ArrowRight, Setting, Download, PriceTag, Delete, Tickets } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import {
+  Search,
+  ArrowDown,
+  ArrowRight,
+  Setting,
+  Download,
+  PriceTag,
+  Delete,
+  Tickets,
+  Plus,
+  MoreFilled,
+  CopyDocument,
+  Fold,
+  Expand,
+} from '@element-plus/icons-vue'
 import AppContextMenu from './AppContextMenu.vue'
+import { useTaxonomyActions } from '../composables/useTaxonomyActions'
 import { useAppStore } from '../stores/app'
-import { errorMessage } from '../services/errors'
-import { askForName, normalizeName } from '../utils/taxonomyNamePrompt'
+import { sidebarCollapsed, toggleSidebarCollapsed } from '../utils/appearance'
 import type { Chapter, Subject, Unit } from '../types/domain'
 import type { ContextMenuItem } from '../types/contextMenu'
 
@@ -27,6 +41,16 @@ const emit = defineEmits<{
 const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
+const {
+  promptRenameSubject,
+  confirmDeleteSubject,
+  promptCreateChapter,
+  promptRenameChapter,
+  confirmDeleteChapter,
+  promptCreateUnit,
+  promptRenameUnit,
+  confirmDeleteUnit,
+} = useTaxonomyActions()
 const keyword = ref('')
 const expanded = ref(new Set(appStore.subjects.map((subject) => subject.id)))
 const contextMenuOpen = ref(false)
@@ -62,26 +86,19 @@ function unassignedCount(chapter: Chapter) {
   return Math.max(0, original.questionCount - (original.units ?? []).reduce((sum, unit) => sum + unit.questionCount, 0))
 }
 async function createUnit(chapter: Chapter) {
-  const name = await askForName(`在“${chapter.name}”中新增单元`)
-  if (!name) return
-  try {
-    await appStore.createUnit(chapter.id, name)
+  if (await promptCreateUnit(chapter)) {
     expanded.value = new Set([...expanded.value, chapter.subjectId, chapter.id])
-    ElMessage.success('单元已新增')
-  } catch (reason) { ElMessage.error(errorMessage(reason, '新增单元失败')) }
+  }
 }
-async function renameUnit(unit: Unit) {
-  const name = await askForName('重命名单元', unit.name)
-  if (!name || normalizeName(name) === normalizeName(unit.name)) return
-  try { await appStore.updateUnit(unit.id, name); ElMessage.success('单元名称已更新') }
-  catch (reason) { ElMessage.error(errorMessage(reason, '更新单元失败')) }
+async function renameUnit(chapter: Chapter, unit: Unit) {
+  await promptRenameUnit(chapter, unit, {
+    promptTitle: '重命名单元',
+    successMessage: '单元名称已更新',
+    errorFallback: '更新单元失败',
+  })
 }
 async function deleteUnit(unit: Unit) {
-  if (unit.questionCount) return
-  try { await ElMessageBox.confirm(`确定删除单元“${unit.name}”吗？`, '删除单元', { type: 'warning' }) }
-  catch { return }
-  try { await appStore.deleteUnit(unit.id); ElMessage.success('单元已删除') }
-  catch (reason) { ElMessage.error(errorMessage(reason, '删除单元失败')) }
+  await confirmDeleteUnit(unit)
 }
 function openUnitContextMenu(event: MouseEvent, subject: Subject, chapter: Chapter, unit: Unit) {
   openChapterContextMenu(event, subject, chapter)
@@ -113,87 +130,25 @@ function collapseAll() {
 }
 
 async function createChapter(subject: Subject) {
-  const name = await askForName(`在“${subject.name}”中新增章节`)
-  if (!name) return
-  if (subject.chapters.some((chapter) => normalizeName(chapter.name) === normalizeName(name))) {
-    ElMessage.warning('这个学科中已经存在同名章节')
-    return
-  }
-  try {
-    await appStore.createChapter(subject.id, name)
+  if (await promptCreateChapter(subject)) {
     expanded.value = new Set([...expanded.value, subject.id])
-    ElMessage.success(`已新增章节“${name}”`)
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '新增章节失败'))
   }
 }
 
 async function renameSubject(subject: Subject) {
-  const name = await askForName('重命名学科', subject.name, 50)
-  if (!name || normalizeName(name) === normalizeName(subject.name)) return
-  if (appStore.subjects.some((entry) => entry.id !== subject.id && normalizeName(entry.name) === normalizeName(name))) {
-    ElMessage.warning('已经存在同名学科，请换一个名称')
-    return
-  }
-  try {
-    await appStore.updateSubject(subject.id, name)
-    ElMessage.success('学科名称已更新')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '更新学科失败'))
-  }
+  await promptRenameSubject(subject, '重命名学科')
 }
 
 async function renameChapter(subject: Subject, chapter: Chapter) {
-  const name = await askForName('重命名章节', chapter.name)
-  if (!name || normalizeName(name) === normalizeName(chapter.name)) return
-  if (subject.chapters.some((entry) => entry.id !== chapter.id && normalizeName(entry.name) === normalizeName(name))) {
-    ElMessage.warning('这个学科中已经存在同名章节')
-    return
-  }
-  try {
-    await appStore.updateChapter(chapter.id, name)
-    ElMessage.success('章节名称已更新')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '更新章节失败'))
-  }
+  await promptRenameChapter(subject, chapter, '重命名章节')
 }
 
 async function deleteSubject(subject: Subject) {
-  if (subject.chapters.length || subject.questionCount) return
-  try {
-    await ElMessageBox.confirm(`确定删除学科“${subject.name}”吗？`, '删除学科', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-  try {
-    await appStore.deleteSubject(subject.id)
-    ElMessage.success('学科已删除')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '删除学科失败'))
-  }
+  await confirmDeleteSubject(subject)
 }
 
 async function deleteChapter(chapter: Chapter) {
-  if (chapter.questionCount || chapter.units?.length) return
-  try {
-    await ElMessageBox.confirm(`确定删除章节“${chapter.name}”吗？`, '删除章节', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-  try {
-    await appStore.deleteChapter(chapter.id)
-    ElMessage.success('章节已删除')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '删除章节失败'))
-  }
+  await confirmDeleteChapter(chapter)
 }
 
 function openSubjectContextMenu(event: MouseEvent, subject: Subject) {
@@ -232,9 +187,22 @@ function openSubjectContextMenu(event: MouseEvent, subject: Subject) {
       hint: subject.chapters.length || subject.questionCount ? '请先移走题目并删除章节' : undefined,
     },
   ]
-  contextMenuX.value = event.clientX
-  contextMenuY.value = event.clientY
+  const coords = resolveContextMenuCoords(event)
+  contextMenuX.value = coords.x
+  contextMenuY.value = coords.y
   contextMenuOpen.value = true
+}
+
+function resolveContextMenuCoords(event: MouseEvent) {
+  if (event.clientX !== 0 || event.clientY !== 0) {
+    return { x: event.clientX, y: event.clientY }
+  }
+  const el = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.bottom + 4) }
+  }
+  return { x: 120, y: 120 }
 }
 
 function openChapterContextMenu(event: MouseEvent, subject: Subject, chapter: Chapter) {
@@ -263,9 +231,28 @@ function openChapterContextMenu(event: MouseEvent, subject: Subject, chapter: Ch
       hint: chapter.questionCount ? `请先移走其中 ${chapter.questionCount} 道题` : chapter.units?.length ? '请先删除空单元' : undefined,
     },
   ]
-  contextMenuX.value = event.clientX
-  contextMenuY.value = event.clientY
+  const coords = resolveContextMenuCoords(event)
+  contextMenuX.value = coords.x
+  contextMenuY.value = coords.y
   contextMenuOpen.value = true
+}
+
+function openDuplicateCheck() {
+  const fallbackSubject = props.selectedSubjectId || appStore.subjects[0]?.id
+  if (!fallbackSubject) {
+    ElMessage.warning('请先创建学科并录入题目后再进行重复检查')
+    return
+  }
+  const hasSelectedSubject = Boolean(props.selectedSubjectId)
+  void router.push({
+    path: '/duplicate-check',
+    query: {
+      subjectId: fallbackSubject,
+      ...(hasSelectedSubject && props.selectedChapterId ? { chapterId: props.selectedChapterId } : {}),
+      ...(hasSelectedSubject && props.selectedUnitId ? { unitId: props.selectedUnitId } : {}),
+      ...(hasSelectedSubject && props.unassignedUnit ? { unassignedUnit: '1' } : {}),
+    },
+  })
 }
 
 function handleContextMenu(item: ContextMenuItem) {
@@ -300,7 +287,7 @@ function handleContextMenu(item: ContextMenuItem) {
   if (item.id === 'new-chapter') void createChapter(subject)
   if (item.id === 'view' && chapter) emit('select', { subjectId: subject.id, chapterId: chapter.id, unitId: unit?.id })
   if (item.id === 'rename') {
-    if (unit) void renameUnit(unit)
+    if (unit && chapter) void renameUnit(chapter, unit)
     else if (chapter) void renameChapter(subject, chapter)
     else void renameSubject(subject)
   }
@@ -314,110 +301,188 @@ function handleContextMenu(item: ContextMenuItem) {
 </script>
 
 <template>
-  <aside class="subject-tree page-sidebar">
-    <div class="subject-tree__heading">
-      <strong>{{ title }}</strong>
-      <el-button
-        class="taxonomy-manage-button"
-        :class="{ 'is-active': route.path === '/taxonomy' }"
-        text
-        circle
-        size="small"
-        title="管理学科、章节与单元"
-        aria-label="管理学科、章节与单元"
-        @click="router.push('/taxonomy')"
-      >
-        <el-icon><Setting /></el-icon>
-      </el-button>
-    </div>
-    <div class="subject-tree__search">
-      <el-input v-model="keyword" size="small" clearable placeholder="搜索学科、章节或单元">
-        <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
-    </div>
-    <div class="subject-tree__tools">
-      <button @click="expandAll">展开全部</button>
-      <span>·</span>
-      <button @click="collapseAll">收起全部</button>
-    </div>
-
-    <div class="subject-tree__tree">
-      <button
-        class="tree-row tree-row--root"
-        :class="{ 'is-active': !props.selectedSubjectId && !props.selectedChapterId }"
-        @click="emit('select', {})"
-      >
-        <span>全部题目</span>
-        <span>{{ appStore.questionCount }}</span>
-      </button>
-
-      <div v-for="subject in visibleSubjects" :key="subject.id" class="tree-group">
-        <div
-          class="tree-row tree-row--subject"
-          :class="{ 'is-active': props.selectedSubjectId === subject.id && !props.selectedChapterId }"
-          @contextmenu.stop="openSubjectContextMenu($event, subject)"
+  <aside class="subject-tree page-sidebar" :class="{ 'is-collapsed': sidebarCollapsed }">
+    <template v-if="sidebarCollapsed">
+      <div class="subject-tree__collapsed">
+        <button
+          type="button"
+          class="sidebar-icon-btn"
+          title="展开分类侧栏"
+          aria-label="展开分类侧栏"
+          @click="toggleSidebarCollapsed"
         >
-          <button class="tree-toggle" :aria-label="expanded.has(subject.id) ? '收起' : '展开'" @click="toggle(subject.id)">
-            <el-icon><ArrowDown v-if="isExpanded(subject.id)" /><ArrowRight v-else /></el-icon>
+          <el-icon><Expand /></el-icon>
+        </button>
+        <span class="collapsed-title">{{ title }}</span>
+      </div>
+    </template>
+
+    <template v-else>
+      <div class="subject-tree__heading">
+        <strong>{{ title }}</strong>
+        <div class="subject-tree__heading-actions">
+          <button
+            type="button"
+            class="sidebar-icon-btn taxonomy-manage-button"
+            :class="{ 'is-active': route.path === '/taxonomy' }"
+            title="管理学科、章节与单元"
+            aria-label="管理学科、章节与单元"
+            @click="router.push('/taxonomy')"
+          >
+            <el-icon><Setting /></el-icon>
           </button>
-          <button class="tree-label" @click="emit('select', { subjectId: subject.id })">{{ subject.name }}</button>
-          <span class="tree-count">{{ subject.questionCount }}</span>
+          <button
+            type="button"
+            class="sidebar-icon-btn"
+            title="收起分类侧栏"
+            aria-label="收起分类侧栏"
+            @click="toggleSidebarCollapsed"
+          >
+            <el-icon><Fold /></el-icon>
+          </button>
         </div>
-        <div v-if="isExpanded(subject.id)" class="tree-children">
-          <div v-for="chapter in subject.chapters" :key="chapter.id">
-            <div class="tree-row tree-row--chapter" :class="{ 'is-active': props.selectedChapterId === chapter.id && !props.selectedUnitId && !props.unassignedUnit }" @contextmenu.stop="openChapterContextMenu($event, subject, chapter)">
-              <button class="tree-toggle" :aria-label="isExpanded(chapter.id) ? '收起章节' : '展开章节'" @click="toggle(chapter.id)">
-                <el-icon><ArrowDown v-if="isExpanded(chapter.id)" /><ArrowRight v-else /></el-icon>
+      </div>
+
+      <div class="subject-tree__search">
+        <el-input v-model="keyword" size="small" clearable placeholder="搜索学科、章节或单元">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+      </div>
+
+      <div class="subject-tree__tools">
+        <button type="button" @click="expandAll">展开全部</button>
+        <span aria-hidden="true">·</span>
+        <button type="button" @click="collapseAll">收起全部</button>
+      </div>
+
+      <div class="subject-tree__tree">
+        <button
+          type="button"
+          class="tree-row tree-row--root"
+          :class="{ 'is-active': !props.selectedSubjectId && !props.selectedChapterId }"
+          @click="emit('select', {})"
+        >
+          <span class="tree-label">全部题目</span>
+          <span class="tree-count tabular-nums">{{ appStore.questionCount }}</span>
+        </button>
+
+        <div v-for="subject in visibleSubjects" :key="subject.id" class="tree-group">
+          <div
+            class="tree-row tree-row--subject"
+            :class="{ 'is-active': props.selectedSubjectId === subject.id && !props.selectedChapterId }"
+            @contextmenu.stop="openSubjectContextMenu($event, subject)"
+          >
+            <button type="button" class="tree-toggle" :aria-label="expanded.has(subject.id) ? '收起' : '展开'" @click="toggle(subject.id)">
+              <el-icon><ArrowDown v-if="isExpanded(subject.id)" /><ArrowRight v-else /></el-icon>
+            </button>
+            <button type="button" class="tree-label" :title="subject.name" @click="emit('select', { subjectId: subject.id })">{{ subject.name }}</button>
+            <div class="tree-row__quick">
+              <button type="button" class="tree-quick-btn" title="新建章节" aria-label="新建章节" @click.stop="createChapter(subject)">
+                <el-icon><Plus /></el-icon>
               </button>
-              <button class="tree-label" :title="chapter.name" @click="emit('select', { subjectId: subject.id, chapterId: chapter.id })">{{ chapter.name }}</button>
-              <span class="tree-count">{{ chapter.questionCount }}</span>
+              <button type="button" class="tree-quick-btn" title="更多操作" aria-label="更多操作" @click.stop="openSubjectContextMenu($event, subject)">
+                <el-icon><MoreFilled /></el-icon>
+              </button>
             </div>
-            <template v-if="isExpanded(chapter.id)">
-              <button v-for="unit in chapter.units ?? []" :key="unit.id" class="tree-row tree-row--unit" :class="{ 'is-active': props.selectedUnitId === unit.id }" :title="unit.name" @click="emit('select', { subjectId: subject.id, chapterId: chapter.id, unitId: unit.id })" @contextmenu.stop="openUnitContextMenu($event, subject, chapter, unit)">
-                <span class="tree-label">{{ unit.name }}</span><span class="tree-count">{{ unit.questionCount }}</span>
-              </button>
-              <button v-if="unassignedCount(chapter) && !keyword.trim()" class="tree-row tree-row--unit" :class="{ 'is-active': props.selectedChapterId === chapter.id && props.unassignedUnit }" @click="emit('select', { subjectId: subject.id, chapterId: chapter.id, unassignedUnit: true })">
-                <span class="tree-label">未分单元</span><span class="tree-count">{{ unassignedCount(chapter) }}</span>
-              </button>
-            </template>
+            <span class="tree-count tabular-nums">{{ subject.questionCount }}</span>
+          </div>
+
+          <div v-if="isExpanded(subject.id)" class="tree-children">
+            <div v-for="chapter in subject.chapters" :key="chapter.id" class="tree-chapter-wrap">
+              <div
+                class="tree-row tree-row--chapter"
+                :class="{ 'is-active': props.selectedChapterId === chapter.id && !props.selectedUnitId && !props.unassignedUnit }"
+                @contextmenu.stop="openChapterContextMenu($event, subject, chapter)"
+              >
+                <button type="button" class="tree-toggle" :aria-label="isExpanded(chapter.id) ? '收起章节' : '展开章节'" @click="toggle(chapter.id)">
+                  <el-icon><ArrowDown v-if="isExpanded(chapter.id)" /><ArrowRight v-else /></el-icon>
+                </button>
+                <button type="button" class="tree-label" :title="chapter.name" @click="emit('select', { subjectId: subject.id, chapterId: chapter.id })">{{ chapter.name }}</button>
+                <div class="tree-row__quick">
+                  <button type="button" class="tree-quick-btn" title="新建单元" aria-label="新建单元" @click.stop="createUnit(chapter)">
+                    <el-icon><Plus /></el-icon>
+                  </button>
+                  <button type="button" class="tree-quick-btn" title="更多操作" aria-label="更多操作" @click.stop="openChapterContextMenu($event, subject, chapter)">
+                    <el-icon><MoreFilled /></el-icon>
+                  </button>
+                </div>
+                <span class="tree-count tabular-nums">{{ chapter.questionCount }}</span>
+              </div>
+
+              <div v-if="isExpanded(chapter.id) && ((chapter.units && chapter.units.length) || (unassignedCount(chapter) && !keyword.trim()))" class="tree-units">
+                <button
+                  v-for="unit in chapter.units ?? []"
+                  :key="unit.id"
+                  type="button"
+                  class="tree-row tree-row--unit"
+                  :class="{ 'is-active': props.selectedUnitId === unit.id }"
+                  :title="unit.name"
+                  @click="emit('select', { subjectId: subject.id, chapterId: chapter.id, unitId: unit.id })"
+                  @contextmenu.stop="openUnitContextMenu($event, subject, chapter, unit)"
+                >
+                  <span class="tree-label">{{ unit.name }}</span>
+                  <span class="tree-count tabular-nums">{{ unit.questionCount }}</span>
+                </button>
+                <button
+                  v-if="unassignedCount(chapter) && !keyword.trim()"
+                  type="button"
+                  class="tree-row tree-row--unit tree-row--muted"
+                  :class="{ 'is-active': props.selectedChapterId === chapter.id && props.unassignedUnit }"
+                  @click="emit('select', { subjectId: subject.id, chapterId: chapter.id, unassignedUnit: true })"
+                >
+                  <span class="tree-label">未分单元</span>
+                  <span class="tree-count tabular-nums">{{ unassignedCount(chapter) }}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
-    </div>
 
-    <nav class="management-shortcuts" aria-label="题库管理工具">
-      <button type="button" @click="router.push('/data?section=export')">
-        <span class="management-shortcuts__icon"><el-icon><Download /></el-icon></span>
-        <span>题库导出</span>
-      </button>
-      <button
-        type="button"
-        :class="{ 'is-active': route.path === '/tags' }"
-        :aria-current="route.path === '/tags' ? 'page' : undefined"
-        @click="router.push('/tags')"
-      >
-        <span class="management-shortcuts__icon"><el-icon><PriceTag /></el-icon></span>
-        <span>标签管理</span>
-      </button>
-      <button
-        type="button"
-        :class="{ 'is-active': route.path === '/question-types' }"
-        :aria-current="route.path === '/question-types' ? 'page' : undefined"
-        @click="router.push('/question-types')"
-      >
-        <span class="management-shortcuts__icon"><el-icon><Tickets /></el-icon></span>
-        <span>题型管理</span>
-      </button>
-      <button
-        type="button"
-        :class="{ 'is-active': route.path === '/recycle-bin' }"
-        :aria-current="route.path === '/recycle-bin' ? 'page' : undefined"
-        @click="router.push('/recycle-bin')"
-      >
-        <span class="management-shortcuts__icon"><el-icon><Delete /></el-icon></span>
-        <span>回收站</span>
-      </button>
-    </nav>
+      <nav class="management-shortcuts" aria-label="题库管理工具">
+        <button
+          type="button"
+          :class="{ 'is-active': route.path === '/tags' }"
+          :aria-current="route.path === '/tags' ? 'page' : undefined"
+          @click="router.push('/tags')"
+        >
+          <span class="management-shortcuts__icon"><el-icon><PriceTag /></el-icon></span>
+          <span>标签管理</span>
+        </button>
+        <button
+          type="button"
+          :class="{ 'is-active': route.path === '/question-types' }"
+          :aria-current="route.path === '/question-types' ? 'page' : undefined"
+          @click="router.push('/question-types')"
+        >
+          <span class="management-shortcuts__icon"><el-icon><Tickets /></el-icon></span>
+          <span>题型管理</span>
+        </button>
+        <button
+          type="button"
+          :class="{ 'is-active': route.path === '/duplicate-check' }"
+          :aria-current="route.path === '/duplicate-check' ? 'page' : undefined"
+          @click="openDuplicateCheck"
+        >
+          <span class="management-shortcuts__icon"><el-icon><CopyDocument /></el-icon></span>
+          <span>重复检查</span>
+        </button>
+        <button
+          type="button"
+          :class="{ 'is-active': route.path === '/recycle-bin' }"
+          :aria-current="route.path === '/recycle-bin' ? 'page' : undefined"
+          @click="router.push('/recycle-bin')"
+        >
+          <span class="management-shortcuts__icon"><el-icon><Delete /></el-icon></span>
+          <span>回收站</span>
+        </button>
+        <button type="button" class="management-shortcuts__export" @click="router.push('/settings/general')">
+          <span class="management-shortcuts__icon"><el-icon><Download /></el-icon></span>
+          <span>题库导出</span>
+        </button>
+      </nav>
+    </template>
+
     <AppContextMenu
       v-model="contextMenuOpen"
       :x="contextMenuX"
@@ -436,104 +501,183 @@ function handleContextMenu(item: ContextMenuItem) {
   overflow: hidden;
 }
 
+.subject-tree.is-collapsed {
+  width: 44px;
+  flex: 0 0 44px;
+}
+
+.subject-tree__collapsed {
+  height: 100%;
+  padding: 12px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.collapsed-title {
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-weight: 600;
+  writing-mode: vertical-rl;
+  letter-spacing: 0.14em;
+}
+
 .subject-tree__heading {
-  flex: 0 0 54px;
-  height: 54px;
-  padding: 0 14px 0 18px;
+  flex: 0 0 50px;
+  height: 50px;
+  padding: 0 12px 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 13px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
+}
+
+.subject-tree__heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar-icon-btn {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--tk-radius-xs);
+  background: transparent;
+  color: var(--tk-ink-muted);
+  font-size: 15px;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
+}
+
+.sidebar-icon-btn:hover,
+.sidebar-icon-btn.is-active {
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
 }
 
 .subject-tree__search {
   flex: 0 0 auto;
-  padding: 0 14px 8px;
-}
-
-.taxonomy-manage-button {
-  color: #64748b;
-}
-
-.taxonomy-manage-button:hover,
-.taxonomy-manage-button.is-active {
-  background: #eff6ff;
-  color: #2563eb;
+  padding: 0 12px 8px;
 }
 
 .subject-tree__tools {
   flex: 0 0 auto;
-  padding: 2px 18px 9px;
+  padding: 2px 16px 8px;
   display: flex;
-  gap: 6px;
-  color: #94a3b8;
-  font-size: 10px;
+  align-items: center;
+  gap: 8px;
+  color: var(--tk-ink-subtle);
+  font-size: var(--tk-text-xs);
+}
+
+.subject-tree__tools button {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tk-ink-muted);
+  font-size: inherit;
+}
+
+.subject-tree__tools button:hover {
+  background: var(--tk-bg-hover);
+  color: var(--tk-brand-600);
 }
 
 .subject-tree__tree {
   min-height: 0;
   flex: 1;
   overflow: auto;
-  padding-bottom: 8px;
-}
-
-.subject-tree__tools button {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: #64748b;
-  font-size: inherit;
+  padding: 0 8px 10px;
 }
 
 .tree-row {
-  width: calc(100% - 16px);
-  min-height: 36px;
-  margin: 1px 8px;
-  padding: 0 10px;
+  position: relative;
+  width: 100%;
+  min-height: 34px;
+  margin: 1px 0;
+  padding: 0 8px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--tk-radius-sm);
   background: transparent;
-  color: #475569;
-  font-size: 11px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
   text-align: left;
+  transition:
+    background-color var(--tk-dur-fast) var(--tk-ease-out),
+    color var(--tk-dur-fast) var(--tk-ease-out);
 }
 
-.tree-row:hover,
-.tree-row.is-active {
-  background: #eff6ff;
-  color: #1d4ed8;
+.tree-row:hover {
+  background: var(--tk-bg-hover);
+  color: var(--tk-ink-primary);
 }
 
 .tree-row.is-active {
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
   font-weight: 600;
 }
 
 .tree-row--root {
   justify-content: space-between;
+  padding: 0 10px;
+  margin-bottom: 4px;
 }
 
 .tree-row--subject {
   padding-left: 4px;
+  font-weight: 500;
+}
+
+.tree-children {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--tk-border-subtle);
 }
 
 .tree-row--chapter {
-  padding-left: 20px;
+  padding-left: 4px;
 }
 
-.tree-row--unit { padding-left: 58px; }
+.tree-units {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--tk-border-subtle);
+}
+
+.tree-row--unit {
+  padding-left: 10px;
+}
+
+.tree-row--muted {
+  color: var(--tk-ink-muted);
+}
 
 .tree-toggle {
-  width: 26px;
-  height: 30px;
+  width: 22px;
+  height: 26px;
+  flex: 0 0 22px;
   padding: 0;
   display: grid;
   place-items: center;
   border: 0;
+  border-radius: 5px;
   background: transparent;
-  color: inherit;
+  color: var(--tk-ink-subtle);
+  font-size: 12px;
+}
+
+.tree-toggle:hover {
+  background: var(--tk-border-subtle);
+  color: var(--tk-ink-primary);
 }
 
 .tree-label {
@@ -544,64 +688,119 @@ function handleContextMenu(item: ContextMenuItem) {
   background: transparent;
   color: inherit;
   font-size: inherit;
+  font-weight: inherit;
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tree-count {
-  color: #94a3b8;
-  font-size: 10px;
+.tree-row__quick {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
+.tree-row:hover .tree-row__quick,
+.tree-row:focus-within .tree-row__quick {
+  display: flex;
+}
+
+.tree-quick-btn {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--tk-ink-muted);
+  font-size: 12px;
+}
+
+.tree-quick-btn:hover {
+  background: var(--tk-bg-surface);
+  color: var(--tk-brand-600);
+}
+
+.tree-count {
+  padding: 1px 6px;
+  border-radius: var(--tk-radius-pill);
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.tree-row.is-active .tree-count {
+  background: var(--tk-brand-100);
+  color: var(--tk-brand-700);
+}
+
+/* 清晰舒适的 2 列题库工具区（取代 10px 挤压 4 宫格） */
 .management-shortcuts {
-  margin: 10px 12px 12px;
+  margin: 8px 10px 10px;
   padding: 8px;
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: #fff;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: 10px;
+  background: var(--tk-bg-surface);
 }
 
 .management-shortcuts button {
   min-width: 0;
-  min-height: 62px;
-  padding: 7px 2px;
+  min-height: 34px;
+  padding: 5px 8px;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
+  gap: 7px;
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #475569;
-  font-size: 10px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
+  text-align: left;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
+}
+
+.management-shortcuts button.management-shortcuts__export {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--tk-border-subtle);
+  border-radius: 0 0 7px 7px;
+  margin-top: 2px;
+  padding-top: 7px;
 }
 
 .management-shortcuts button:hover,
 .management-shortcuts button.is-active {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
+}
+
+.management-shortcuts button.is-active {
+  font-weight: 600;
 }
 
 .management-shortcuts__icon {
-  width: 28px;
-  height: 28px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
   display: grid;
   place-items: center;
-  border-radius: 8px;
-  background: #f1f5f9;
-  color: #64748b;
-  font-size: 16px;
+  border-radius: 6px;
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-muted);
+  font-size: 13px;
 }
 
 .management-shortcuts button:hover .management-shortcuts__icon,
 .management-shortcuts button.is-active .management-shortcuts__icon {
-  background: #dbeafe;
-  color: #2563eb;
+  background: var(--tk-brand-100);
+  color: var(--tk-brand-600);
 }
 </style>

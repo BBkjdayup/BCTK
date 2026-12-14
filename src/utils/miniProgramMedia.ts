@@ -1,8 +1,11 @@
+import { mediaKey } from './publicationHtml'
+import { publicationHtml } from './publicationHtml'
 import katex from 'katex'
 import { toPng } from 'html-to-image'
 import katexCss from 'katex/dist/katex.css?inline'
-import type { ManagedImagePayload, Paper, RichContent } from '../types/domain'
+import type { ManagedImagePayload, Paper, QuestionTypeDefinition, RichContent } from '../types/domain'
 import type { MediaPreparationCache } from './mediaCache'
+import { questionTypeBehavior } from './questionTypes'
 
 const fonts = import.meta.glob('../../node_modules/katex/dist/fonts/*.woff2', { eager: true, query: '?inline', import: 'default' }) as Record<string, string>
 const embeddedCss = katexCss.replace(/src:[^;]+;/g, source => {
@@ -40,6 +43,8 @@ export interface MediaDependencies {
   checkAssets?: (ids: string[]) => Promise<string[]>
   signal?: AbortSignal
   onProgress?: (progress: MediaProgress) => void
+  /** 可选题型定义列表，用于与 `miniProgramPaper` 对齐选择题行为判定 */
+  questionTypes?: readonly QuestionTypeDefinition[]
 }
 async function formulaPng(latex: string) {
   if (!latex.trim() || latex.length > 4000) throw new Error('公式为空或过长，无法发布')
@@ -47,7 +52,7 @@ async function formulaPng(latex: string) {
   const holder = document.createElement('div')
   holder.style.cssText = 'position:fixed;left:-10000px;top:0;pointer-events:none;'
   const node = document.createElement('div')
-  node.style.cssText = 'display:inline-block;padding:4px 6px;font-size:20px;line-height:1.4;color:#111827;background:#fff;white-space:nowrap;'
+  node.style.cssText = 'color-scheme:light;display:inline-block;padding:4px 6px;font-size:20px;line-height:1.4;color:#111827;background:#fff;white-space:nowrap;'
   holder.append(node); document.body.append(holder)
   try {
     katex.render(latex, node, { output: 'html', displayMode: false, throwOnError: true, trust: false, maxExpand: 1000, maxSize: 20, strict: 'error' })
@@ -60,24 +65,25 @@ async function formulaPng(latex: string) {
     return { mimeType: 'image/png', dataBase64, width: Math.ceil(bounds.width) }
   } finally { holder.remove() }
 }
-function mediaKey(element: Element) {
-  const latex = element.getAttribute('data-latex')
-  if (latex !== null) return 'formula:' + latex
-  const id = element.getAttribute('data-resource-id')
-  if (id) return 'image:' + id
-  const source = element.getAttribute('src') || ''
-  if (/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/u.test(source)) return 'inline:' + source
-  throw new Error('图片没有本地资源编号，请先重新导入图片；不能发布外部图片链接。')
-}
 export async function prepareMedia(paper: Paper, dependencies: MediaDependencies) {
   checkMediaCancellation(dependencies.signal)
   const result = new Map<string, PreparedImage>()
-  const fields: RichContent[] = paper.items.flatMap(i => [i.snapshot.stem, i.snapshot.answer, i.snapshot.explanation, ...i.snapshot.options.map(o => o.content)])
+  const fields = paper.items.flatMap(({ snapshot }, i): [RichContent, string][] => {
+    const behavior = questionTypeBehavior(snapshot.type, dependencies.questionTypes)
+    const choice = behavior === 'single_choice' || behavior === 'multiple_choice'
+    const options = choice
+      ? [...snapshot.options].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+      : []
+    return [
+      [snapshot.stem, '题干'], [snapshot.answer, '答案'], [snapshot.explanation, '解析'],
+      ...options.map((option, n): [RichContent, string] => [option.content, '第' + (i + 1) + '题选项' + String.fromCharCode(65 + n)]),
+    ]
+  })
   const keys = new Set<string>()
-  for (const field of fields) {
-    const doc = new DOMParser().parseFromString(field.html || '', 'text/html')
-    for (const element of doc.querySelectorAll('[data-latex],img')) {
-      if (element.parentElement?.closest('[data-latex]')) continue
+  for (const [field, label] of fields) {
+    const doc = new DOMParser().parseFromString(publicationHtml(field, label), 'text/html')
+    for (const element of doc.body?.querySelectorAll('[data-latex],img') ?? []) {
+      if (element.parentElement?.closest('[data-latex],script,style,iframe,object')) continue
       keys.add(mediaKey(element))
     }
   }
@@ -136,7 +142,10 @@ export async function prepareMedia(paper: Paper, dependencies: MediaDependencies
         ?? await (dependencies.formula ?? formulaPng)(key.slice(8))
       dependencies.cache?.formulas.set(cacheKey(key), image)
       const uploaded = await upload({ mimeType: image.mimeType, dataBase64: image.dataBase64 })
-      result.set(key, { id: uploaded.id, width: image.width, height: Math.max(1, Math.round(uploaded.height * image.width / uploaded.width)) })
+      const height = uploaded.width > 0
+        ? Math.max(1, Math.round(uploaded.height * image.width / uploaded.width))
+        : Math.max(1, Math.round(uploaded.height || image.width || 1))
+      result.set(key, { id: uploaded.id, width: image.width, height })
     } else {
       let image: { mimeType: string; dataBase64: string }
       if (key.startsWith('image:')) image = await dependencies.getImage(key.slice(6))

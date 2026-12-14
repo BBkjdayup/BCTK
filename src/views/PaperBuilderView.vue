@@ -1,25 +1,22 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MagicStick, View, Delete, Top, Bottom, DocumentChecked, Back, Rank } from '@element-plus/icons-vue'
-import Sortable from 'sortablejs'
 import SubjectTree from '../components/SubjectTree.vue'
 import AppContextMenu from '../components/AppContextMenu.vue'
 import QuestionStemSummary from '../components/QuestionStemSummary.vue'
+import { usePaperReplacement } from '../composables/usePaperReplacement'
+import { usePaperSortables, type PaperBuilderMode } from '../composables/usePaperSortables'
 import { useAppStore } from '../stores/app'
 import { configurePaperQuestionTypeOrder, usePaperStore } from '../stores/paper'
-import { createQuestionFilters, useQuestionBankStore } from '../stores/questionBank'
+import { useQuestionBankStore } from '../stores/questionBank'
 import { errorMessage } from '../services/errors'
 import { backend } from '../services/backend'
-import {
-  fetchAllMatchingQuestions,
-} from '../utils/paperSelection'
 import { applyPaperFormulaChange } from '../utils/paperFormula'
 import type { PaperCanvasFormulaChange } from '../utils/paperLayout'
 import {
   type Paper,
-  type PaperItem,
   type Question,
   type QuestionSummary,
   type QuestionType,
@@ -28,9 +25,9 @@ import {
 } from '../types/domain'
 import type { ContextMenuItem } from '../types/contextMenu'
 import { effectiveQuestionTypes, enabledQuestionTypes, questionTypeLabel } from '../utils/questionTypes'
+import { questionTypeBadgeClass } from '../utils/questionTypeTone'
 import { resolvePaperBuilderEntryMode } from '../utils/paperBuilderNavigation'
 
-type Mode = 'manual' | 'edit' | 'preview'
 const PaperExportDialog = defineAsyncComponent(() => import('../components/PaperExportDialog.vue'))
 const PaperCanvasEditor = defineAsyncComponent(() => import('../components/PaperCanvasEditor.vue'))
 const QuestionPreviewDrawer = defineAsyncComponent(() => import('../components/QuestionPreviewDrawer.vue'))
@@ -40,7 +37,7 @@ const appStore = useAppStore()
 const bankStore = useQuestionBankStore()
 const paperStore = usePaperStore()
 const route = useRoute()
-const mode = ref<Mode>('manual')
+const mode = ref<PaperBuilderMode>('manual')
 const exportDialogOpen = ref(false)
 const previewTemplates = ref<WordTemplate[]>([])
 const selectedPreviewTemplateId = ref('')
@@ -49,16 +46,9 @@ const previewTemplateLoading = ref(false)
 const previewTemplateError = ref('')
 const previewEntering = ref(false)
 const canvasEditorKey = ref(0)
+const canvasEditorRef = ref<{ flushLayout?: () => void } | null>(null)
 const autoSubjectId = ref('')
 const autoChapterIds = ref<string[]>([])
-const replacementDialogOpen = ref(false)
-const replacementTarget = ref<PaperItem | null>(null)
-const replacementCandidates = ref<Question[]>([])
-const replacementQuestionId = ref('')
-const replacementLoading = ref(false)
-const replacementError = ref('')
-const replacementPage = ref(1)
-const replacementPageSize = 10
 const paperItemsRoot = ref<HTMLElement | null>(null)
 const selectedListRoot = ref<HTMLElement | null>(null)
 const questionPreviewOpen = ref(false)
@@ -71,8 +61,6 @@ const contextQuestion = ref<QuestionSummary | Question | null>(null)
 const questionContextMenuItems: ContextMenuItem[] = [
   { id: 'view-question', label: '查看试题内容' },
 ]
-let paperSortables: Sortable[] = []
-let replacementLoadSequence = 0
 let previewTemplateLoadSequence = 0
 
 const questionTypeDefinitions = computed(() => effectiveQuestionTypes(appStore.questionTypes))
@@ -96,18 +84,6 @@ const typeCounts = computed(() => paperStore.current.items.reduce<Record<string,
 const groupedItems = computed(() => questionTypeCodes.value
   .map((type) => ({ type, items: paperStore.current.items.filter((item) => item.snapshot.type === type) }))
   .filter((group) => group.items.length))
-const replacementPageItems = computed(() => {
-  const start = (replacementPage.value - 1) * replacementPageSize
-  return replacementCandidates.value.slice(start, start + replacementPageSize)
-})
-const replacementScopeText = computed(() => {
-  if (paperStore.current.compositionMode !== 'automatic') {
-    return '沿用手动选题页当前的关键字、学科、章节、单元、标签和使用情况筛选，并限定为同一题型。'
-  }
-  return paperStore.current.generationConfig
-    ? '使用这份试卷已保存的自动组卷学科和章节范围，并始终限定为同一题型。'
-    : '这是一份旧自动试卷，当时没有保存学科和章节范围；替换时会从全部题库中查找同一题型。'
-})
 const selectedPreviewTemplate = computed(() => previewTemplates.value.find(
   (template) => template.id === selectedPreviewTemplateId.value,
 ) ?? null)
@@ -122,100 +98,58 @@ const previewPageDescription = computed(() => {
   return `${width.toFixed(1)} × ${height.toFixed(1)} 毫米${columns}${pageNumber}`
 })
 
-function destroyPaperSortables() {
-  paperSortables.forEach((sortable) => sortable.destroy())
-  paperSortables = []
-}
+usePaperSortables({
+  mode,
+  selectedListRoot,
+  paperItemsRoot,
+  groupedItems,
+  reorderItemsWithinType: (type, orderedIds) => paperStore.reorderItemsWithinType(type, orderedIds),
+})
 
-async function initializePaperSortables() {
-  await nextTick()
-  destroyPaperSortables()
+const {
+  replacementDialogOpen,
+  replacementTarget,
+  replacementCandidates,
+  replacementQuestionId,
+  replacementLoading,
+  replacementError,
+  replacementPage,
+  replacementPageSize,
+  replacementPageItems,
+  replacementScopeText,
+  openReplacement,
+  confirmReplacement,
+  resetReplacementDialog,
+} = usePaperReplacement({
+  paperStore,
+  bankStore,
+  autoSubjectId,
+  autoChapterIds,
+})
 
-  if (mode.value === 'manual' && selectedListRoot.value) {
-    const container = selectedListRoot.value
-    paperSortables.push(new Sortable(container, {
-      animation: 180,
-      draggable: '.selected-row',
-      filter: '.selected-row .el-button, .selected-row .el-button *',
-      preventOnFilter: false,
-      delay: 400,
-      delayOnTouchOnly: false,
-      touchStartThreshold: 5,
-      forceFallback: true,
-      fallbackTolerance: 5,
-      chosenClass: 'is-drag-chosen',
-      ghostClass: 'is-drag-ghost',
-      dragClass: 'is-dragging',
-      onMove: (event) => {
-        const draggedType = (event.dragged as HTMLElement).dataset.questionType
-        const relatedType = (event.related as HTMLElement).dataset.questionType
-        return Boolean(draggedType && draggedType === relatedType)
-      },
-      onEnd: (event) => {
-        const type = (event.item as HTMLElement).dataset.questionType as QuestionType | undefined
-        if (!type) return
-        const orderedIds = [...container.querySelectorAll<HTMLElement>(
-          `[data-question-type="${type}"][data-paper-item-id]`,
-        )]
-          .map((element) => element.dataset.paperItemId)
-          .filter((id): id is string => Boolean(id))
-        paperStore.reorderItemsWithinType(type, orderedIds)
-      },
-    }))
-  }
-
-  if (mode.value !== 'edit' || !paperItemsRoot.value) return
-
-  paperItemsRoot.value.querySelectorAll<HTMLElement>('.paper-sortable-list').forEach((container) => {
-    const type = container.dataset.questionType as QuestionType | undefined
-    if (!type) return
-    paperSortables.push(new Sortable(container, {
-      animation: 180,
-      draggable: '.paper-item-row',
-      filter: '.paper-item-actions, .paper-item-actions *',
-      preventOnFilter: false,
-      delay: 400,
-      delayOnTouchOnly: false,
-      touchStartThreshold: 5,
-      forceFallback: true,
-      fallbackTolerance: 5,
-      chosenClass: 'is-drag-chosen',
-      ghostClass: 'is-drag-ghost',
-      dragClass: 'is-dragging',
-      onEnd: () => {
-        const orderedIds = [...container.querySelectorAll<HTMLElement>('[data-paper-item-id]')]
-          .map((element) => element.dataset.paperItemId)
-          .filter((id): id is string => Boolean(id))
-        paperStore.reorderItemsWithinType(type, orderedIds)
-      },
-    }))
-  })
-}
-
-onMounted(() => {
-  void bankStore.load()
+function syncAutoScopeFromCurrentPaper() {
   const config = paperStore.current.generationConfig
   if (paperStore.current.compositionMode === 'automatic' && config) {
     autoSubjectId.value = config.subjectId ?? ''
     autoChapterIds.value = [...config.chapterIds]
+  } else {
+    autoSubjectId.value = ''
+    autoChapterIds.value = []
   }
+}
+
+onMounted(() => {
+  void bankStore.load()
+  syncAutoScopeFromCurrentPaper()
   mode.value = resolvePaperBuilderEntryMode(
     route.query.view,
     paperStore.current.rowVersion > 0 || paperStore.current.items.length > 0,
   )
-  void initializePaperSortables()
 })
 
-onBeforeUnmount(destroyPaperSortables)
-
-watch(
-  () => [
-    mode.value,
-    groupedItems.value.map((group) => `${group.type}:${group.items.map((item) => item.id).join(',')}`).join('|'),
-  ],
-  () => void initializePaperSortables(),
-  { flush: 'post' },
-)
+watch(() => paperStore.sessionSequence, () => {
+  syncAutoScopeFromCurrentPaper()
+})
 
 watch(questionTypeCodes, (codes) => {
   configurePaperQuestionTypeOrder(codes)
@@ -252,10 +186,6 @@ function changeManualPageSize(pageSize: number) {
   void bankStore.load()
 }
 
-function inAutomaticChapterScope(question: Question) {
-  return !autoChapterIds.value.length || autoChapterIds.value.includes(question.chapterId)
-}
-
 function openBatchDrawDialog() {
   batchDrawDialogMounted.value = true
   batchDrawDialogOpen.value = true
@@ -288,8 +218,19 @@ function templateOptionLabel(template: WordTemplate) {
   return template.isDefault ? `${template.name}（默认）` : template.name
 }
 
-async function applyPreviewTemplate(templateId: string, resetLayout: boolean) {
-  const requestSequence = ++previewTemplateLoadSequence
+function invalidatePreview() {
+  previewTemplateLoadSequence++
+  previewEntering.value = false
+  previewTemplateLoading.value = false
+  previewTemplateError.value = ''
+  previewTemplate.value = null
+  selectedPreviewTemplateId.value = ''
+  if (mode.value === 'preview') mode.value = 'manual'
+}
+watch(() => paperStore.sessionSequence, invalidatePreview, { flush: 'sync' })
+onBeforeUnmount(invalidatePreview)
+
+async function applyPreviewTemplate(templateId: string, resetLayout: boolean, requestSequence: number) {
   previewTemplateLoading.value = true
   previewTemplateError.value = ''
   try {
@@ -299,12 +240,14 @@ async function applyPreviewTemplate(templateId: string, resetLayout: boolean) {
     if (requestSequence !== previewTemplateLoadSequence) return
     previewTemplate.value = loadedPreview
     selectedPreviewTemplateId.value = templateId
-    paperStore.current.preferredTemplateId = templateId || null
+    if ((paperStore.current.preferredTemplateId ?? '') !== templateId) {
+      paperStore.current.preferredTemplateId = templateId || null
+      paperStore.current.updatedAt = Date.now()
+    }
     if (resetLayout) {
       paperStore.current.layout = null
       paperStore.current.layoutUpdatedAt = Date.now()
     }
-    paperStore.current.updatedAt = Date.now()
     // Entering preview loads the template before the canvas is mounted. Only
     // force a remount when an already-visible canvas changes templates.
     if (mode.value === 'preview') canvasEditorKey.value += 1
@@ -317,7 +260,7 @@ async function applyPreviewTemplate(templateId: string, resetLayout: boolean) {
   }
 }
 
-async function loadPreviewTemplates() {
+async function loadPreviewTemplates(requestSequence: number) {
   previewTemplateLoading.value = true
   previewTemplateError.value = ''
   try {
@@ -325,40 +268,54 @@ async function loadPreviewTemplates() {
       backend.listTemplates(),
       backend.getSettings(),
     ])
+    if (requestSequence !== previewTemplateLoadSequence) return
     previewTemplates.value = templates
     const usable = templates.filter(templateCanPreview)
     const currentId = paperStore.current.preferredTemplateId ?? ''
+    if (paperStore.current.layout) {
+      if (currentId && !usable.some(template => template.id === currentId)) {
+        selectedPreviewTemplateId.value = currentId
+        previewTemplate.value = null
+        previewTemplateError.value = '原排版模板不可用，已保留手工排版。可选择其他模板重新排版。'
+        return
+      }
+      await applyPreviewTemplate(currentId, false, requestSequence)
+      return
+    }
     const target = usable.find((template) => template.id === currentId)
       ?? usable.find((template) => template.id === settings.defaultTemplateId)
       ?? usable.find((template) => template.isDefault)
       ?? usable[0]
     const targetId = target?.id ?? ''
     const changedTemplate = targetId !== currentId
-    await applyPreviewTemplate(targetId, changedTemplate)
+    await applyPreviewTemplate(targetId, changedTemplate, requestSequence)
   } catch (reason) {
+    if (requestSequence !== previewTemplateLoadSequence) return
     previewTemplateError.value = errorMessage(reason, '读取可用模板失败')
     ElMessage.error(previewTemplateError.value)
   } finally {
-    previewTemplateLoading.value = false
+    if (requestSequence === previewTemplateLoadSequence) previewTemplateLoading.value = false
   }
 }
 
 async function enterPreview() {
   if (previewEntering.value) return
+  const requestSequence = ++previewTemplateLoadSequence
   previewEntering.value = true
   try {
     // Loading first prevents a large paper from being laid out once without a
     // template and then immediately laid out a second time with the template.
-    await loadPreviewTemplates()
-    mode.value = 'preview'
+    await loadPreviewTemplates(requestSequence)
+    if (requestSequence === previewTemplateLoadSequence) mode.value = 'preview'
   } finally {
-    previewEntering.value = false
+    if (requestSequence === previewTemplateLoadSequence) previewEntering.value = false
   }
 }
 
 async function changePreviewTemplate(templateId: string) {
   const previousId = paperStore.current.preferredTemplateId ?? ''
   if (templateId === previousId) return
+  const requestSequence = ++previewTemplateLoadSequence
   if (paperStore.current.layout) {
     try {
       await ElMessageBox.confirm(
@@ -371,14 +328,17 @@ async function changePreviewTemplate(templateId: string) {
         },
       )
     } catch {
-      selectedPreviewTemplateId.value = previousId
+      if (requestSequence === previewTemplateLoadSequence) selectedPreviewTemplateId.value = previousId
       return
     }
   }
   try {
-    await applyPreviewTemplate(templateId, true)
+    if (requestSequence !== previewTemplateLoadSequence) return
+    await applyPreviewTemplate(templateId, true, requestSequence)
+    if (requestSequence !== previewTemplateLoadSequence) return
     ElMessage.success(templateId ? '已按所选模板重新生成预览' : '已恢复标准 A4 排版')
   } catch (reason) {
+    if (requestSequence !== previewTemplateLoadSequence) return
     selectedPreviewTemplateId.value = previousId
     ElMessage.error(errorMessage(reason, '切换模板失败'))
   }
@@ -430,8 +390,13 @@ async function handleQuestionContextMenu(item: ContextMenuItem) {
   } catch (reason) { ElMessage.error(errorMessage(reason, '读取题目失败')) }
 }
 
+let paperActionRevision = 0
+watch([() => paperStore.sessionSequence, () => paperStore.transitioning], () => { paperActionRevision++ }, { flush: 'sync' })
+onBeforeUnmount(() => { paperActionRevision++ })
+
 async function clearPaper() {
-  if (!paperStore.current.items.length) return
+  if (paperStore.transitioning || !paperStore.current.items.length) return
+  const revision = paperActionRevision
   try {
     await ElMessageBox.confirm('清空当前试卷中的全部题目？题库原题不会被删除。', '清空当前试卷', {
       type: 'warning', confirmButtonText: '清空', cancelButtonText: '取消',
@@ -439,89 +404,7 @@ async function clearPaper() {
   } catch {
     return
   }
-  paperStore.clear()
-}
-
-function replacementReadFilters(target: PaperItem) {
-  if (paperStore.current.compositionMode === 'automatic') {
-    return createQuestionFilters({
-      subjectId: autoSubjectId.value || undefined,
-      chapterId: autoChapterIds.value.length === 1 ? autoChapterIds.value[0] : undefined,
-      type: target.snapshot.type,
-      deleted: false,
-      pageSize: 100,
-    })
-  }
-  return {
-    ...bankStore.filters,
-    tagIds: [...bankStore.filters.tagIds],
-    type: target.snapshot.type,
-    deleted: false,
-    page: 1,
-    pageSize: 100,
-  }
-}
-
-async function openReplacement(target: PaperItem) {
-  const requestSequence = ++replacementLoadSequence
-  replacementTarget.value = target
-  replacementCandidates.value = []
-  replacementQuestionId.value = ''
-  replacementPage.value = 1
-  replacementError.value = ''
-  replacementLoading.value = true
-  replacementDialogOpen.value = true
-  try {
-    let candidates = await fetchAllMatchingQuestions(backend.listQuestions, replacementReadFilters(target))
-    if (paperStore.current.compositionMode === 'automatic' && autoChapterIds.value.length) {
-      candidates = candidates.filter(inAutomaticChapterScope)
-    }
-    const selectedIds = new Set(paperStore.current.items.map((item) => (
-      item.sourceQuestionId ?? item.snapshot.id
-    )))
-    candidates = candidates.filter((question) => !selectedIds.has(question.id))
-    if (requestSequence !== replacementLoadSequence) return
-    replacementCandidates.value = candidates
-    if (!candidates.length) ElMessage.info('当前筛选范围内没有可用于替换的新题。')
-  } catch (reason) {
-    if (requestSequence !== replacementLoadSequence) return
-    replacementError.value = errorMessage(reason, '读取替换候选失败')
-    ElMessage.error(replacementError.value)
-  } finally {
-    if (requestSequence === replacementLoadSequence) replacementLoading.value = false
-  }
-}
-
-function confirmReplacement() {
-  const target = replacementTarget.value
-  const replacement = replacementCandidates.value.find((question) => question.id === replacementQuestionId.value)
-  if (!target || !replacement) {
-    ElMessage.warning('请先选择一道替换题目。')
-    return
-  }
-  const result = paperStore.replaceItem(target.id, replacement)
-  if (!result.replaced) {
-    const messages = {
-      target_not_found: '原题已不在当前试卷中，请重新打开替换窗口。',
-      same_question: '新题不能与原题相同。',
-      type_mismatch: '只能使用同一题型的题目进行替换。',
-      duplicate_question: '这道题已经在当前试卷中，不能重复加入。',
-    }
-    ElMessage.warning(messages[result.reason])
-    return
-  }
-  replacementDialogOpen.value = false
-  ElMessage.success('题目已替换，原位置和题目级设置保持不变。')
-}
-
-function resetReplacementDialog() {
-  replacementLoadSequence += 1
-  replacementTarget.value = null
-  replacementCandidates.value = []
-  replacementQuestionId.value = ''
-  replacementError.value = ''
-  replacementLoading.value = false
-  replacementPage.value = 1
+  if (revision === paperActionRevision && !paperStore.transitioning) paperStore.clear()
 }
 
 async function savePaper(status: 'draft' | 'saved') {
@@ -529,6 +412,7 @@ async function savePaper(status: 'draft' | 'saved') {
     ElMessage.warning('当前试卷还没有题目')
     return
   }
+  canvasEditorRef.value?.flushLayout?.()
   try {
     const alreadySaved = paperStore.current.rowVersion > 0 && paperStore.current.status === status && !paperStore.isDirty
     const createsArchive = paperStore.current.status === 'saved'
@@ -549,10 +433,18 @@ function onCanvasLayoutChanged() {
 function onCanvasFormulaChanged(change: PaperCanvasFormulaChange) {
   if (!applyPaperFormulaChange(paperStore.current, change)) {
     ElMessage.error('公式未能写入当前试卷，请重新生成排版后重试。')
+    return false
   }
+  return true
+}
+
+function openExportDialog() {
+  canvasEditorRef.value?.flushLayout?.()
+  exportDialogOpen.value = true
 }
 
 async function preparePaperForExport(): Promise<Paper> {
+  canvasEditorRef.value?.flushLayout?.()
   return paperStore.save('saved')
 }
 
@@ -576,6 +468,13 @@ async function startNewPaper() {
       @select="selectTree"
     />
     <section class="page-main manual-page">
+      <div class="paper-stepper surface" role="navigation" aria-label="组卷流程">
+        <button type="button" class="paper-step is-active"><span>1</span>挑选试题</button>
+        <i class="paper-step__line" aria-hidden="true" />
+        <button type="button" class="paper-step" :disabled="!paperStore.current.items.length" @click="mode = 'edit'"><span>2</span>编排调序</button>
+        <i class="paper-step__line" aria-hidden="true" />
+        <button type="button" class="paper-step" :disabled="!paperStore.current.items.length || previewEntering" @click="enterPreview"><span>3</span>排版与导出</button>
+      </div>
       <div class="manual-layout">
         <div class="candidate-card surface">
           <div class="candidate-filter">
@@ -622,10 +521,10 @@ async function startNewPaper() {
                 class="candidate-row"
                 @contextmenu="openQuestionContextMenu($event, question)"
               >
-                <el-tag size="small" effect="plain">{{ typeName(question.type) }}</el-tag>
+                <span :class="questionTypeBadgeClass(question.type, appStore.questionTypes)">{{ typeName(question.type) }}</span>
                 <div>
                   <QuestionStemSummary class="candidate-row__stem" :content="question.stem" :lines="2" />
-                  <span>{{ question.subjectName }} · {{ question.chapterName }} · {{ question.unitName || '未分单元' }}</span>
+                  <span class="candidate-row__meta">{{ question.subjectName }} · {{ question.chapterName }} · {{ question.unitName || '未分单元' }}</span>
                   <div v-if="question.tags.length" class="candidate-row__tags">
                     <el-tag
                       v-for="tag in question.tags.slice(0, 2)"
@@ -676,6 +575,11 @@ async function startNewPaper() {
             </div>
           </div>
           <el-input v-model="paperStore.current.title" placeholder="试卷标题（可稍后修改）" />
+          <div v-if="groupedItems.length" class="selected-breakdown" aria-label="已选题型分布">
+            <span v-for="group in groupedItems" :key="group.type" class="selected-breakdown__chip tabular-nums">
+              {{ typeName(group.type) }} <b>{{ group.items.length }}</b>
+            </span>
+          </div>
           <div ref="selectedListRoot" class="selected-list">
             <div
               v-for="(item, index) in paperStore.current.items"
@@ -699,6 +603,13 @@ async function startNewPaper() {
   </div>
 
   <section v-else-if="mode === 'edit'" class="page-main paper-edit-page">
+    <div class="paper-stepper surface" role="navigation" aria-label="组卷流程">
+      <button type="button" class="paper-step is-done" @click="mode = 'manual'"><span>1</span>挑选试题</button>
+      <i class="paper-step__line is-done" aria-hidden="true" />
+      <button type="button" class="paper-step is-active"><span>2</span>编排调序</button>
+      <i class="paper-step__line" aria-hidden="true" />
+      <button type="button" class="paper-step" :disabled="!paperStore.current.items.length || previewEntering" @click="enterPreview"><span>3</span>排版与导出</button>
+    </div>
     <div class="paper-edit-toolbar" role="toolbar" aria-label="试卷编辑操作">
       <div class="paper-sort-tip">
         <el-icon><Rank /></el-icon>
@@ -760,19 +671,20 @@ async function startNewPaper() {
           type="primary"
           :icon="DocumentChecked"
           :disabled="!paperStore.current.items.length"
-          @click="exportDialogOpen = true"
+          @click="openExportDialog"
         >{{ '导出 Word' }}</el-button>
       </div>
     </div>
     <div class="preview-workspace">
       <PaperCanvasEditor
+        ref="canvasEditorRef"
         :key="canvasEditorKey"
         v-model="paperStore.current.layout"
         :paper="paperStore.current"
         :template-preview="previewTemplate"
         :question-types="questionTypeDefinitions"
+        :apply-formula-change="onCanvasFormulaChanged"
         @changed="onCanvasLayoutChanged"
-        @formula-change="onCanvasFormulaChanged"
       >
         <template #settings>
           <aside class="preview-settings surface">
@@ -818,8 +730,8 @@ async function startNewPaper() {
                 <el-option label="试卷 + 答案 + 解析" value="paper_answers_explanations" />
               </el-select>
             </el-form-item>
-            <div class="info-banner">中间区域会使用所选模板的纸张尺寸、页边距、保留正文和题目样式生成可编辑分页稿。可在上方“页面”中选择 A3、A4、A5、B4、B5 或自定义尺寸；明确调整后的尺寸会随试卷保存，并同步到打印和 Word 导出。</div>
-            <div class="info-banner">画布预览与 Word/WPS 使用不同的文字测量和分页引擎；现在会同步纸张、页边距、字号和模板行距，但复杂字体的换行与最终页数仍可能有少量差异。软件不会生成 PDF。</div>
+            <div class="info-banner">中间区域会按所选模板（或标准 A4）生成可编辑分页稿。你在画布中调整的纸张尺寸、方向、分栏、字体字号、颜色对齐、分页符、表格、图片、页眉页脚与手工修改都会随试卷保存，并同步到打印和 Word 导出。</div>
+            <div class="info-banner">Word/WPS 与画布采用不同的字体度量引擎，最终换页位置可能存在轻微差异，建议在 Word/WPS 中复核分页后再批量印制。软件不会生成 PDF。</div>
           </aside>
         </template>
       </PaperCanvasEditor>
@@ -926,6 +838,83 @@ async function startNewPaper() {
 .manual-page {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.paper-stepper {
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.paper-step {
+  padding: 5px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--tk-radius-pill);
+  background: transparent;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
+  font-weight: 500;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
+}
+
+.paper-step:hover:not(:disabled) {
+  background: var(--tk-bg-hover);
+  color: var(--tk-ink-primary);
+}
+
+.paper-step:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.paper-step span {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-step.is-active {
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
+  font-weight: 600;
+}
+
+.paper-step.is-active span {
+  background: var(--tk-brand-btn);
+  color: #ffffff;
+}
+
+.paper-step.is-done {
+  color: var(--tk-ink-primary);
+}
+
+.paper-step.is-done span {
+  background: var(--tk-success-soft);
+  color: var(--tk-success);
+}
+
+.paper-step__line {
+  width: 28px;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--tk-border-base);
+}
+
+.paper-step__line.is-done {
+  background: var(--tk-brand-300);
 }
 
 .manual-layout,
@@ -937,7 +926,19 @@ async function startNewPaper() {
 }
 
 .manual-layout {
-  grid-template-columns: minmax(520px, 1fr) 330px;
+  grid-template-columns: minmax(480px, 1fr) 336px;
+}
+
+@media (max-width: 1240px) {
+  .manual-layout {
+    grid-template-columns: minmax(340px, 1fr) 288px;
+  }
+}
+
+@media (max-width: 1020px) {
+  .manual-layout {
+    grid-template-columns: minmax(300px, 1fr) 256px;
+  }
 }
 
 .candidate-card,
@@ -952,12 +953,12 @@ async function startNewPaper() {
 }
 
 .candidate-filter {
-  padding: 12px;
+  padding: 12px 14px;
   display: grid;
-  grid-template-columns: minmax(80px, 1fr) 100px 180px 108px;
+  grid-template-columns: minmax(80px, 1fr) 104px 180px 108px;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid #edf1f5;
+  border-bottom: 1px solid var(--tk-border-subtle);
 }
 
 .candidate-filter > * {
@@ -993,31 +994,42 @@ async function startNewPaper() {
   display: grid;
   justify-items: center;
   gap: 12px;
-  color: #94a3b8;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
   text-align: center;
 }
 
 .candidate-pagination {
   min-height: 52px;
-  padding: 8px 12px;
+  padding: 8px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border-top: 1px solid #edf1f5;
-  color: #64748b;
-  font-size: 10px;
+  border-top: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .candidate-row {
-  min-height: 62px;
-  padding: 10px 13px;
+  min-height: 66px;
+  padding: 12px 14px;
   display: grid;
-  grid-template-columns: 76px minmax(0, 1fr) 58px;
+  grid-template-columns: 82px minmax(0, 1fr) 64px;
   align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid #f0f3f7;
+  gap: 12px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  transition: background-color var(--tk-dur-fast) ease;
+}
+
+.candidate-row > .tk-type-badge {
+  justify-self: start;
+}
+
+.candidate-row:hover {
+  background: var(--tk-bg-hover);
 }
 
 .candidate-row > div {
@@ -1027,15 +1039,16 @@ async function startNewPaper() {
 }
 
 .candidate-row__stem {
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
+  font-weight: 500;
 }
 
 .candidate-row__tags {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .candidate-row__tags .el-tag {
@@ -1052,13 +1065,13 @@ async function startNewPaper() {
   text-overflow: ellipsis;
 }
 
-.candidate-row span {
-  color: #64748b;
-  font-size: 10px;
+.candidate-row__meta {
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .selected-panel {
-  padding: 14px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1070,11 +1083,13 @@ async function startNewPaper() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 13px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
 }
 
 .selected-panel__header strong span {
-  color: #2563eb;
+  color: var(--tk-brand-600);
+  font-variant-numeric: tabular-nums;
 }
 
 .selected-panel__actions {
@@ -1085,32 +1100,71 @@ async function startNewPaper() {
   gap: 4px;
 }
 
+.selected-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.selected-breakdown__chip {
+  padding: 3px 9px;
+  border-radius: var(--tk-radius-pill);
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+}
+
+.selected-breakdown__chip b {
+  margin-left: 3px;
+  color: var(--tk-brand-600);
+}
+
 .selected-list {
   min-height: 180px;
   flex: 1;
   overflow: auto;
   display: grid;
   align-content: start;
-  gap: 6px;
+  gap: 7px;
 }
 
 .selected-row {
-  padding: 8px;
+  padding: 9px 10px;
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) 28px;
+  grid-template-columns: 26px minmax(0, 1fr) 28px;
   align-items: center;
-  gap: 6px;
-  border: 1px solid #edf1f5;
-  border-radius: 6px;
-  font-size: 10px;
+  gap: 8px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-xs);
   cursor: grab;
   touch-action: pan-y;
+  transition: border-color var(--tk-dur-fast) ease, background-color var(--tk-dur-fast) ease;
+}
+
+.selected-row:hover {
+  border-color: var(--tk-border-base);
+  background: var(--tk-bg-hover);
+}
+
+.selected-row > span:first-child {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .selected-empty {
-  padding: 70px 20px;
-  color: #94a3b8;
-  font-size: 11px;
+  padding: 64px 20px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
   text-align: center;
 }
 
@@ -1118,12 +1172,12 @@ async function startNewPaper() {
   height: 100%;
   display: flex;
   flex-direction: column;
+  gap: 12px;
   overflow: hidden;
 }
 
 .paper-edit-toolbar {
   min-height: 40px;
-  margin-bottom: 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1138,21 +1192,21 @@ async function startNewPaper() {
 }
 
 .selected-row.is-drag-chosen {
-  border-color: #bfdbfe;
-  background: #eff6ff;
+  border-color: var(--tk-brand-300);
+  background: var(--tk-bg-selected);
   cursor: grabbing;
 }
 
 .selected-row.is-drag-ghost {
-  opacity: .35;
+  opacity: 0.35;
 }
 
 .selected-row.is-dragging {
-  box-shadow: 0 10px 24px rgb(15 23 42 / 14%);
+  box-shadow: var(--tk-shadow-md);
 }
 
 .paper-edit-layout {
-  grid-template-columns: minmax(620px, 1fr) 290px;
+  grid-template-columns: minmax(600px, 1fr) 296px;
   overflow: hidden;
 }
 
@@ -1176,21 +1230,23 @@ async function startNewPaper() {
 
 .paper-group {
   min-height: max-content;
+  overflow: hidden;
 }
 
 .paper-group h3 {
   margin: 0;
-  padding: 12px 14px;
-  border-bottom: 1px solid #edf1f5;
-  background: #f8fafc;
-  font-size: 13px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
 }
 
 .paper-group h3 span {
-  margin-left: 6px;
-  color: #64748b;
-  font-size: 10px;
-  font-weight: 400;
+  margin-left: 8px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
 }
 
 .paper-sortable-list {
@@ -1202,42 +1258,48 @@ async function startNewPaper() {
 
 .paper-item-row {
   flex: 0 0 auto;
-  min-height: 64px;
-  padding: 10px 12px;
+  min-height: 66px;
+  padding: 11px 14px;
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) 190px;
+  grid-template-columns: 32px minmax(0, 1fr) 190px;
   align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid #f0f3f7;
-  background: #fff;
-  transition: background-color .16s, box-shadow .16s, opacity .16s;
+  gap: 12px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-surface);
+  transition: background-color var(--tk-dur-fast) ease, box-shadow var(--tk-dur-fast) ease, opacity var(--tk-dur-fast) ease;
   cursor: grab;
   touch-action: pan-y;
 }
 
+.paper-item-row:hover {
+  background: var(--tk-bg-hover);
+}
+
 .paper-item-row.is-drag-chosen {
-  background: #eff6ff;
-  box-shadow: inset 0 0 0 1px #bfdbfe;
+  background: var(--tk-bg-selected);
+  box-shadow: inset 0 0 0 1px var(--tk-brand-300);
   cursor: grabbing;
 }
 
 .paper-item-row.is-drag-ghost {
-  opacity: .35;
+  opacity: 0.35;
 }
 
 .paper-item-row.is-dragging {
-  box-shadow: 0 10px 30px rgb(15 23 42 / 16%);
+  box-shadow: var(--tk-shadow-lg);
 }
 
 .paper-item-index {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
-  background: #f1f5f9;
-  color: #475569;
-  font-size: 10px;
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .paper-item-content {
@@ -1247,13 +1309,14 @@ async function startNewPaper() {
 }
 
 .paper-item-content__stem {
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
+  font-weight: 500;
 }
 
 .paper-item-row span {
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .paper-item-actions {
@@ -1267,8 +1330,8 @@ async function startNewPaper() {
   display: flex;
   align-items: center;
   gap: 7px;
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .paper-sort-tip span {
@@ -1278,13 +1341,13 @@ async function startNewPaper() {
 }
 
 .paper-sort-tip .el-icon {
-  color: #2563eb;
+  color: var(--tk-brand-600);
 }
 
 .paper-structure {
   min-height: 0;
   overflow: auto;
-  padding: 16px;
+  padding: 18px;
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -1294,17 +1357,32 @@ async function startNewPaper() {
   margin-bottom: 4px;
   display: flex;
   justify-content: space-between;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
 }
 
 .paper-structure > strong span {
-  color: #2563eb;
+  color: var(--tk-brand-600);
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--tk-text-sm);
+  color: var(--tk-ink-secondary);
+}
+
+.summary-row strong {
+  color: var(--tk-ink-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .paper-preview-page {
   height: 100%;
   display: grid;
-  grid-template-rows: 58px minmax(0, 1fr);
-  background: #e9eef5;
+  grid-template-rows: 56px minmax(0, 1fr);
+  background: var(--tk-paper-desk);
 }
 
 .preview-toolbar {
@@ -1312,8 +1390,9 @@ async function startNewPaper() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid #dbe3ed;
-  background: #fff;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-surface);
+  color: var(--tk-ink-primary);
 }
 
 .preview-toolbar > div {
@@ -1327,77 +1406,15 @@ async function startNewPaper() {
   padding: 14px;
 }
 
-.a4-paper {
-  width: 210mm;
-  min-height: 297mm;
-  margin: 0 auto;
-  padding: 22mm 20mm;
-  background: #fff;
-  box-shadow: 0 4px 18px rgb(15 23 42 / 18%);
-  color: #111827;
-  font-family: SimSun, "宋体", serif;
-}
-
-.a4-paper h1 {
-  margin: 0 0 8mm;
-  text-align: center;
-  font-size: 20pt;
-}
-
-.paper-meta-line {
-  margin-bottom: 8mm;
-  padding-bottom: 4mm;
-  border-bottom: 1px solid #111;
-  font-size: 10.5pt;
-  text-align: center;
-}
-
-.a4-paper h2 {
-  margin: 6mm 0 3mm;
-  font-size: 12pt;
-}
-
-.a4-question {
-  margin-bottom: 4mm;
-  font-size: 10.5pt;
-  line-height: 1.75;
-}
-
-.a4-question :deep(p) {
-  display: inline;
-  margin: 0;
-}
-
-.a4-options {
-  margin: 2mm 0 0 6mm;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-}
-
-.a4-reference-section {
-  margin-top: 7mm;
-}
-
-.a4-reference-item {
-  margin-bottom: 3mm;
-  display: grid;
-  grid-template-columns: 9mm minmax(0, 1fr);
-  gap: 2mm;
-  font-size: 10.5pt;
-  line-height: 1.7;
-}
-
-.a4-reference-item :deep(p) {
-  margin: 0;
-}
-
 .preview-settings {
   min-height: 100%;
-  padding: 16px;
+  padding: 18px;
 }
 
 .preview-settings h3 {
   margin: 0 0 18px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-md);
 }
 
 .preview-settings :deep(.el-select) {
@@ -1406,21 +1423,22 @@ async function startNewPaper() {
 
 .template-preview-summary {
   margin: -4px 0 18px;
-  padding: 11px 12px;
+  padding: 12px 14px;
   display: grid;
   gap: 4px;
-  border: 1px solid #bfdbfe;
-  border-radius: 7px;
-  background: #eff6ff;
+  border: 1px solid var(--tk-brand-200);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-brand-50);
 }
 
 .template-preview-summary strong {
-  color: #1e3a8a;
+  color: var(--tk-brand-700);
+  font-size: var(--tk-text-sm);
 }
 
 .template-preview-summary span {
-  color: #475569;
-  font-size: 12px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
   line-height: 1.5;
 }
 
@@ -1437,21 +1455,21 @@ async function startNewPaper() {
   padding: 12px 14px;
   display: grid;
   gap: 6px;
-  border-radius: 7px;
-  background: #f8fafc;
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-subtle);
 }
 
 .replacement-source > span,
 .replacement-source > small,
 .replacement-radio small,
 .replacement-pagination > span {
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .replacement-source__stem {
-  color: #1f2937;
-  font-size: 12px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
   font-weight: 600;
 }
 
@@ -1462,19 +1480,19 @@ async function startNewPaper() {
 .replacement-radio-list {
   width: 100%;
   display: grid;
-  gap: 7px;
+  gap: 8px;
 }
 
 .replacement-radio {
   width: 100%;
   height: auto;
-  min-height: 48px;
+  min-height: 50px;
   margin: 0;
-  padding: 9px 12px;
+  padding: 10px 12px;
   display: flex;
   align-items: flex-start;
-  border: 1px solid #e5eaf2;
-  border-radius: 7px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
 }
 
 .replacement-radio :deep(.el-radio__label) {
@@ -1485,9 +1503,9 @@ async function startNewPaper() {
 }
 
 .replacement-radio__stem {
-  color: #334155;
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
+  font-weight: 500;
 }
 
 .replacement-pagination {

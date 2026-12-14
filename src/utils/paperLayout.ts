@@ -4,11 +4,13 @@ import {
   ImageDisplay,
   PaperDirection,
   RowFlex,
+  TextDecorationStyle,
   type IEditorData,
   type IEditorOption,
   type IElement,
 } from '@hufe921/canvas-editor'
 import { fitTableColumns, tablePixelSize } from './tableGeometry'
+import { orderedLabel, parseListOrdinal } from './orderedList'
 import {
   QUESTION_TYPE_LABELS,
   type Paper,
@@ -25,6 +27,16 @@ import {
 } from '../types/domain'
 import { effectiveQuestionTypes, questionTypeLabel } from './questionTypes'
 import { hashString } from './paperSourceSignature'
+import { hasMeaningfulRichContent } from './richContent'
+import { normalizeManagedResourceId } from './resourceId'
+import { splitCssDeclarations } from './sanitizeRichHtml'
+import {
+  isCssColorKeyword,
+  parseHtmlFragmentIntoRoot,
+  sanitizeClipboardStyleAttribute,
+} from './clipboardHtml'
+// 保持向后兼容：原样重导出已迁至 clipboardHtml.ts 的剪贴板 HTML 判定函数
+export { isImageOnlyWrapperHtml } from './clipboardHtml'
 
 // This identifies the local adapter as well as the upstream editor. Changing
 // it lets old template previews be regenerated when our OOXML mapping improves.
@@ -66,6 +78,7 @@ export const DEFAULT_CANVAS_EDITOR_OPTIONS: IEditorOption = {
   margins: [72, 72, 72, 72],
   defaultRowMargin: 1,
   printPixelRatio: 2,
+  pageNumber: { disabled: true },
 }
 
 export { paperLayoutSourceSignature } from './paperSourceSignature'
@@ -310,6 +323,7 @@ export function createPaperCanvasOptions(
     template.fontTheme,
     template.page,
   )
+  const footerBottom = Math.max(0, Math.round(twipsToPixels(template.page.footerTwips)))
   return {
     ...DEFAULT_CANVAS_EDITOR_OPTIONS,
     width: safeWidth,
@@ -328,7 +342,7 @@ export function createPaperCanvasOptions(
       editable: true,
     },
     footer: {
-      bottom: Math.max(0, Math.round(twipsToPixels(template.page.footerTwips))),
+      bottom: footerBottom,
       editable: true,
     },
     pageNumber: template.pageNumberFormat
@@ -338,7 +352,7 @@ export function createPaperCanvasOptions(
           rowFlex: RowFlex.CENTER,
           font: baseStyle.font ?? DEFAULT_CANVAS_EDITOR_OPTIONS.defaultFont,
           size: Math.max(12, Math.round((baseStyle.size ?? 16) * 0.8)),
-          bottom: Math.max(12, Math.round(twipsToPixels(template.page.footerTwips))),
+          bottom: Math.max(12, footerBottom),
         }
       : { disabled: true },
     defaultFont: baseStyle.font ?? DEFAULT_CANVAS_EDITOR_OPTIONS.defaultFont,
@@ -347,15 +361,72 @@ export function createPaperCanvasOptions(
   }
 }
 
+function visibleFooterElement(element: IElement): boolean {
+  if (element.hide) return false
+  if (element.type && ['image', 'table', 'latex', 'separator', 'pageBreak'].includes(element.type)) {
+    return true
+  }
+  return /[^\s\u200b]/u.test(element.value ?? '') || Boolean(element.valueList?.some(visibleFooterElement))
+}
+
+export function withCanvasFooterSpacing(
+  options: IEditorOption,
+  elements: IEditorData['footer'],
+): IEditorOption {
+  const { footer, pageNumber } = options
+  if (!footer || footer.disabled || pageNumber?.disabled || !pageNumber?.size
+    || pageNumber.bottom == null) return options
+
+  // 页脚从底边向上排，页码独立绘制。空页脚仍有一行占位，避免额外挤占正文。
+  const bottom = elements?.some(visibleFooterElement)
+    ? pageNumber.bottom + pageNumber.size + 4
+    : Math.min(footer.bottom ?? pageNumber.bottom, pageNumber.bottom)
+  if (footer.bottom === bottom) return options
+  return { ...options, footer: { ...footer, bottom } }
+}
+
+/** 将 Tiptap underline 标记的 lineStyle 属性映射为 canvas-editor 的 TextDecorationStyle */
+function resolveUnderlineDecorationStyle(rawLineStyle: unknown): TextDecorationStyle | undefined {
+  if (typeof rawLineStyle !== 'string' || !rawLineStyle.trim()) return undefined
+  const normalized = rawLineStyle.trim().toLowerCase().replace(/-heavy$/u, '')
+  switch (normalized) {
+    case 'double':
+      return TextDecorationStyle.DOUBLE
+    case 'wavy':
+      return TextDecorationStyle.WAVY
+    case 'dashed':
+      return TextDecorationStyle.DASHED
+    case 'dotted':
+      return TextDecorationStyle.DOTTED
+    default:
+      return undefined
+  }
+}
+
 function marksToStyle(marks: unknown): Partial<IElement> {
   if (!Array.isArray(marks)) return {}
-  const types = new Set(marks
-    .map((mark) => mark && typeof mark === 'object' ? Reflect.get(mark, 'type') : null)
-    .filter((type): type is string => typeof type === 'string'))
+  const types = new Set<string>()
+  let underlineDecorationStyle: TextDecorationStyle | undefined
+  for (const mark of marks) {
+    if (!mark || typeof mark !== 'object') continue
+    const markType = Reflect.get(mark, 'type')
+    if (typeof markType !== 'string') continue
+    types.add(markType)
+    if (markType === 'underline') {
+      const attrs = Reflect.get(mark, 'attrs')
+      const rawLineStyle = attrs && typeof attrs === 'object'
+        ? Reflect.get(attrs, 'lineStyle')
+        : undefined
+      underlineDecorationStyle = resolveUnderlineDecorationStyle(rawLineStyle)
+    }
+  }
   return {
     bold: types.has('bold') || undefined,
     italic: types.has('italic') || undefined,
     underline: types.has('underline') || undefined,
+    textDecoration: types.has('underline') && underlineDecorationStyle
+      ? { style: underlineDecorationStyle }
+      : undefined,
     strikeout: types.has('strike') || undefined,
     type: types.has('superscript')
       ? ElementType.SUPERSCRIPT
@@ -504,14 +575,22 @@ function prepareHtmlImage(
   document: Document,
   image: HTMLImageElement,
   imageSources?: PaperCanvasImageSources,
+  managedResourceIds?: Map<string, string>,
 ) {
-  const resourceId = image.dataset.resourceId?.trim() ?? ''
-  const source = resourceId ? imageSources?.get(resourceId) : undefined
+  const rawResourceId = image.dataset.resourceId?.trim() ?? ''
+  const resourceId = normalizeManagedResourceId(rawResourceId)
+  const source = resourceId
+    ? (imageSources?.get(resourceId) ?? (rawResourceId ? imageSources?.get(rawResourceId) : undefined))
+    : undefined
   if (source?.src) image.src = source.src
 
   if (!image.src) {
     image.replaceWith(document.createTextNode('[图片暂时无法读取]'))
     return
+  }
+
+  if (resourceId && managedResourceIds) {
+    managedResourceIds.set(image.src, resourceId)
   }
 
   const intrinsicWidth = source?.widthPx && source.widthPx > 0 ? source.widthPx : null
@@ -528,22 +607,709 @@ function prepareHtmlImage(
   image.height = Math.max(1, Math.round(height))
 }
 
+function attachManagedImageExtensions(
+  elements: readonly IElement[],
+  managedResourceIds: ReadonlyMap<string, string>,
+): IElement[] {
+  if (!managedResourceIds.size) return [...elements]
+  const visit = (list: readonly IElement[]): IElement[] => list.map((source) => {
+    const element: IElement = { ...source }
+    if (element.type === ElementType.IMAGE && element.value) {
+      const resourceId = managedResourceIds.get(element.value)
+      if (resourceId) {
+        element.extension = {
+          ...(element.extension && typeof element.extension === 'object' ? element.extension as Record<string, unknown> : {}),
+          kind: 'managed-image',
+          resourceId,
+        }
+      }
+    }
+    if (Array.isArray(element.valueList)) {
+      element.valueList = visit(element.valueList)
+    }
+    if (Array.isArray(element.trList)) {
+      element.trList = element.trList.map((row) => ({
+        ...row,
+        tdList: row.tdList.map((cell) => ({
+          ...cell,
+          value: visit(cell.value ?? []),
+        })),
+      }))
+    }
+    if (element.control && Array.isArray(element.control.value)) {
+      element.control = {
+        ...element.control,
+        value: visit(element.control.value),
+      }
+    }
+    return element
+  })
+  return visit(elements)
+}
+
+const SENTINEL_INHERITED_COLOR = 'rgb(1, 2, 3)'
+const NORMALIZED_SENTINEL_COLOR = 'rgb(1,2,3)'
+const DANGEROUS_HTML_TAG_SELECTOR = 'script, style, svg, math, canvas, video, audio, picture, source, track, template, iframe, frame, frameset, object, embed, applet, link, meta, base, form, noscript, noembed, noframes, portal, marquee, title, head, textarea, select, option, button, input, xmp, plaintext'
+const DANGEROUS_HTML_ATTRS = new Set([
+  'srcdoc',
+  'formaction',
+  'srcset',
+  'background',
+  'poster',
+  'ping',
+  'action',
+  'xlink:href',
+])
+// 剪贴板粘贴仅放行可随 Word 导出（或经离屏画布转为 PNG）的本地 Blob 与指定 data:image/*，阻断外链图
+const SAFE_CLIPBOARD_IMAGE_URL = /^(?:blob:|data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,)/iu
+const CLIPBOARD_EXTERNAL_IMAGE_URL = /^https?:\/\//iu
+const CLIPBOARD_UNSUPPORTED_DATA_IMAGE_URL = /^data:image\/(?!svg\+xml\b)/iu
+const SAFE_LEGACY_IMAGE_URL = /^(?:https?:\/\/|blob:|asset:\/\/|tauri:\/\/|data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,)/iu
+const SAFE_CLIPBOARD_LINK_URL = /^(?:https?:\/\/|mailto:|#)/iu
+// 暗色主题表面与富文本编辑器背景色 RGB 键集合，粘贴到白纸时强制剥离
+const DARK_THEME_SURFACE_RGB_KEYS = new Set([
+  '15,19,27',   // #0f131b --tk-bg-canvas
+  '19,24,34',   // #131822 --tk-bg-rail
+  '19,26,39',   // #131a27 --tk-editor-bg
+  '21,27,38',   // #151b26 --tk-bg-sidebar
+  '22,28,40',   // #161c28 --el-disabled-bg-color
+  '26,33,48',   // #1a2130 --tk-bg-surface
+  '29,38,56',   // #1d2638 --el-bg-color-overlay
+  '32,41,58',   // #20293a --tk-bg-subtle
+  '37,48,68',   // #253044 --tk-bg-hover
+])
+
+interface RgbaColor {
+  r: number
+  g: number
+  b: number
+  a: number
+}
+
+function normalizeCssColor(color: string | null | undefined): string {
+  return (color ?? '').trim().toLowerCase().replace(/\s+/g, '')
+}
+
+function parseRgbChannel(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (trimmed.endsWith('%')) {
+    const percent = Number.parseFloat(trimmed.slice(0, -1))
+    if (!Number.isFinite(percent)) return null
+    return Math.max(0, Math.min(255, Math.round((percent / 100) * 255)))
+  }
+  const value = Number.parseFloat(trimmed)
+  if (!Number.isFinite(value)) return null
+  return Math.max(0, Math.min(255, Math.round(value)))
+}
+
+function parseAlphaChannel(raw: string | undefined): number | null {
+  if (raw === undefined) return 1
+  const trimmed = raw.trim()
+  if (!trimmed) return 1
+  if (trimmed.endsWith('%')) {
+    const percent = Number.parseFloat(trimmed.slice(0, -1))
+    if (!Number.isFinite(percent)) return null
+    return Math.max(0, Math.min(1, percent / 100))
+  }
+  const value = Number.parseFloat(trimmed)
+  if (!Number.isFinite(value)) return null
+  return Math.max(0, Math.min(1, value))
+}
+
+function parseHexOrRgbColor(raw: string): RgbaColor | null {
+  const value = raw.trim().toLowerCase()
+  if (!value) return null
+  if (value === 'transparent') return { r: 0, g: 0, b: 0, a: 0 }
+
+  if (value.startsWith('#')) {
+    const hex = value.slice(1)
+    if (/^[0-9a-f]{3}$/i.test(hex)) {
+      return {
+        r: Number.parseInt(hex[0]! + hex[0]!, 16),
+        g: Number.parseInt(hex[1]! + hex[1]!, 16),
+        b: Number.parseInt(hex[2]! + hex[2]!, 16),
+        a: 1,
+      }
+    }
+    if (/^[0-9a-f]{4}$/i.test(hex)) {
+      return {
+        r: Number.parseInt(hex[0]! + hex[0]!, 16),
+        g: Number.parseInt(hex[1]! + hex[1]!, 16),
+        b: Number.parseInt(hex[2]! + hex[2]!, 16),
+        a: Number.parseInt(hex[3]! + hex[3]!, 16) / 255,
+      }
+    }
+    if (/^[0-9a-f]{6}$/i.test(hex)) {
+      return {
+        r: Number.parseInt(hex.slice(0, 2), 16),
+        g: Number.parseInt(hex.slice(2, 4), 16),
+        b: Number.parseInt(hex.slice(4, 6), 16),
+        a: 1,
+      }
+    }
+    if (/^[0-9a-f]{8}$/i.test(hex)) {
+      return {
+        r: Number.parseInt(hex.slice(0, 2), 16),
+        g: Number.parseInt(hex.slice(2, 4), 16),
+        b: Number.parseInt(hex.slice(4, 6), 16),
+        a: Number.parseInt(hex.slice(6, 8), 16) / 255,
+      }
+    }
+    return null
+  }
+
+  const rgbMatch = /^rgba?\(\s*([^)]+)\s*\)$/i.exec(value)
+  if (!rgbMatch) return null
+  const body = rgbMatch[1]!.trim()
+  let channels: string[]
+  let alphaPart: string | undefined
+  if (body.includes(',')) {
+    const parts = body.split(',').map((part) => part.trim())
+    if (parts.length !== 3 && parts.length !== 4) return null
+    channels = parts.slice(0, 3)
+    alphaPart = parts[3]
+  } else {
+    const [rgbSide, alphaSide] = body.split('/')
+    channels = (rgbSide ?? '').trim().split(/\s+/).filter(Boolean)
+    if (channels.length !== 3) return null
+    alphaPart = alphaSide?.trim()
+  }
+  const r = parseRgbChannel(channels[0]!)
+  const g = parseRgbChannel(channels[1]!)
+  const b = parseRgbChannel(channels[2]!)
+  const a = parseAlphaChannel(alphaPart)
+  if (r === null || g === null || b === null || a === null) return null
+  return { r, g, b, a }
+}
+
+function parseCssColorToRgba(color: string | null | undefined): RgbaColor | null {
+  if (!color) return null
+  const direct = parseHexOrRgbColor(color)
+  if (direct) return direct
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) {
+    return null
+  }
+  const probe = document.createElement('span')
+  probe.style.display = 'none'
+  probe.style.color = color
+  if (!probe.style.color) return null
+  document.body.appendChild(probe)
+  try {
+    return parseHexOrRgbColor(window.getComputedStyle(probe).color)
+  } finally {
+    probe.remove()
+  }
+}
+
+function srgbChannelToLinear(channel: number): number {
+  const c = channel / 255
+  return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  return (
+    0.2126 * srgbChannelToLinear(r)
+    + 0.7152 * srgbChannelToLinear(g)
+    + 0.0722 * srgbChannelToLinear(b)
+  )
+}
+
+function contrastRatio(lum1: number, lum2: number): number {
+  const lighter = Math.max(lum1, lum2)
+  const darker = Math.min(lum1, lum2)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+function blendColorOver(fg: RgbaColor, bg: { r: number; g: number; b: number }): { r: number; g: number; b: number } {
+  const alpha = Math.max(0, Math.min(1, fg.a))
+  return {
+    r: Math.round(fg.r * alpha + bg.r * (1 - alpha)),
+    g: Math.round(fg.g * alpha + bg.g * (1 - alpha)),
+    b: Math.round(fg.b * alpha + bg.b * (1 - alpha)),
+  }
+}
+
+function isDarkThemeSurfaceColor(rgba: RgbaColor): boolean {
+  if (rgba.a <= 0.01) return false
+  return DARK_THEME_SURFACE_RGB_KEYS.has(`${rgba.r},${rgba.g},${rgba.b}`)
+}
+
+function stripCssColorKeywords(root: ParentNode) {
+  if (!(root instanceof Element || root instanceof Document || root instanceof DocumentFragment)) {
+    return
+  }
+  root.querySelectorAll<HTMLElement>('[style]').forEach((node) => {
+    const cssomColor = node.style.getPropertyValue('color').trim()
+    if (cssomColor && isCssColorKeyword(cssomColor)) {
+      node.style.removeProperty('color')
+    }
+    const rawStyle = node.getAttribute('style')
+    if (rawStyle && /color\s*:/i.test(rawStyle)) {
+      const declarations = splitCssDeclarations(rawStyle)
+      if (!declarations) return
+      let changed = false
+      const kept = declarations.filter((declaration) => {
+        const colon = declaration.indexOf(':')
+        if (colon <= 0) return true
+        const prop = declaration.slice(0, colon).trim().toLowerCase()
+        if (prop !== 'color') return true
+        const val = declaration.slice(colon + 1).trim()
+        if (isCssColorKeyword(val)) {
+          changed = true
+          return false
+        }
+        return true
+      })
+      if (changed) {
+        if (kept.length) node.setAttribute('style', kept.join('; '))
+        else node.removeAttribute('style')
+      }
+    }
+  })
+  root.querySelectorAll<HTMLElement>('font[color]').forEach((node) => {
+    const attrColor = node.getAttribute('color')?.trim() ?? ''
+    if (!attrColor || isCssColorKeyword(attrColor)) {
+      node.removeAttribute('color')
+    }
+  })
+}
+
+function normalizeClipboardUrl(raw: string): string {
+  return raw.replace(/[\u0000-\u0020\u007f]+/gu, '')
+}
+
+function isSafeClipboardImageUrl(raw: string): boolean {
+  const value = normalizeClipboardUrl(raw)
+  if (!value) return false
+  return SAFE_CLIPBOARD_IMAGE_URL.test(value)
+}
+
+function isSafeLegacyImageUrl(raw: string): boolean {
+  const value = normalizeClipboardUrl(raw)
+  if (!value) return false
+  return SAFE_LEGACY_IMAGE_URL.test(value)
+}
+
+function isSafeClipboardLinkUrl(raw: string): boolean {
+  const value = normalizeClipboardUrl(raw)
+  if (!value) return false
+  if (value.startsWith('//') || value.startsWith('\\') || value.startsWith('/\\')) return false
+  return SAFE_CLIPBOARD_LINK_URL.test(value)
+}
+
+interface ClipboardHtmlSanitizeStats {
+  skippedImageCount: number
+}
+
+/** 净化 HTML DOM 树，移除高危标签、事件属性、危险协议与危险 CSS；legacy 模式保留待 prepareHtmlImage 解析的受管图片节点 */
+function sanitizeHtmlDom(
+  root: HTMLElement,
+  mode: 'clipboard' | 'legacy',
+  stats?: ClipboardHtmlSanitizeStats,
+) {
+  root.querySelectorAll(DANGEROUS_HTML_TAG_SELECTOR).forEach((node) => node.remove())
+  const elements = Array.from(root.querySelectorAll('*'))
+  for (const el of elements) {
+    if (!el.isConnected && !root.contains(el)) continue
+    const tag = el.tagName.toLowerCase()
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase()
+      if (name.startsWith('on') || DANGEROUS_HTML_ATTRS.has(name)) {
+        el.removeAttribute(attr.name)
+        continue
+      }
+      if (name === 'href') {
+        if (!isSafeClipboardLinkUrl(attr.value)) {
+          el.removeAttribute(attr.name)
+        }
+        continue
+      }
+      if (name === 'src') {
+        const safeImage = mode === 'legacy'
+          ? isSafeLegacyImageUrl(attr.value)
+          : isSafeClipboardImageUrl(attr.value)
+        if (tag !== 'img' || !safeImage) {
+          if (mode === 'clipboard' && tag === 'img' && stats) {
+            const normalized = normalizeClipboardUrl(attr.value)
+            if (
+              CLIPBOARD_EXTERNAL_IMAGE_URL.test(normalized)
+              || CLIPBOARD_UNSUPPORTED_DATA_IMAGE_URL.test(normalized)
+            ) {
+              stats.skippedImageCount += 1
+            }
+          }
+          el.removeAttribute(attr.name)
+        }
+        continue
+      }
+      if (name === 'style') {
+        const cleanStyle = sanitizeClipboardStyleAttribute(attr.value)
+        if (cleanStyle) el.setAttribute('style', cleanStyle)
+        else el.removeAttribute('style')
+      }
+    }
+    if (mode === 'clipboard' && tag === 'img' && !el.getAttribute('src')) {
+      el.remove()
+      continue
+    }
+    if (tag === 'a' && !el.getAttribute('href')) {
+      el.replaceWith(...Array.from(el.childNodes))
+    }
+  }
+  // clipboard 与 legacy 统一清理不含任何 td/th 单元格的空壳表：
+  // 若表内存在非空 <caption>（含可见文字、图片或非空公式），先包装进 <p> 插到表前保留内容，再移除空壳 <table>
+  const ownerDoc = root.ownerDocument
+  const hasVisibleCaptionContent = (caption: Element): boolean => (
+    Boolean((caption.textContent ?? '').trim())
+    || Boolean(caption.querySelector('img'))
+    || Array.from(caption.querySelectorAll('[data-latex]')).some(
+      (node) => Boolean(node.getAttribute('data-latex')?.trim()),
+    )
+  )
+  for (const table of Array.from(root.querySelectorAll('table')).reverse()) {
+    if (table.querySelector('td, th')) continue
+    for (const caption of Array.from(table.querySelectorAll('caption'))) {
+      if (!hasVisibleCaptionContent(caption)) continue
+      const paragraph = ownerDoc.createElement('p')
+      const captionStyle = caption.getAttribute('style')
+      if (captionStyle) paragraph.setAttribute('style', captionStyle)
+      while (caption.firstChild) {
+        paragraph.appendChild(caption.firstChild)
+      }
+      table.parentNode?.insertBefore(paragraph, table)
+    }
+    table.remove()
+  }
+}
+
+/** 净化剪贴板 HTML DOM 树，移除高危标签、事件属性、外链图与危险协议，防止活体 Shadow DOM XSS 与 BLOCK 注入 */
+function sanitizeClipboardHtmlDom(root: HTMLElement, stats?: ClipboardHtmlSanitizeStats) {
+  sanitizeHtmlDom(root, 'clipboard', stats)
+}
+
+/** 查找节点自身或 root 内部最近祖先显式声明的 color（绝不向上越界到 document.body） */
+function findNearestExplicitColor(el: HTMLElement, root: HTMLElement): string | null {
+  let current: HTMLElement | null = el
+  while (current && current !== root) {
+    const inlineColor = current.style.getPropertyValue('color').trim()
+    if (inlineColor && !isCssColorKeyword(inlineColor)) {
+      return inlineColor
+    }
+    if (current.tagName === 'FONT') {
+      const attrColor = current.getAttribute('color')?.trim()
+      if (attrColor && !isCssColorKeyword(attrColor)) {
+        return attrColor
+      }
+    }
+    current = current.parentElement
+  }
+  return null
+}
+
+/**
+ * 为待送入 canvas-editor getElementListByHTML 的净化 HTML 挂载哨兵基准色容器，
+ * 同时覆盖 td/th/li/h1-h6 等会触发递归重建 Shadow DOM 的块级子容器，彻底阻断暗色 document.body 字色继承。
+ */
+function applySentinelBaseColorToHtmlRoot(doc: Document, root: HTMLElement): string {
+  // h1-h6 会由 canvas-editor 通过 outerHTML 转为 div 递归解析，未显式设色时直接补挂显式继承色或哨兵色
+  root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6').forEach((heading) => {
+    const ownColor = heading.style.getPropertyValue('color').trim()
+    if (ownColor && !isCssColorKeyword(ownColor)) return
+    const inherited = findNearestExplicitColor(heading, root)
+    heading.style.color = inherited ?? SENTINEL_INHERITED_COLOR
+  })
+
+  // td/th/li 会由 canvas-editor 通过 innerHTML 递归重建 Shadow DOM，必须将内部子节点包裹于基准色容器
+  const recursiveContainers = Array.from(root.querySelectorAll<HTMLElement>('td, th, li')).reverse()
+  for (const container of recursiveContainers) {
+    if (!container.childNodes.length) continue
+    const inherited = findNearestExplicitColor(container, root)
+    const wrapper = doc.createElement('div')
+    wrapper.style.color = inherited ?? SENTINEL_INHERITED_COLOR
+    wrapper.style.backgroundColor = 'transparent'
+    while (container.firstChild) {
+      wrapper.appendChild(container.firstChild)
+    }
+    container.appendChild(wrapper)
+  }
+
+  return `<div style="color: ${SENTINEL_INHERITED_COLOR}; background-color: transparent;">${root.innerHTML}</div>`
+}
+
+/** 探测当前文档挂入 body / Shadow DOM 后未显式设色节点会继承到的默认计算字色 */
+function probeInheritedHtmlColors(): Set<string> {
+  const colors = new Set<string>()
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) {
+    return colors
+  }
+  const bodyColor = normalizeCssColor(window.getComputedStyle(document.body).color)
+  if (bodyColor) colors.add(bodyColor)
+  // 与 canvas-editor 内部 getElementListByHTML 保持一致的 Shadow DOM 探测方式，
+  // 捕获未设色文本节点通过继承链拿到的默认字色。
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  try {
+    const shadow = typeof host.attachShadow === 'function'
+      ? host.attachShadow({ mode: 'open' })
+      : host
+    const probe = document.createElement('div')
+    shadow.appendChild(probe)
+    const computed = normalizeCssColor(window.getComputedStyle(probe).color)
+    if (computed) colors.add(computed)
+  } finally {
+    host.remove()
+  }
+  return colors
+}
+
+/** 收集源 HTML 中显式声明的非关键字颜色集合，用于区分显式彩色字与默认继承字色 */
+function collectExplicitHtmlColors(root: ParentNode): { hasExplicitColor: boolean; colors: Set<string> } {
+  const explicitValues: string[] = []
+  let hasStyleElement = false
+  if (root instanceof Element || root instanceof Document || root instanceof DocumentFragment) {
+    hasStyleElement = Boolean(root.querySelector('style'))
+    root.querySelectorAll<HTMLElement>('[style], font[color]').forEach((node) => {
+      const inlineColor = node.style.getPropertyValue('color').trim()
+      if (inlineColor && !isCssColorKeyword(inlineColor)) {
+        explicitValues.push(inlineColor)
+      }
+      if (node.tagName === 'FONT') {
+        const attrColor = node.getAttribute('color')?.trim()
+        if (attrColor && !isCssColorKeyword(attrColor)) {
+          explicitValues.push(attrColor)
+        }
+      }
+    })
+  }
+  const colors = new Set<string>()
+  if (!explicitValues.length) {
+    return { hasExplicitColor: hasStyleElement, colors }
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) {
+    explicitValues.forEach((value) => {
+      const normalized = normalizeCssColor(value)
+      if (normalized) colors.add(normalized)
+    })
+    return { hasExplicitColor: true, colors }
+  }
+  const probe = document.createElement('span')
+  probe.style.display = 'none'
+  document.body.appendChild(probe)
+  try {
+    for (const value of explicitValues) {
+      const raw = normalizeCssColor(value)
+      if (raw) colors.add(raw)
+      probe.style.color = ''
+      probe.style.color = value
+      if (probe.style.color) {
+        const computed = normalizeCssColor(window.getComputedStyle(probe).color)
+        if (computed) colors.add(computed)
+      }
+    }
+  } finally {
+    probe.remove()
+  }
+  return { hasExplicitColor: true, colors }
+}
+
+export interface StripInheritedColorOptions {
+  inheritedColors?: ReadonlySet<string>
+  explicitColors?: ReadonlySet<string>
+  hasExplicitColor?: boolean
+  preserveExplicitMatchingInherited?: boolean
+  sentinelColor?: string
+  /** 剪贴板粘贴场景开启：同步剥离暗色主题表面深底高亮与白纸低对比浅灰/浅白字色 */
+  sanitizeClipboardColors?: boolean
+}
+
+/** 递归清洗 canvas-editor 元素树中从 document.body 继承来的主题默认字色，剪贴板模式同步剥离暗色脏底与隐形浅字 */
+export function stripInheritedCanvasElementColors(
+  elements: readonly IElement[],
+  options: StripInheritedColorOptions = {},
+): IElement[] {
+  const inheritedColors = options.inheritedColors ?? probeInheritedHtmlColors()
+  const explicitColors = options.explicitColors
+  const hasExplicitColor = options.hasExplicitColor ?? true
+  const preserveExplicitMatchingInherited = options.preserveExplicitMatchingInherited ?? false
+  const sentinelColor = normalizeCssColor(options.sentinelColor ?? NORMALIZED_SENTINEL_COLOR)
+  const sanitizeClipboardColors = options.sanitizeClipboardColors ?? false
+
+  const shouldStripInheritedTextColor = (color: string | undefined): boolean => {
+    if (!color) return false
+    const normalized = normalizeCssColor(color)
+    if (!normalized) return true
+    if (sentinelColor && normalized === sentinelColor) return true
+    if (!hasExplicitColor) return true
+    if (!inheritedColors.has(normalized)) return false
+    if (preserveExplicitMatchingInherited && explicitColors?.has(normalized)) return false
+    return true
+  }
+
+  const sanitizeClipboardColorsOnElement = (element: IElement) => {
+    const white = { r: 255, g: 255, b: 255 }
+    let keptBg: { r: number; g: number; b: number; lum: number } | null = null
+
+    if (element.highlight) {
+      const highlightRgba = parseCssColorToRgba(element.highlight)
+      if (!highlightRgba || highlightRgba.a <= 0.01) {
+        delete element.highlight
+      } else if (isDarkThemeSurfaceColor(highlightRgba)) {
+        // 暗色主题编辑器/卡片表面背景色一律剥离，避免把黑底贴到白纸上
+        delete element.highlight
+      } else {
+        const blendedBg = blendColorOver(highlightRgba, white)
+        const bgLum = relativeLuminance(blendedBg.r, blendedBg.g, blendedBg.b)
+        if (bgLum < 0.25) {
+          // 低亮度深色背景仅在配有显式高对比浅色字时保留，否则剥离防止黑底黑字块
+          const textRgba = parseCssColorToRgba(element.color)
+          const hasExplicitLightText = Boolean(
+            textRgba
+            && textRgba.a > 0.2
+            && (() => {
+              const blendedText = blendColorOver(textRgba, blendedBg)
+              const textLum = relativeLuminance(blendedText.r, blendedText.g, blendedText.b)
+              return textLum > 0.5 && contrastRatio(textLum, bgLum) >= 3.0
+            })(),
+          )
+          if (!hasExplicitLightText) {
+            delete element.highlight
+          } else {
+            keptBg = { ...blendedBg, lum: bgLum }
+          }
+        } else {
+          keptBg = { ...blendedBg, lum: bgLum }
+        }
+      }
+    }
+
+    if (element.color && (!keptBg || keptBg.lum >= 0.25)) {
+      const textRgba = parseCssColorToRgba(element.color)
+      if (textRgba) {
+        const bgRgb = keptBg ? { r: keptBg.r, g: keptBg.g, b: keptBg.b } : white
+        const bgLum = keptBg ? keptBg.lum : 1
+        const blendedText = blendColorOver(textRgba, bgRgb)
+        const textLum = relativeLuminance(blendedText.r, blendedText.g, blendedText.b)
+        // 在白纸或浅色底上对比度低于 3.0 的浅灰/浅白字色剥离，恢复纸面默认深色印刷字
+        if (contrastRatio(textLum, bgLum) < 3.0) {
+          delete element.color
+        }
+      }
+    }
+  }
+
+  function visit(list: readonly IElement[]): IElement[] {
+    return list.map((source) => {
+      const element: IElement = { ...source }
+      if (shouldStripInheritedTextColor(element.color)) {
+        delete element.color
+      }
+      if (sanitizeClipboardColors) {
+        sanitizeClipboardColorsOnElement(element)
+      }
+      if (Array.isArray(element.valueList)) {
+        element.valueList = visit(element.valueList)
+      }
+      if (Array.isArray(element.trList)) {
+        element.trList = element.trList.map((row) => ({
+          ...row,
+          tdList: row.tdList.map((cell) => {
+            const nextCell = {
+              ...cell,
+              value: visit(cell.value ?? []),
+            }
+            if (sanitizeClipboardColors && nextCell.backgroundColor) {
+              const bgRgba = parseCssColorToRgba(nextCell.backgroundColor)
+              if (!bgRgba || bgRgba.a <= 0.01 || isDarkThemeSurfaceColor(bgRgba)) {
+                delete nextCell.backgroundColor
+              } else {
+                const blended = blendColorOver(bgRgba, { r: 255, g: 255, b: 255 })
+                if (relativeLuminance(blended.r, blended.g, blended.b) < 0.25) {
+                  delete nextCell.backgroundColor
+                }
+              }
+            }
+            return nextCell
+          }),
+        }))
+      }
+      if (element.control && Array.isArray(element.control.value)) {
+        element.control = {
+          ...element.control,
+          value: visit(element.control.value),
+        }
+      }
+      return element
+    })
+  }
+
+  return visit(elements)
+}
+
+export interface SanitizedCanvasHtmlResult {
+  elements: IElement[]
+  skippedImageCount: number
+}
+
+/** 将剪贴板等外部 HTML 净化后转换为 canvas-editor 元素列表，并返回被跳过的不可导出图片张数 */
+export function htmlToSanitizedCanvasElementsWithReport(
+  html: string,
+  innerWidth = LEGACY_HTML_INNER_WIDTH,
+): SanitizedCanvasHtmlResult {
+  if (!html.trim() || typeof DOMParser === 'undefined') {
+    return { elements: [], skippedImageCount: 0 }
+  }
+  const inheritedColors = probeInheritedHtmlColors()
+  const parsed = parseHtmlFragmentIntoRoot(html)
+  if (!parsed) return { elements: [], skippedImageCount: 0 }
+  const { doc, root } = parsed
+
+  const stats: ClipboardHtmlSanitizeStats = { skippedImageCount: 0 }
+  sanitizeClipboardHtmlDom(root, stats)
+  stripCssColorKeywords(root)
+  if (!root.innerHTML.trim()) {
+    return { elements: [], skippedImageCount: stats.skippedImageCount }
+  }
+
+  const wrappedHtml = applySentinelBaseColorToHtmlRoot(doc, root)
+  const elements = getElementListByHTML(wrappedHtml, { innerWidth })
+  return {
+    elements: stripInheritedCanvasElementColors(elements, {
+      sentinelColor: NORMALIZED_SENTINEL_COLOR,
+      inheritedColors,
+      hasExplicitColor: true,
+      preserveExplicitMatchingInherited: false,
+      sanitizeClipboardColors: true,
+    }),
+    skippedImageCount: stats.skippedImageCount,
+  }
+}
+
+/** 将剪贴板等外部 HTML 净化后转换为 canvas-editor 元素列表，阻断 XSS、外链图、暗色继承色与暗色脏底/浅灰字 */
+export function htmlToSanitizedCanvasElements(
+  html: string,
+  innerWidth = LEGACY_HTML_INNER_WIDTH,
+): IElement[] {
+  return htmlToSanitizedCanvasElementsWithReport(html, innerWidth).elements
+}
+
 function legacyHtmlElements(
   value: string,
   imageSources?: PaperCanvasImageSources,
   formulaContext?: FormulaContext,
 ): IElement[] {
   if (!value.trim() || typeof DOMParser === 'undefined') return []
-  const document = new DOMParser().parseFromString(
-    `<div data-legacy-rich-content-root>${value}</div>`,
-    'text/html',
-  )
-  const root = document.querySelector<HTMLElement>('[data-legacy-rich-content-root]')
-  if (!root) return []
+  const parsed = parseHtmlFragmentIntoRoot(value)
+  if (!parsed) return []
+  const { doc: document, root } = parsed
 
-  root.querySelectorAll('script, style, iframe, object, embed').forEach((node) => node.remove())
+  sanitizeHtmlDom(root, 'legacy')
+  stripCssColorKeywords(root)
+  if (!root.innerHTML.trim()) return []
+  const inheritedColors = probeInheritedHtmlColors()
+  const explicitColors = collectExplicitHtmlColors(root)
+  const managedResourceIds = new Map<string, string>()
   root.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
-    prepareHtmlImage(document, image, imageSources)
+    prepareHtmlImage(document, image, imageSources, managedResourceIds)
   })
   root.querySelectorAll<HTMLTableElement>('table').forEach((table) => {
     const columns = Array.from(table.querySelectorAll<HTMLTableColElement>(':scope > colgroup > col'))
@@ -581,10 +1347,22 @@ function legacyHtmlElements(
     node.replaceWith(document.createTextNode(token))
   })
 
-  const elements = getElementListByHTML(root.innerHTML, {
+  const wrappedHtml = applySentinelBaseColorToHtmlRoot(document, root)
+  const elements = getElementListByHTML(wrappedHtml, {
     innerWidth: LEGACY_HTML_INNER_WIDTH,
   })
-  return restoreLegacyMathElements(elements, formulas)
+  const sanitized = stripInheritedCanvasElementColors(elements, {
+    sentinelColor: NORMALIZED_SENTINEL_COLOR,
+    inheritedColors,
+    explicitColors: explicitColors.colors,
+    hasExplicitColor: explicitColors.hasExplicitColor,
+    preserveExplicitMatchingInherited: true,
+    sanitizeClipboardColors: false,
+  })
+  return attachManagedImageExtensions(
+    restoreLegacyMathElements(sanitized, formulas),
+    managedResourceIds,
+  )
 }
 
 function plainTextMathElements(value: string, formulaContext?: FormulaContext): IElement[] {
@@ -610,6 +1388,137 @@ function plainTextMathElements(value: string, formulaContext?: FormulaContext): 
   return result
 }
 
+const LIST_STYLE_KEYWORD_MAP: Record<string, string> = {
+  disc: 'disc',
+  '•': 'disc',
+  circle: 'circle',
+  '◦': 'circle',
+  square: 'square',
+  '▪': 'square',
+  '■': 'square',
+  none: 'none',
+  decimal: '1',
+  'decimal-leading-zero': '01',
+  'upper-alpha': 'A',
+  'upper-latin': 'A',
+  'lower-alpha': 'a',
+  'lower-latin': 'a',
+  'upper-roman': 'I',
+  'upper-roman-numeral': 'I',
+  'lower-roman': 'i',
+  'lower-roman-numeral': 'i',
+}
+
+function normalizeListMarkerToken(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (['1', '01', 'A', 'a', 'I', 'i'].includes(trimmed)) return trimmed
+  return LIST_STYLE_KEYWORD_MAP[trimmed.toLowerCase()]
+}
+
+function extractListMarkerFromStyleAttr(rawStyle: unknown): string | undefined {
+  if (typeof rawStyle !== 'string' || !rawStyle.trim()) return undefined
+  const declarations = splitCssDeclarations(rawStyle) ?? rawStyle.split(';')
+  let resolved: string | undefined
+  let resolvedImportant = false
+  for (const declaration of declarations) {
+    const match = /^\s*(list-style(?:-type)?)\s*:\s*([^!;]+?)\s*(!\s*important)?\s*$/iu.exec(declaration)
+    if (!match) continue
+    const isShorthand = match[1]!.toLowerCase() === 'list-style'
+    const words = match[2]!.trim().toLowerCase().split(/[ \t\n\r\f]+/).filter(Boolean)
+    const candidates = isShorthand
+      ? words.filter((word) => word !== 'inside' && word !== 'outside')
+      : words
+    let token: string | undefined
+    if (isShorthand && candidates.length === 0 && words.length > 0) {
+      token = 'disc'
+    } else if (candidates.length === 1) {
+      token = LIST_STYLE_KEYWORD_MAP[candidates[0]!]
+    } else if (isShorthand && candidates.length === 2 && (candidates[0] === 'none' || candidates[1] === 'none')) {
+      const other = candidates[0] === 'none' ? candidates[1]! : candidates[0]!
+      token = LIST_STYLE_KEYWORD_MAP[other]
+    }
+    if (token && (!resolvedImportant || Boolean(match[3]))) {
+      resolved = token
+      resolvedImportant = Boolean(match[3])
+    }
+  }
+  return resolved
+}
+
+/** 提取 Tiptap 列表或列表项节点上的标记样式（兼容 style / listStyleType / bulletStyle / type） */
+function resolveNodeListMarker(attrs: unknown): string | undefined {
+  if (!attrs || typeof attrs !== 'object') return undefined
+  const fromStyle = extractListMarkerFromStyleAttr(Reflect.get(attrs, 'style'))
+  if (fromStyle) return fromStyle
+  for (const key of ['listStyleType', 'bulletStyle', 'type'] as const) {
+    const normalized = normalizeListMarkerToken(Reflect.get(attrs, key))
+    if (normalized) return normalized
+  }
+  return undefined
+}
+
+function formatListMarkerPrefix(
+  listType: 'bulletList' | 'orderedList',
+  marker: string | undefined,
+  ordinal: number,
+): string {
+  if (marker === 'none') return ''
+  if (marker === 'disc') return '• '
+  if (marker === 'circle') return '◦ '
+  if (marker === 'square') return '▪ '
+  if (marker && ['1', '01', 'A', 'a', 'I', 'i'].includes(marker)) {
+    return `${orderedLabel(ordinal, marker)}. `
+  }
+  return listType === 'bulletList' ? '• ' : `${ordinal}. `
+}
+
+const MIN_LIST_ORDINAL = -2147483648
+const MAX_LIST_ORDINAL = 2147483647
+
+function ensureTrailingLineBreak(elements: IElement[]) {
+  if (!elements.length || !elements[elements.length - 1]!.value.endsWith('\n')) {
+    elements.push({ value: '\n' })
+  }
+}
+
+/** 渲染单个 listItem 节点，在首段前置序号/项目符号，兼容多段落与嵌套列表且不产生双倍空行 */
+function renderListItemElements(
+  listItemNode: object,
+  prefix: string,
+  formulaState: FormulaTraversalState,
+): IElement[] {
+  const rawContent = Reflect.get(listItemNode, 'content')
+  const itemChildren = Array.isArray(rawContent) ? rawContent : []
+  const result: IElement[] = []
+  let prefixInjected = !prefix
+
+  for (const child of itemChildren) {
+    if (result.length > 0 && !result[result.length - 1]!.value.endsWith('\n')) {
+      result.push({ value: '\n' })
+    }
+    const childType = child && typeof child === 'object' ? Reflect.get(child, 'type') : undefined
+    const childElements = documentElements(child, formulaState)
+    if (!prefixInjected) {
+      prefixInjected = true
+      // 首个子节点为分隔线或直接嵌套的子列表时，将父级标记独立成行，防止与子列表前缀粘连在同一行
+      if (childType === 'horizontalRule' || childType === 'bulletList' || childType === 'orderedList') {
+        result.push({ value: `${prefix}\n` })
+      } else {
+        result.push({ value: prefix })
+      }
+    }
+    result.push(...childElements)
+  }
+
+  if (!prefixInjected) {
+    result.push({ value: prefix })
+  }
+  ensureTrailingLineBreak(result)
+  return result
+}
+
 function documentElements(node: unknown, formulaState: FormulaTraversalState): IElement[] {
   if (!node || typeof node !== 'object') return []
   const type = Reflect.get(node, 'type')
@@ -619,8 +1528,9 @@ function documentElements(node: unknown, formulaState: FormulaTraversalState): I
     return plainTextElement(String(Reflect.get(node, 'text') ?? ''), marksToStyle(Reflect.get(node, 'marks')))
   }
   if (type === 'hardBreak') return [{ value: '\n' }]
+  if (type === 'horizontalRule') return [{ type: ElementType.SEPARATOR, value: '\n' }]
   if (type === 'mathNode') {
-    const latex = attrs && typeof attrs === 'object' ? String(Reflect.get(attrs, 'latex') ?? '') : ''
+    const latex = attrs && typeof attrs === 'object' ? String(Reflect.get(attrs, 'latex') ?? '').trim() : ''
     const nodeId = attrs && typeof attrs === 'object' ? String(Reflect.get(attrs, 'nodeId') ?? '') : ''
     return latex ? [paperFormulaElement(
       latex,
@@ -637,10 +1547,39 @@ function documentElements(node: unknown, formulaState: FormulaTraversalState): I
 
   const children = Array.isArray(content) ? content : []
   if (type === 'bulletList' || type === 'orderedList') {
-    return children.flatMap((child, index) => [
-      { value: type === 'bulletList' ? '• ' : `${index + 1}. ` },
-      ...documentElements(child, formulaState),
-    ])
+    const listMarker = resolveNodeListMarker(attrs)
+    const isReversed = type === 'orderedList' && Boolean(
+      attrs
+      && typeof attrs === 'object'
+      && (Reflect.get(attrs, 'reversed') === true || typeof Reflect.get(attrs, 'reversed') === 'string'),
+    )
+    const rawStart = type === 'orderedList' && attrs && typeof attrs === 'object'
+      ? Reflect.get(attrs, 'start')
+      : null
+    const parsedStart = rawStart != null ? parseListOrdinal(String(rawStart)) : undefined
+    const listItemCount = children.filter(
+      (child) => child && typeof child === 'object' && Reflect.get(child, 'type') === 'listItem',
+    ).length
+    let nextOrdinal = parsedStart !== undefined ? parsedStart : (isReversed ? listItemCount : 1)
+    const step = isReversed ? -1 : 1
+
+    return children.flatMap((child) => {
+      if (!child || typeof child !== 'object' || Reflect.get(child, 'type') !== 'listItem') {
+        return documentElements(child, formulaState)
+      }
+      const childAttrs = Reflect.get(child, 'attrs')
+      const rawValue = childAttrs && typeof childAttrs === 'object'
+        ? Reflect.get(childAttrs, 'value')
+        : null
+      const explicitValue = rawValue != null ? parseListOrdinal(String(rawValue)) : undefined
+      const currentOrdinal = explicitValue !== undefined ? explicitValue : nextOrdinal
+      // 对齐后端 i32::saturating_add，将递增/递减后的列表序号饱和夹紧在 32 位有符号整数范围内
+      nextOrdinal = Math.max(MIN_LIST_ORDINAL, Math.min(MAX_LIST_ORDINAL, currentOrdinal + step))
+
+      const effectiveMarker = resolveNodeListMarker(childAttrs) ?? listMarker
+      const prefix = formatListMarkerPrefix(type, effectiveMarker, currentOrdinal)
+      return renderListItemElements(child, prefix, formulaState)
+    })
   }
   if (type === 'table') {
     const rows = children.flatMap((row) => {
@@ -659,10 +1598,25 @@ function documentElements(node: unknown, formulaState: FormulaTraversalState): I
   }
 
   const result = children.flatMap((child) => documentElements(child, formulaState))
-  if (['paragraph', 'heading', 'listItem', 'blockquote'].includes(String(type))) {
+  if (type === 'paragraph' || type === 'heading') {
     result.push({ value: '\n' })
+  } else if (type === 'codeBlock') {
+    ensureTrailingLineBreak(result)
+  } else if (type === 'listItem' || type === 'blockquote') {
+    if (result.length > 0 && !result[result.length - 1]!.value.endsWith('\n')) {
+      result.push({ value: '\n' })
+    }
   }
   return result
+}
+
+function hasHtmlTableOrImage(html: string): boolean {
+  if (!html.trim()) return false
+  if (typeof DOMParser !== 'undefined') {
+    const parsed = parseHtmlFragmentIntoRoot(html)
+    return Boolean(parsed?.root.querySelector('table, img'))
+  }
+  return /<(?:table|img)\b/i.test(html)
 }
 
 export function richContentToCanvasElements(
@@ -670,7 +1624,7 @@ export function richContentToCanvasElements(
   imageSources?: PaperCanvasImageSources,
   formulaContext?: FormulaContext,
 ): IElement[] {
-  if (/<(?:table|img)\b/i.test(content.html)) {
+  if (hasHtmlTableOrImage(content.html)) {
     const structuredElements = legacyHtmlElements(content.html, imageSources, formulaContext)
     if (structuredElements.length) return structuredElements
   }
@@ -684,12 +1638,21 @@ export function richContentToCanvasElements(
 }
 
 function collectRichContentImageIds(content: RichContent, target: Set<string>) {
-  const pattern = /<img\b[^>]*\bdata-resource-id\s*=\s*["']([^"']+)["'][^>]*>/gi
-  for (let match = pattern.exec(content.html); match; match = pattern.exec(content.html)) {
-    const resourceId = match[1]?.trim()
-    if (resourceId) target.add(resourceId)
+  if (content.html.trim() && typeof DOMParser !== 'undefined') {
+    const parsed = parseHtmlFragmentIntoRoot(content.html)
+    if (parsed) {
+      for (const img of parsed.root.querySelectorAll('img[data-resource-id]')) {
+        const id = normalizeManagedResourceId(img.getAttribute('data-resource-id'))
+        if (id) target.add(id)
+      }
+    }
+  } else {
+    const pattern = /<img\b[^>]*\bdata-resource-id\s*=\s*["']([^"']+)["'][^>]*>/gi
+    for (let match = pattern.exec(content.html); match; match = pattern.exec(content.html)) {
+      const resourceId = normalizeManagedResourceId(match[1])
+      if (resourceId) target.add(resourceId)
+    }
   }
-
   function visit(node: unknown) {
     if (Array.isArray(node)) {
       node.forEach(visit)
@@ -698,8 +1661,9 @@ function collectRichContentImageIds(content: RichContent, target: Set<string>) {
     if (!node || typeof node !== 'object') return
     const attrs = Reflect.get(node, 'attrs')
     if (Reflect.get(node, 'type') === 'image' && attrs && typeof attrs === 'object') {
-      const resourceId = Reflect.get(attrs, 'resourceId')
-      if (typeof resourceId === 'string' && resourceId.trim()) target.add(resourceId.trim())
+      const rawResourceId = Reflect.get(attrs, 'resourceId') ?? Reflect.get(attrs, 'data-resource-id')
+      const resourceId = typeof rawResourceId === 'string' ? normalizeManagedResourceId(rawResourceId) : ''
+      if (resourceId) target.add(resourceId)
     }
     visit(Reflect.get(node, 'content'))
   }
@@ -806,7 +1770,7 @@ function appendPaperBody(
     paper.items.forEach((item) => appendRichLine(
       main,
       `${item.position + 1}. `,
-      item.snapshot.answer.plainText.trim()
+      hasMeaningfulRichContent(item.snapshot.answer)
         ? item.snapshot.answer
         : { schemaVersion: 1, html: '', plainText: '（未填写）' },
       styles.answer,
@@ -825,7 +1789,7 @@ function appendPaperBody(
     paper.items.forEach((item) => appendRichLine(
       main,
       `${item.position + 1}. `,
-      item.snapshot.explanation.plainText.trim()
+      hasMeaningfulRichContent(item.snapshot.explanation)
         ? item.snapshot.explanation
         : { schemaVersion: 1, html: '', plainText: '（未填写）' },
       styles.explanation,
@@ -910,6 +1874,11 @@ function sideSealTextPlacement(
 function normalizeParagraphBreakStyles(elements: IElement[]) {
   const normalized: IElement[] = []
   for (const element of elements) {
+    // 仅对普通文本流元素切分换行，防止将多行 LaTeX 公式、分隔线等特殊元素切碎
+    if (element.type && element.type !== ElementType.TEXT) {
+      normalized.push(element)
+      continue
+    }
     const parts = element.value.split(/(\n)/).filter(Boolean)
     if (parts.length <= 1) {
       normalized.push(element)
@@ -921,14 +1890,17 @@ function normalizeParagraphBreakStyles(elements: IElement[]) {
   let nextRowFlex: RowFlex | undefined
   let nextRowMargin: number | undefined
   for (let index = normalized.length - 1; index >= 0; index -= 1) {
-    const element = normalized[index]
-    if (element.value !== '\n') {
+    const element = normalized[index]!
+    // 仅普通文本换行元素视作段落断行符，避免把 value 同为 '\n' 的 SEPARATOR 误判为普通换行
+    const isParagraphBreak = (!element.type || element.type === ElementType.TEXT) && element.value === '\n'
+    if (!isParagraphBreak) {
       nextRowFlex = element.rowFlex
       nextRowMargin = element.rowMargin
       continue
     }
     element.rowFlex = nextRowFlex ?? RowFlex.LEFT
     if (nextRowMargin != null) element.rowMargin = nextRowMargin
+    else delete element.rowMargin
   }
   return normalized
 }
@@ -993,6 +1965,7 @@ function sideSealElement(
     },
     imgToolDisabled: true,
     imgPreviewDisabled: true,
+    extension: { kind: 'template-side-seal' },
   }
 }
 

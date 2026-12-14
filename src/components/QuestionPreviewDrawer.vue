@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { type Question } from '../types/domain'
 import { useAppStore } from '../stores/app'
 import { questionTypeLabel } from '../utils/questionTypes'
+import { questionTypeBadgeClass } from '../utils/questionTypeTone'
 import RichContentView from './RichContentView.vue'
 
 const props = withDefaults(defineProps<{
@@ -29,13 +30,13 @@ const title = computed(() => props.question ? questionTypeLabel(props.question.t
   <el-drawer
     :model-value="modelValue"
     :title="title"
-    size="420px"
+    size="480px"
     destroy-on-close
     @update:model-value="emit('update:modelValue', $event)"
   >
     <template v-if="question">
       <div class="preview-meta">
-        <el-tag size="small" effect="plain">{{ questionTypeLabel(question.type, appStore.questionTypes) }}</el-tag>
+        <span :class="questionTypeBadgeClass(question.type, appStore.questionTypes)">{{ questionTypeLabel(question.type, appStore.questionTypes) }}</span>
         <el-tag v-for="tag in question.tags" :key="tag.id" size="small" type="info" effect="plain">{{ tag.name }}</el-tag>
       </div>
       <section class="preview-section">
@@ -73,36 +74,50 @@ const title = computed(() => props.question ? questionTypeLabel(props.question.t
 .preview-meta {
   margin-bottom: 16px;
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
 }
 
 .preview-section {
   margin-bottom: 14px;
-  padding: 15px;
-  border: 1px solid #e5eaf2;
-  border-radius: 8px;
-  background: #fff;
+  padding: 16px;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-surface);
 }
 
 .preview-section h3 {
   margin: 0 0 10px;
-  font-size: 12px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .preview-section--answer {
-  border-left: 3px solid #22c55e;
-  background: #f7fff9;
+  border-color: var(--tk-success-border);
+  border-left: 3px solid var(--tk-success);
+  background: var(--tk-success-soft);
+}
+
+.preview-section--answer h3 {
+  color: var(--tk-success);
 }
 
 .preview-section--explanation {
-  border-left: 3px solid #60a5fa;
-  background: #f8fbff;
+  border-color: var(--tk-brand-200);
+  border-left: 3px solid var(--tk-brand-600);
+  background: var(--tk-brand-50);
+}
+
+.preview-section--explanation h3 {
+  color: var(--tk-brand-600);
 }
 
 .rich-display {
-  color: #334155;
-  font-size: 13px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
   line-height: 1.75;
 }
 
@@ -117,22 +132,26 @@ const title = computed(() => props.question ? questionTypeLabel(props.question.t
 }
 
 .preview-option {
-  padding: 8px 10px;
+  padding: 9px 12px;
   display: flex;
-  gap: 9px;
-  border: 1px solid #edf1f5;
-  border-radius: 6px;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-sidebar);
 }
 
 .preview-option > span {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #475569;
-  font-size: 11px;
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
+  font-weight: 700;
 }
 
 .preview-option :deep(p) {
@@ -140,11 +159,12 @@ const title = computed(() => props.question ? questionTypeLabel(props.question.t
 }
 
 .preview-path {
-  padding: 10px 12px;
-  border-radius: 6px;
-  background: #f8fafc;
-  color: #64748b;
-  font-size: 11px;
+  padding: 10px 14px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .drawer-footer {

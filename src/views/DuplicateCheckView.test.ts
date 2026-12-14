@@ -296,3 +296,106 @@ it.each([null, { id: 'older-merge', keeperId: 'question-2', recycledCount: 2, me
   await flushPromises()
   expect(mocks.undoQuestionDuplicateMerge).toHaveBeenCalledWith('merge')
 })
+
+it('opens the last selected duplicate',async()=>{
+ const data=result('exact');mocks.scanQuestionDuplicates.mockResolvedValue(data)
+ mocks.getQuestionStemSummaries.mockResolvedValue([])
+ let first:any,second:any
+ mocks.getQuestion.mockImplementation((id)=>new Promise(resolve=>{if(id==='A')first=resolve;else second=resolve}))
+ const w=mountView();await flushPromises();const v:any=w.vm
+ const a=v.openPreview('A'),b=v.openPreview('B');second({id:'B'});await b;const fast=v.previewQuestion.id
+ first({id:'A'});await a;expect([fast,v.previewQuestion.id,v.previewOpen]).toEqual(['B','B',true])
+})
+
+describe('DuplicateCheckView 卸载与代际守卫回归测试 (M10)', () => {
+  it('归并异步返回前卸载页面，不覆写用户已在题库页切换的学科筛选，也不触发孤儿查重', async () => {
+    mocks.scanQuestionDuplicates.mockResolvedValue(result('exact'))
+    let resolveMerge!: (value: { id: string; keeperId: string; recycledCount: number; mergedTagCount: number }) => void
+    mocks.mergeQuestionDuplicates.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveMerge = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+
+    const recycleButton = wrapper.findAll('button').find((button) => button.text().includes('其余移入回收站'))!
+    await recycleButton.trigger('click')
+    await flushPromises()
+    expect(mocks.mergeQuestionDuplicates).toHaveBeenCalledTimes(1)
+
+    // 模拟用户在归并请求完成前切回题库页并选择了学科 B，同时卸载查重页
+    wrapper.unmount()
+    bankStore.filters.subjectId = 'subject-b'
+    bankStore.filters.chapterId = 'chapter-b'
+    bankStore.filters.page = 3
+
+    resolveMerge({ id: 'merge-late', keeperId: 'question-1', recycledCount: 1, mergedTagCount: 2 })
+    await flushPromises()
+
+    expect(bankStore.filters).toMatchObject({ subjectId: 'subject-b', chapterId: 'chapter-b', page: 3 })
+    expect(mocks.refreshTaxonomy).not.toHaveBeenCalled()
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+  })
+
+  it('撤销归并在 refreshTaxonomy 挂起期间卸载页面，不覆写全局筛选，也不触发孤儿查重', async () => {
+    mocks.scanQuestionDuplicates.mockResolvedValue(result('exact'))
+    mocks.latestQuestionDuplicateMerge.mockResolvedValueOnce({
+      id: 'merge-prev',
+      keeperId: 'question-1',
+      recycledCount: 1,
+      mergedTagCount: 1,
+    })
+    let resolveRefresh!: () => void
+    mocks.refreshTaxonomy.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveRefresh = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+
+    await wrapper.findAll('button').find((button) => button.text() === '撤销这次归并')!.trigger('click')
+    await flushPromises()
+    expect(mocks.undoQuestionDuplicateMerge).toHaveBeenCalledWith('merge-prev')
+    expect(mocks.refreshTaxonomy).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    bankStore.filters.subjectId = 'subject-b'
+    bankStore.filters.chapterId = 'chapter-b'
+    bankStore.filters.page = 4
+
+    resolveRefresh()
+    await flushPromises()
+
+    expect(bankStore.filters).toMatchObject({ subjectId: 'subject-b', chapterId: 'chapter-b', page: 4 })
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+  })
+
+  it('标记非重复异步返回前卸载页面，不覆写全局筛选，也不发起孤儿查重', async () => {
+    mocks.scanQuestionDuplicates.mockResolvedValue(result('suspected'))
+    let resolveIgnore!: () => void
+    mocks.ignoreQuestionDuplicate.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveIgnore = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+
+    await wrapper.findAll('button').find((button) => button.text().includes('标记为非重复'))!.trigger('click')
+    await flushPromises()
+    expect(mocks.ignoreQuestionDuplicate).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    bankStore.filters.subjectId = 'subject-b'
+    bankStore.filters.chapterId = 'chapter-b'
+    bankStore.filters.page = 5
+
+    resolveIgnore()
+    await flushPromises()
+
+    expect(bankStore.filters).toMatchObject({ subjectId: 'subject-b', chapterId: 'chapter-b', page: 5 })
+    expect(mocks.scanQuestionDuplicates).toHaveBeenCalledTimes(1)
+  })
+})

@@ -4,12 +4,15 @@ use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use crate::infra::{is_sqlite_unique_violation, now_millis_i64 as now_millis};
+
 use super::models::{
     AutomaticGenerationConfigDto, CommandError, CommandResult, PageResultApi, PaperApi,
     PaperDeleteRequestApi, PaperFiltersApi, PaperItemApi, PaperRecoveryApi, PaperSummaryApi,
     QuestionApi,
 };
 use super::resources;
+use super::rich_validation::{RichContentPolicy, validate_rich_content};
 
 const TITLE_MAX: usize = 200;
 const MAX_ITEMS: usize = 1_000;
@@ -113,14 +116,18 @@ pub async fn list_papers(
 ) -> CommandResult<PageResultApi<PaperSummaryApi>> {
     validate_status_filter(&filters.status)?;
     let keyword = filters.keyword.trim().nfkc().collect::<String>();
-    let pattern = format!("%{keyword}%");
+    let escaped_keyword = keyword
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped_keyword}%");
     let page = filters.page.max(1);
     let page_size = filters.page_size.clamp(1, 500);
     let offset = i64::from(page.saturating_sub(1)) * i64::from(page_size);
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM papers \
-         WHERE (? = 'all' OR paper_status = ?) AND (? = '' OR title LIKE ?)",
+         WHERE (? = 'all' OR paper_status = ?) AND (? = '' OR title LIKE ? ESCAPE '\\')",
     )
     .bind(&filters.status)
     .bind(&filters.status)
@@ -135,7 +142,7 @@ pub async fn list_papers(
                 (SELECT COUNT(*) FROM paper_items pi WHERE pi.paper_id = p.id) AS question_count, \
                 p.row_version, p.created_at_ms, p.updated_at_ms, p.saved_at_ms, p.last_saved_at_ms \
          FROM papers p \
-         WHERE (? = 'all' OR p.paper_status = ?) AND (? = '' OR p.title LIKE ?) \
+         WHERE (? = 'all' OR p.paper_status = ?) AND (? = '' OR p.title LIKE ? ESCAPE '\\') \
          ORDER BY CASE WHEN p.paper_status = 'saved' \
                   THEN COALESCE(p.saved_at_ms, p.updated_at_ms) ELSE p.updated_at_ms END DESC, p.id \
          LIMIT ? OFFSET ?",
@@ -261,6 +268,19 @@ pub async fn save_paper(
     .await
     .map_err(CommandError::database)?;
 
+    // 若留存草稿或手工排版中引用的偏好模板已被删除，则自动降级为 None，避免撞外键 787 裸错。
+    let preferred_template_id = if let Some(template_id) = paper.preferred_template_id.as_deref() {
+        let template_exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM word_templates WHERE id = ?")
+                .bind(template_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(CommandError::database)?;
+        template_exists.map(|_| template_id)
+    } else {
+        None
+    };
+
     let next_version;
     let saved_at;
     match existing {
@@ -285,7 +305,7 @@ pub async fn save_paper(
             .bind(&paper.status)
             .bind(generation_config_json.as_deref())
             .bind(&subject_summary)
-            .bind(paper.preferred_template_id.as_deref())
+            .bind(preferred_template_id)
             .bind(&paper.export_content_mode)
             .bind(layout_json.as_deref())
             .bind(layout_json.as_ref().map(|_| now))
@@ -325,7 +345,7 @@ pub async fn save_paper(
             .bind(&paper.status)
             .bind(generation_config_json.as_deref())
             .bind(&subject_summary)
-            .bind(paper.preferred_template_id.as_deref())
+            .bind(preferred_template_id)
             .bind(&paper.export_content_mode)
             .bind(layout_json.as_deref())
             .bind(layout_json.as_ref().map(|_| now))
@@ -428,14 +448,22 @@ pub async fn copy_paper(
     .await
     .map_err(CommandError::database)?;
     for item in items {
-        let snapshot =
+        let mut snapshot =
             serde_json::from_str::<QuestionApi>(&item.snapshot_json).map_err(|error| {
                 CommandError::new(
                     "PAPER_SNAPSHOT_CORRUPTED",
                     format!("复制来源中的题目快照无法读取：{error}"),
                 )
             })?;
+        snapshot.resource_refs = resources::reconcile_question_resource_refs(
+            &snapshot.stem,
+            &snapshot.options,
+            &snapshot.answer,
+            &snapshot.explanation,
+            &snapshot.resource_refs,
+        )?;
         validate_snapshot_resource_refs(&mut transaction, &snapshot).await?;
+        let snapshot_json = serde_json::to_string(&snapshot).map_err(CommandError::database)?;
         let new_item_id = Uuid::now_v7().to_string();
         sqlx::query(
             "INSERT INTO paper_items (id, paper_id, source_question_id, position, question_type, \
@@ -452,7 +480,7 @@ pub async fn copy_paper(
         .bind(item.chapter_id_snapshot)
         .bind(item.tag_ids_snapshot_json)
         .bind(item.snapshot_schema_version)
-        .bind(item.snapshot_json)
+        .bind(snapshot_json)
         .bind(item.source_content_version)
         .bind(item.source_exact_fingerprint)
         .bind(now)
@@ -572,12 +600,37 @@ async fn insert_items(
     paper: &PaperApi,
     now: i64,
 ) -> CommandResult<()> {
+    // 事务内预检所有题目快照引用的题型代码，避免撞 fk_paper_items_type 外键裸错。
+    if !paper.items.is_empty() {
+        let valid_question_types: HashSet<String> =
+            sqlx::query_scalar::<_, String>("SELECT code FROM question_types")
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(CommandError::database)?
+                .into_iter()
+                .collect();
+        for item in &paper.items {
+            if !valid_question_types.contains(&item.snapshot.question_type) {
+                return Err(CommandError::validation(format!(
+                    "试卷包含不存在的题型“{}”，请检查后重试。",
+                    item.snapshot.question_type
+                )));
+            }
+        }
+    }
+
     for (position, item) in paper.items.iter().enumerate() {
-        validate_snapshot_resource_refs(transaction, &item.snapshot).await?;
-        let snapshot_json =
-            serde_json::to_string(&item.snapshot).map_err(CommandError::database)?;
-        let tag_ids = item
-            .snapshot
+        let mut snapshot = item.snapshot.clone();
+        snapshot.resource_refs = resources::reconcile_question_resource_refs(
+            &snapshot.stem,
+            &snapshot.options,
+            &snapshot.answer,
+            &snapshot.explanation,
+            &snapshot.resource_refs,
+        )?;
+        validate_snapshot_resource_refs(transaction, &snapshot).await?;
+        let snapshot_json = serde_json::to_string(&snapshot).map_err(CommandError::database)?;
+        let tag_ids = snapshot
             .tags
             .iter()
             .map(|tag| tag.id.clone())
@@ -596,19 +649,18 @@ async fn insert_items(
         };
         let source_id = source.as_ref().and(item.source_question_id.as_deref());
         let source_fingerprint = source.as_ref().and_then(|source| {
-            (source.content_version == item.snapshot.content_version)
+            (source.content_version == snapshot.content_version)
                 .then_some(source.exact_fingerprint.as_slice())
         });
         let usage_recorded_at = (paper.status == "saved" && source_id.is_some()).then_some(now);
-        let snapshot_schema_version = item
-            .snapshot
+        let snapshot_schema_version = snapshot
             .options
             .iter()
             .map(|option| option.content.schema_version)
             .chain([
-                item.snapshot.stem.schema_version,
-                item.snapshot.answer.schema_version,
-                item.snapshot.explanation.schema_version,
+                snapshot.stem.schema_version,
+                snapshot.answer.schema_version,
+                snapshot.explanation.schema_version,
             ])
             .max()
             .unwrap_or(1);
@@ -623,22 +675,30 @@ async fn insert_items(
         .bind(paper_id)
         .bind(source_id)
         .bind(i64::try_from(position).unwrap_or(i64::MAX))
-        .bind(&item.snapshot.question_type)
-        .bind(&item.snapshot.subject_id)
-        .bind(&item.snapshot.chapter_id)
+        .bind(&snapshot.question_type)
+        .bind(&snapshot.subject_id)
+        .bind(&snapshot.chapter_id)
         .bind(tag_ids_json)
         .bind(i64::from(snapshot_schema_version))
         .bind(snapshot_json)
-        .bind(source.as_ref().map(|_| item.snapshot.content_version))
+        .bind(source.as_ref().map(|_| snapshot.content_version))
         .bind(source_fingerprint)
         .bind(usage_recorded_at)
         .bind(now)
         .bind(now)
         .execute(&mut **transaction)
         .await
-        .map_err(CommandError::database)?;
+        .map_err(|error| {
+            if is_sqlite_unique_violation(&error) {
+                CommandError::validation(
+                    "试卷题目快照 ID 已被其他试卷占用，请重新生成后再保存。",
+                )
+            } else {
+                CommandError::database(error)
+            }
+        })?;
 
-        insert_paper_item_resource_refs(transaction, &item.id, &item.snapshot.resource_refs, now)
+        insert_paper_item_resource_refs(transaction, &item.id, &snapshot.resource_refs, now)
             .await?;
 
         if paper.status == "saved"
@@ -825,6 +885,11 @@ fn validate_paper(paper: &PaperApi) -> CommandResult<String> {
         if item.snapshot.question_type.trim().is_empty() || item.snapshot.question_type.len() > 64 {
             return Err(CommandError::validation("试卷中包含不受支持的题型。"));
         }
+        if item.snapshot.content_version < 1 {
+            return Err(CommandError::validation(
+                "试卷题目快照的内容版本必须大于或等于 1。",
+            ));
+        }
         validate_uuid(&item.snapshot.subject_id, "快照学科 ID")?;
         validate_uuid(&item.snapshot.chapter_id, "快照章节 ID")?;
         if let Some(source_id) = item.source_question_id.as_deref() {
@@ -838,6 +903,29 @@ fn validate_paper(paper: &PaperApi) -> CommandResult<String> {
                 ));
             }
         }
+        let item_label = format!("第 {} 题快照", position + 1);
+        validate_rich_content(
+            &format!("{item_label}题干"),
+            &item.snapshot.stem,
+            RichContentPolicy::DraftField,
+        )?;
+        for (option_index, option) in item.snapshot.options.iter().enumerate() {
+            validate_rich_content(
+                &format!("{item_label}第 {} 个选项", option_index + 1),
+                &option.content,
+                RichContentPolicy::DraftField,
+            )?;
+        }
+        validate_rich_content(
+            &format!("{item_label}答案"),
+            &item.snapshot.answer,
+            RichContentPolicy::DraftField,
+        )?;
+        validate_rich_content(
+            &format!("{item_label}解析"),
+            &item.snapshot.explanation,
+            RichContentPolicy::DraftField,
+        )?;
         let snapshot_bytes = serde_json::to_vec(&item.snapshot)
             .map_err(CommandError::database)?
             .len();
@@ -1011,10 +1099,11 @@ fn validate_status_filter(status: &str) -> CommandResult<()> {
     }
 }
 
+/// 校验 36 字符规范小写 UUID，拒绝无连字符、花括号或含大写字母的非规范表示。
 fn validate_uuid(value: &str, label: &str) -> CommandResult<()> {
-    Uuid::parse_str(value)
+    crate::infra::parse_strict_canonical_uuid(value)
         .map(|_| ())
-        .map_err(|_| CommandError::validation(format!("{label} 无效。")))
+        .ok_or_else(|| CommandError::validation(format!("{label} 无效。")))
 }
 
 fn copy_title(title: &str) -> String {
@@ -1074,25 +1163,17 @@ async fn write_log(
     Ok(())
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
-    use crate::{
-        api::models::{PaperApi, PaperDeleteRequestApi},
-        db::Database,
+    use crate::api::models::{
+        PaperApi, PaperDeleteRequestApi, PaperItemApi, QuestionApi, RichContentApi,
     };
 
-    use super::{delete_papers, get_paper, parse_generation_config, save_paper, validate_layout};
+    use super::{
+        delete_papers, get_paper, parse_generation_config, save_paper, validate_layout,
+        validate_uuid,
+    };
 
     fn empty_paper(title: &str) -> PaperApi {
         PaperApi {
@@ -1121,7 +1202,7 @@ mod tests {
             "zhitiku-paper-recovery-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let original = save_paper(database.pool(), &empty_paper("历史草稿"), "test")
             .await
             .unwrap();
@@ -1140,7 +1221,7 @@ mod tests {
         );
         database.close().await;
         drop(database);
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let recovered = super::get_paper_recovery(database.pool())
             .await
             .unwrap()
@@ -1173,13 +1254,7 @@ mod tests {
         );
         database.close().await;
         drop(database);
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(error) => panic!("recovery test cleanup failed: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[test]
@@ -1255,7 +1330,7 @@ mod tests {
             "zhitiku-paper-layout-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let template_id = uuid::Uuid::now_v7().to_string();
         sqlx::query(
             "INSERT INTO word_templates (
@@ -1302,20 +1377,7 @@ mod tests {
         assert!(saved.layout_updated_at.is_some());
         database.close().await;
         drop(database);
-        let retry_delays_ms = [20, 50, 100, 200, 400, 800, 1_000, 1_500];
-        for (attempt, delay_ms) in retry_delays_ms.into_iter().enumerate() {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error)
-                    if matches!(error.raw_os_error(), Some(32 | 33))
-                        && attempt + 1 < retry_delays_ms.len() =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                Err(error) => panic!("failed to clean paper test directory: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1324,7 +1386,7 @@ mod tests {
             "zhitiku-paper-batch-delete-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let first = save_paper(database.pool(), &empty_paper("第一份"), "test")
             .await
             .unwrap();
@@ -1388,13 +1450,184 @@ mod tests {
 
         database.close().await;
         drop(database);
-        for attempt in 0..20 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(_) if attempt < 19 => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(error) => panic!("failed to clean paper batch delete test directory: {error}"),
-            }
+        crate::db::remove_test_root(&root).await;
+    }
+
+    fn sample_paper_item(question_type: &str, content_version: i64) -> PaperItemApi {
+        let rich = |text: &str| RichContentApi {
+            schema_version: 1,
+            editor: None,
+            editor_version: None,
+            document: None,
+            html: format!("<p>{text}</p>"),
+            plain_text: text.to_owned(),
+            source_ooxml: None,
+        };
+        PaperItemApi {
+            id: uuid::Uuid::now_v7().to_string(),
+            source_question_id: None,
+            position: 0,
+            snapshot: QuestionApi {
+                id: uuid::Uuid::now_v7().to_string(),
+                question_type: question_type.to_owned(),
+                question_type_name: Some("测试题型".to_owned()),
+                stem: rich("示例题干"),
+                options: Vec::new(),
+                answer: rich("示例答案"),
+                explanation: rich(""),
+                subject_id: uuid::Uuid::now_v7().to_string(),
+                chapter_id: uuid::Uuid::now_v7().to_string(),
+                subject_name: "数学".to_owned(),
+                chapter_name: "第一章".to_owned(),
+                tags: Vec::new(),
+                resource_refs: Vec::new(),
+                last_used_at: None,
+                deleted_at: None,
+                created_at: 0,
+                updated_at: 0,
+                content_version,
+                unit_id: None,
+                unit_name: None,
+            },
         }
+    }
+
+    #[tokio::test]
+    async fn save_paper_downgrades_deleted_preferred_template_and_validates_version_and_type() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-paper-fk-and-validation-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+
+        // 1. 先插入模板并保存关联草稿，再删除模板；无论是新建留存草稿还是更新已有草稿，
+        // 携带已删除的 preferred_template_id 均应自动降级为 None 而非撞外键 787 裸错。
+        let template_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO word_templates (\
+                id, name, name_key, file_rel_path, file_sha256, file_byte_size, \
+                analysis_status, analysis_schema_version, analysis_json, parser_version, \
+                row_version, created_at_ms, updated_at_ms, last_verified_at_ms\
+             ) VALUES (?, '临时模板', '临时模板', '00000000-0000-7000-8000-000000000001.docx', \
+                       zeroblob(32), 0, 'ready', 1, '{}', 'test', 1, 0, 0, NULL)",
+        )
+        .bind(&template_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+        let mut existing_draft = empty_paper("已有草稿");
+        existing_draft.preferred_template_id = Some(template_id.clone());
+        let saved_existing = save_paper(database.pool(), &existing_draft, "test")
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_existing.preferred_template_id.as_deref(),
+            Some(template_id.as_str())
+        );
+
+        sqlx::query("DELETE FROM word_templates WHERE id = ?")
+            .bind(&template_id)
+            .execute(database.pool())
+            .await
+            .unwrap();
+
+        // 更新已有草稿时，客户端仍携带旧 preferred_template_id
+        let mut stale_update = saved_existing.clone();
+        stale_update.title = "删除模板后更新草稿".to_owned();
+        stale_update.preferred_template_id = Some(template_id.clone());
+        let updated = save_paper(database.pool(), &stale_update, "test")
+            .await
+            .unwrap();
+        assert_eq!(updated.preferred_template_id, None);
+
+        // 新建留存草稿/手工排版试卷时携带已删除的 preferred_template_id
+        let mut fresh_with_deleted_template = empty_paper("留存草稿新建保存");
+        fresh_with_deleted_template.preferred_template_id = Some(template_id);
+        let saved_fresh = save_paper(database.pool(), &fresh_with_deleted_template, "test")
+            .await
+            .unwrap();
+        assert_eq!(saved_fresh.preferred_template_id, None);
+
+        // 2. content_version == 0 必须在 validate_paper 阶段被业务校验拒绝
+        let mut invalid_version_paper = empty_paper("非法内容版本试卷");
+        invalid_version_paper
+            .items
+            .push(sample_paper_item("short_answer", 0));
+        let version_err = save_paper(database.pool(), &invalid_version_paper, "test")
+            .await
+            .expect_err("content_version == 0 must be rejected");
+        assert_eq!(version_err.code, "VALIDATION_ERROR");
+
+        // 3. 不存在的 question_type 必须在事务内被明确业务报错拒绝且整笔事务回滚
+        let mut invalid_type_paper = empty_paper("不存在题型试卷");
+        invalid_type_paper
+            .items
+            .push(sample_paper_item("custom_nonexistent_type", 1));
+        let type_err = save_paper(database.pool(), &invalid_type_paper, "test")
+            .await
+            .expect_err("nonexistent question_type must be rejected with validation error");
+        assert_eq!(type_err.code, "VALIDATION_ERROR");
+        assert!(
+            get_paper(database.pool(), &invalid_type_paper.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "failed save_paper with nonexistent question_type must roll back"
+        );
+
+        database.close().await;
+        drop(database);
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn validate_uuid_rejects_non_canonical_and_cross_paper_item_id_maps_to_validation_error()
+    {
+        let canonical = "018f4c1a-1234-7abc-8def-0123456789ab";
+        assert!(validate_uuid(canonical, "试卷 ID").is_ok());
+        for invalid in [
+            "018F4C1A-1234-7ABC-8DEF-0123456789AB",
+            "018f4c1a12347abc8def0123456789ab",
+            "{018f4c1a-1234-7abc-8def-0123456789ab}",
+            "not-a-uuid",
+        ] {
+            let err =
+                validate_uuid(invalid, "试卷 ID").expect_err("non-canonical UUID must be rejected");
+            assert_eq!(err.code, "VALIDATION_ERROR", "invalid={invalid}");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-paper-item-pk-conflict-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+
+        let mut first = empty_paper("试卷一");
+        let shared_item = sample_paper_item("short_answer", 1);
+        let shared_item_id = shared_item.id.clone();
+        first.items.push(shared_item);
+        save_paper(database.pool(), &first, "test").await.unwrap();
+
+        let mut second = empty_paper("试卷二");
+        let mut conflicting_item = sample_paper_item("short_answer", 1);
+        conflicting_item.id = shared_item_id;
+        second.items.push(conflicting_item);
+
+        let err = save_paper(database.pool(), &second, "test")
+            .await
+            .expect_err("reusing another paper's paper_item.id must fail");
+        assert_eq!(err.code, "VALIDATION_ERROR");
+        assert!(
+            get_paper(database.pool(), &second.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "conflicting paper save must roll back cleanly"
+        );
+
+        database.close().await;
+        drop(database);
+        crate::db::remove_test_root(&root).await;
     }
 }

@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use quick_xml::{events::Event, reader::NsReader};
+use quick_xml::{
+    events::{BytesStart, Event},
+    reader::NsReader,
+};
 
 use super::{
     DocxError, DocxLimits, DocxResult,
+    body_walker::{WordBodyContext, WordBodyVisitor, walk_document_body},
     package::ValidatedPackage,
-    xml::{
-        NamespaceKind, attribute_value, classify_namespace, decode_reference, local_name,
-        validate_safe_xml,
-    },
+    xml::{NamespaceKind, attribute_value, classify_namespace, local_name, validate_safe_xml},
 };
 
 const DOCUMENT_PART: &str = "word/document.xml";
@@ -24,9 +25,10 @@ const MAX_RELATIONSHIP_TARGET_CHARS: usize = 1_024;
 /// A safe, decoded occurrence of a raster image in `word/document.xml`.
 ///
 /// `text_char_offset` is the insertion offset among the paragraph's visible
-/// text characters (including the single placeholder used for an OMML
-/// expression, but excluding image occurrences themselves). Repeated uses of
-/// the same relationship remain separate entries in the returned vector.
+/// text characters (including the single placeholder used for an OMML or
+/// visible MathType OLE expression, but excluding image occurrences
+/// themselves). Repeated uses of the same relationship remain separate entries
+/// in the returned vector.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtractedImageOccurrence {
     pub paragraph_index: usize,
@@ -75,7 +77,8 @@ pub(crate) fn read_images_from_package(
     package: &mut ValidatedPackage<'_>,
 ) -> DocxResult<Vec<ExtractedImageOccurrence>> {
     let limits = package.limits().clone();
-    let markers = parse_image_markers(package.xml_part(DOCUMENT_PART)?, &limits)?;
+    let styles = super::numbering::run_styles(package)?;
+    let markers = parse_image_markers(package.xml_part(DOCUMENT_PART)?, &limits, &styles)?;
     let has_document_relationships = package
         .inspection()
         .parts
@@ -195,244 +198,51 @@ pub(crate) fn read_images_from_package(
     Ok(output)
 }
 
-fn parse_image_markers(xml: &[u8], limits: &DocxLimits) -> DocxResult<Vec<ImageMarker>> {
-    validate_safe_xml(xml, DOCUMENT_PART, limits)?;
-    let mut reader = NsReader::from_reader(xml);
-    reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
-    let mut output = Vec::new();
-    let mut paragraph_chars: Option<usize> = None;
-    let mut paragraph_depth = 0usize;
-    let mut next_paragraph_index = 0usize;
-    let mut excluded_depth = 0usize;
-    let mut instruction_depth = 0usize;
-    let mut text_depth = 0usize;
-    let mut math_capture_depth = 0usize;
-    let mut text_box_depth = 0usize;
+struct ImageMarkerVisitor {
+    output: Vec<ImageMarker>,
+}
 
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| DocxError::xml(DOCUMENT_PART, reader.error_position(), error))?;
-        match event {
-            Event::Start(ref start) => {
-                let namespace = {
-                    let (namespace, _) = reader.resolver().resolve_element(start.name());
-                    classify_namespace(namespace)
-                };
-                let local = local_name(start);
-
-                if namespace == NamespaceKind::Word && local == b"txbxContent" {
-                    text_box_depth += 1;
-                    buffer.clear();
-                    continue;
-                }
-                if text_box_depth > 0 {
-                    buffer.clear();
-                    continue;
-                }
-
-                if math_capture_depth > 0 {
-                    math_capture_depth += 1;
-                } else if namespace == NamespaceKind::Math
-                    && (local == b"oMath" || local == b"oMathPara")
-                {
-                    if let Some(chars) = paragraph_chars.as_mut() {
-                        *chars = chars.saturating_add(1);
-                    }
-                    math_capture_depth = 1;
-                } else {
-                    if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"p" => {
-                                if paragraph_depth != 0 || paragraph_chars.is_some() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "nested w:p elements outside text boxes are not supported",
-                                    ));
-                                }
-                                paragraph_chars = Some(0);
-                                paragraph_depth = 1;
-                            }
-                            b"del" | b"moveFrom" => excluded_depth += 1,
-                            b"instrText" => instruction_depth += 1,
-                            b"t" => text_depth += 1,
-                            _ => {}
-                        }
-                    }
-                    if namespace == NamespaceKind::Drawing && local == b"blip" {
-                        push_image_marker(
-                            &reader,
-                            start,
-                            paragraph_chars,
-                            next_paragraph_index,
-                            excluded_depth,
-                            instruction_depth,
-                            &mut output,
-                        )?;
-                    }
-                }
-            }
-            Event::Empty(ref start) => {
-                let namespace = {
-                    let (namespace, _) = reader.resolver().resolve_element(start.name());
-                    classify_namespace(namespace)
-                };
-                let local = local_name(start);
-                if text_box_depth > 0 {
-                    buffer.clear();
-                    continue;
-                }
-                if math_capture_depth == 0
-                    && namespace == NamespaceKind::Math
-                    && (local == b"oMath" || local == b"oMathPara")
-                {
-                    if let Some(chars) = paragraph_chars.as_mut() {
-                        *chars = chars.saturating_add(1);
-                    }
-                } else if math_capture_depth == 0 {
-                    if namespace == NamespaceKind::Drawing && local == b"blip" {
-                        push_image_marker(
-                            &reader,
-                            start,
-                            paragraph_chars,
-                            next_paragraph_index,
-                            excluded_depth,
-                            instruction_depth,
-                            &mut output,
-                        )?;
-                    } else if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"p" => {
-                                if paragraph_depth != 0 || paragraph_chars.is_some() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "nested w:p elements outside text boxes are not supported",
-                                    ));
-                                }
-                                next_paragraph_index += 1;
-                            }
-                            b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen"
-                                if excluded_depth == 0 && instruction_depth == 0 =>
-                            {
-                                if let Some(chars) = paragraph_chars.as_mut() {
-                                    *chars = chars.saturating_add(1);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::End(ref end) => {
-                if math_capture_depth > 0 {
-                    math_capture_depth = math_capture_depth.saturating_sub(1);
-                } else {
-                    let namespace = {
-                        let (namespace, _) = reader.resolver().resolve_element(end.name());
-                        classify_namespace(namespace)
-                    };
-                    let local = end.local_name().as_ref().to_vec();
-                    if text_box_depth > 0 {
-                        if namespace == NamespaceKind::Word && local == b"txbxContent" {
-                            text_box_depth = text_box_depth.saturating_sub(1);
-                        }
-                        buffer.clear();
-                        continue;
-                    }
-                    if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"t" => text_depth = text_depth.saturating_sub(1),
-                            b"instrText" => instruction_depth = instruction_depth.saturating_sub(1),
-                            b"del" | b"moveFrom" => {
-                                excluded_depth = excluded_depth.saturating_sub(1)
-                            }
-                            b"p" => {
-                                if paragraph_depth == 0 {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "w:p closing tag has no matching opening tag",
-                                    ));
-                                }
-                                paragraph_depth -= 1;
-                                if paragraph_chars.take().is_none() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "w:p closing tag has no matching opening tag",
-                                    ));
-                                }
-                                next_paragraph_index += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::Text(ref text)
-                if math_capture_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    let decoded = text.xml10_content().map_err(|error| {
-                        DocxError::xml(DOCUMENT_PART, reader.error_position(), error)
-                    })?;
-                    *chars = chars.saturating_add(decoded.chars().count());
-                }
-            }
-            Event::CData(ref text)
-                if math_capture_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    let decoded = text.xml10_content().map_err(|error| {
-                        DocxError::xml(DOCUMENT_PART, reader.error_position(), error)
-                    })?;
-                    *chars = chars.saturating_add(decoded.chars().count());
-                }
-            }
-            Event::GeneralRef(ref reference)
-                if math_capture_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                let _ = decode_reference(reference, DOCUMENT_PART, reader.buffer_position())?;
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    *chars = chars.saturating_add(1);
-                }
-            }
-            Event::DocType(_) => {
-                return Err(DocxError::xml(
-                    DOCUMENT_PART,
-                    reader.buffer_position(),
-                    "DOCTYPE declarations are not allowed",
-                ));
-            }
-            Event::Eof => break,
-            _ => {}
+impl WordBodyVisitor for ImageMarkerVisitor {
+    fn on_element(
+        &mut self,
+        reader: &NsReader<&[u8]>,
+        start: &BytesStart<'_>,
+        namespace: NamespaceKind,
+        local: &[u8],
+        ctx: WordBodyContext<'_>,
+    ) -> DocxResult<()> {
+        if ctx.in_isolated_subtree {
+            return Ok(());
         }
-        buffer.clear();
+        if namespace == NamespaceKind::Drawing && local == b"blip" {
+            push_image_marker(
+                reader,
+                start,
+                ctx.paragraph_chars.map(|chars| *chars),
+                ctx.paragraph_index,
+                ctx.skipped,
+                &mut self.output,
+            )?;
+        } else if namespace == NamespaceKind::Office
+            && local == b"OLEObject"
+            && !ctx.skipped
+            && is_visible_mathtype_ole_object(reader, start)?
+            && let Some(chars) = ctx.paragraph_chars
+        {
+            *chars = chars.saturating_add(1);
+        }
+        Ok(())
     }
+}
 
-    if paragraph_chars.is_some() || paragraph_depth != 0 || text_box_depth != 0 {
-        return Err(DocxError::xml(
-            DOCUMENT_PART,
-            reader.buffer_position(),
-            "unterminated w:p element",
-        ));
-    }
-    Ok(output)
+fn parse_image_markers(
+    xml: &[u8],
+    limits: &DocxLimits,
+    styles: &HashMap<String, super::numbering::RunStyle>,
+) -> DocxResult<Vec<ImageMarker>> {
+    let mut visitor = ImageMarkerVisitor { output: Vec::new() };
+    walk_document_body(xml, limits, styles, &mut visitor)?;
+    Ok(visitor.output)
 }
 
 fn push_image_marker(
@@ -440,11 +250,10 @@ fn push_image_marker(
     start: &quick_xml::events::BytesStart<'_>,
     paragraph_chars: Option<usize>,
     paragraph_index: usize,
-    excluded_depth: usize,
-    instruction_depth: usize,
+    skipped: bool,
     output: &mut Vec<ImageMarker>,
 ) -> DocxResult<()> {
-    if excluded_depth > 0 || instruction_depth > 0 {
+    if skipped {
         return Ok(());
     }
     let link = attribute_value(
@@ -490,6 +299,53 @@ fn push_image_marker(
     Ok(())
 }
 
+/// 判定 `<o:OLEObject>` 是否与 `docx::mathtype` 一致地对应一个可见嵌入 MathType 公式。
+///
+/// 合并后每个可见 MathType 公式会在段落逻辑文本中占据 1 个 `\u{FFFC}` 占位符，
+/// 因此图片提取阶段必须同步递增 `paragraph_chars`，避免紧邻公式前后的图片共用同一偏移。
+fn is_visible_mathtype_ole_object(
+    reader: &NsReader<&[u8]>,
+    start: &quick_xml::events::BytesStart<'_>,
+) -> DocxResult<bool> {
+    let Some(object_type) = attribute_value(
+        reader,
+        start,
+        b"Type",
+        Some(NamespaceKind::Unbound),
+        DOCUMENT_PART,
+    )?
+    else {
+        return Ok(false);
+    };
+    if !object_type.eq_ignore_ascii_case("Embed") {
+        return Ok(false);
+    }
+    let Some(prog_id) = attribute_value(
+        reader,
+        start,
+        b"ProgID",
+        Some(NamespaceKind::Unbound),
+        DOCUMENT_PART,
+    )?
+    else {
+        return Ok(false);
+    };
+    if !prog_id.to_ascii_lowercase().starts_with("equation.") {
+        return Ok(false);
+    }
+    let Some(relationship_id) = attribute_value(
+        reader,
+        start,
+        b"id",
+        Some(NamespaceKind::OfficeRelationships),
+        DOCUMENT_PART,
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(validate_relationship_id(&relationship_id).is_ok())
+}
+
 fn parse_image_relationships(
     xml: &[u8],
     limits: &DocxLimits,
@@ -510,21 +366,43 @@ fn parse_image_relationships(
                 classify_namespace(namespace)
             };
             if namespace == NamespaceKind::Relationships && local_name(start) == b"Relationship" {
-                let id = attribute_value(&reader, start, b"Id", None, DOCUMENT_RELS_PART)?
-                    .ok_or_else(|| invalid_relationships("Relationship is missing Id"))?;
+                let id = attribute_value(
+                    &reader,
+                    start,
+                    b"Id",
+                    Some(NamespaceKind::Unbound),
+                    DOCUMENT_RELS_PART,
+                )?
+                .ok_or_else(|| invalid_relationships("Relationship is missing Id"))?;
                 validate_relationship_id(&id)?;
                 if !all_ids.insert(id.clone()) {
                     return Err(invalid_relationships(format!(
                         "duplicate relationship Id {id}"
                     )));
                 }
-                let relationship_type =
-                    attribute_value(&reader, start, b"Type", None, DOCUMENT_RELS_PART)?
-                        .ok_or_else(|| invalid_relationships("Relationship is missing Type"))?;
-                let target = attribute_value(&reader, start, b"Target", None, DOCUMENT_RELS_PART)?
-                    .ok_or_else(|| invalid_relationships("Relationship is missing Target"))?;
-                let target_mode =
-                    attribute_value(&reader, start, b"TargetMode", None, DOCUMENT_RELS_PART)?;
+                let relationship_type = attribute_value(
+                    &reader,
+                    start,
+                    b"Type",
+                    Some(NamespaceKind::Unbound),
+                    DOCUMENT_RELS_PART,
+                )?
+                .ok_or_else(|| invalid_relationships("Relationship is missing Type"))?;
+                let target = attribute_value(
+                    &reader,
+                    start,
+                    b"Target",
+                    Some(NamespaceKind::Unbound),
+                    DOCUMENT_RELS_PART,
+                )?
+                .ok_or_else(|| invalid_relationships("Relationship is missing Target"))?;
+                let target_mode = attribute_value(
+                    &reader,
+                    start,
+                    b"TargetMode",
+                    Some(NamespaceKind::Unbound),
+                    DOCUMENT_RELS_PART,
+                )?;
                 if target_mode
                     .as_deref()
                     .is_some_and(|mode| !mode.eq_ignore_ascii_case("internal"))
@@ -990,5 +868,156 @@ mod tests {
             read_images_from_docx(Cursor::new(bytes), &DocxLimits::default()),
             Err(DocxError::LimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn skips_hidden_and_nested_vanish_run_images_and_keeps_offsets_aligned() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p>
+   <w:r><w:t>x</w:t></w:r>
+   <w:r><w:rPr><w:vanish/></w:rPr><w:t>h1</w:t><w:r><w:t>h2</w:t>{}</w:r><w:t>h3</w:t></w:r>
+   <w:r>{}</w:r>
+  </w:p>
+ </w:body>
+</w:document>"#,
+            blip("rImg"),
+            blip("rImg")
+        );
+        let bytes = package(&xml, RELS, "word/media/image1.png", &png(1, 1, 1));
+        let extracted = read_images_from_docx(Cursor::new(bytes), &DocxLimits::default()).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].paragraph_index, 0);
+        assert_eq!(extracted[0].text_char_offset, 1);
+    }
+
+    #[test]
+    fn hidden_paragraph_direct_math_and_hidden_run_math_keep_image_offsets_exact() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p>
+   <w:r><w:t>x</w:t></w:r>
+   <w:r>
+    <w:rPr><w:vanish/></w:rPr>
+    <m:oMath><m:r><w:rPr><w:vanish w:val="0"/></w:rPr><m:t>m</m:t></m:r></m:oMath>
+    <w:t>secret</w:t>
+    {}
+   </w:r>
+   <w:r>{}</w:r>
+  </w:p>
+  <w:p>
+   <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+   <m:oMath><m:r><m:t>hidden</m:t></m:r></m:oMath>
+   <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>ok</w:t>{}</w:r>
+  </w:p>
+ </w:body>
+</w:document>"#,
+            blip("rImg"),
+            blip("rImg"),
+            blip("rImg"),
+        );
+        let mut styles = HashMap::new();
+        styles.insert(
+            "HiddenPara".to_owned(),
+            super::super::numbering::RunStyle {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        );
+        let markers = parse_image_markers(xml.as_bytes(), &DocxLimits::default(), &styles).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].paragraph_index, 0);
+        assert_eq!(markers[0].text_char_offset, 1);
+        assert_eq!(markers[1].paragraph_index, 1);
+        assert_eq!(markers[1].text_char_offset, 2);
+    }
+
+    #[test]
+    fn hidden_paragraph_explicit_visible_math_and_outer_sdt_pstyle_keep_image_offsets_exact() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p>
+   <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+   <m:oMath><m:r><m:t>hidden</m:t></m:r></m:oMath>
+   <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>ab</w:t></w:r>
+   <m:oMath><m:r><w:rPr><w:vanish w:val="0"/></w:rPr><m:t>x</m:t></m:r></m:oMath>
+   <w:r><w:rPr><w:vanish w:val="0"/></w:rPr>{}</w:r>
+  </w:p>
+  <w:sdt>
+   <w:sdtPr><w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr></w:sdtPr>
+   <w:sdtContent>
+    <w:p>
+     <w:r><w:t>hi</w:t>{}</w:r>
+    </w:p>
+   </w:sdtContent>
+  </w:sdt>
+ </w:body>
+</w:document>"#,
+            blip("rImg"),
+            blip("rImg"),
+        );
+        let mut styles = HashMap::new();
+        styles.insert(
+            "HiddenPara".to_owned(),
+            super::super::numbering::RunStyle {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        );
+        let markers = parse_image_markers(xml.as_bytes(), &DocxLimits::default(), &styles).unwrap();
+        assert_eq!(markers.len(), 2);
+        // 第 0 段：可见文本 "ab"(2) + 显式可见公式占位(1) => 偏移 3
+        assert_eq!(markers[0].paragraph_index, 0);
+        assert_eq!(markers[0].text_char_offset, 3);
+        // 第 1 段：sdtPr 中的 <w:pStyle w:val="HiddenPara"/> 不得泄漏进正常段落 => 正常保留且偏移为 2
+        assert_eq!(markers[1].paragraph_index, 1);
+        assert_eq!(markers[1].text_char_offset, 2);
+    }
+
+    #[test]
+    fn counts_visible_mathtype_ole_placeholders_to_distinguish_images_before_and_after_formulas() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p>
+   <w:r><w:t>A</w:t></w:r>
+   {}
+   <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt1"/></w:object></w:r>
+   {}
+   <w:r><w:rPr><w:vanish/></w:rPr><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMtHidden"/></w:object></w:r>
+   <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt2"></o:OLEObject></w:object></w:r>
+   {}
+  </w:p>
+ </w:body>
+</w:document>"#,
+            blip("rImg"),
+            blip("rImg"),
+            blip("rImg"),
+        );
+        let markers =
+            parse_image_markers(xml.as_bytes(), &DocxLimits::default(), &HashMap::new()).unwrap();
+        assert_eq!(markers.len(), 3);
+        // "A"(1) -> 图1(1) -> rMt1(+1=2) -> 图2(2) -> 隐藏 rMtHidden(+0=2) -> 成对 rMt2(+1=3) -> 图3(3)
+        assert_eq!(markers[0].text_char_offset, 1);
+        assert_eq!(markers[1].text_char_offset, 2);
+        assert_eq!(markers[2].text_char_offset, 3);
     }
 }

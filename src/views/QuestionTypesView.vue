@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowUp, Edit, Plus, Delete } from '@element-plus/icons-vue'
+import { useConfirmedAction } from '../composables/useConfirmedAction'
 import { useAppStore } from '../stores/app'
 import { errorMessage } from '../services/errors'
 import type {
@@ -15,7 +16,9 @@ const appStore = useAppStore()
 const dialogVisible = ref(false)
 const saving = ref(false)
 const reordering = ref(false)
+const savingTypeCode = ref<string | null>(null)
 const editing = ref<QuestionTypeDefinition | null>(null)
+const { runConfirmed } = useConfirmedAction()
 
 const form = reactive({
   name: '',
@@ -94,6 +97,8 @@ async function save() {
 }
 
 async function toggleEnabled(definition: QuestionTypeDefinition, enabled: boolean) {
+  if (reordering.value || Boolean(savingTypeCode.value)) return
+  savingTypeCode.value = definition.code
   try {
     await appStore.saveQuestionType({
       code: definition.code,
@@ -106,25 +111,24 @@ async function toggleEnabled(definition: QuestionTypeDefinition, enabled: boolea
     ElMessage.success(enabled ? '题型已启用' : '题型已停用，已有题目仍会保留')
   } catch (reason) {
     ElMessage.error(errorMessage(reason, '题型状态修改失败'))
+  } finally {
+    savingTypeCode.value = null
   }
 }
 
 async function remove(definition: QuestionTypeDefinition) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除题型“${definition.name}”吗？删除后无法恢复。`,
-      '删除题型',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    )
-    await appStore.deleteQuestionType(definition.code)
-    ElMessage.success('题型已删除')
-  } catch (reason) {
-    if (reason === 'cancel' || reason === 'close') return
-    ElMessage.error(errorMessage(reason, '题型删除失败'))
-  }
+  await runConfirmed({
+    message: `确定删除题型“${definition.name}”吗？删除后无法恢复。`,
+    title: '删除题型',
+    confirmOptions: { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    action: () => appStore.deleteQuestionType(definition.code),
+    successMessage: '题型已删除',
+    errorFallback: '题型删除失败',
+  })
 }
 
 async function move(index: number, direction: -1 | 1) {
+  if (reordering.value || Boolean(savingTypeCode.value)) return
   const target = index + direction
   if (target < 0 || target >= types.value.length) return
   const ordered = [...types.value]
@@ -168,8 +172,8 @@ onMounted(() => {
         </div>
         <div v-for="(definition, index) in types" :key="definition.code" class="types-table types-table--row">
           <div class="order-actions">
-            <el-button text :icon="ArrowUp" :disabled="index === 0" aria-label="上移" @click="move(index, -1)" />
-            <el-button text :icon="ArrowDown" :disabled="index === types.length - 1" aria-label="下移" @click="move(index, 1)" />
+            <el-button text :icon="ArrowUp" :disabled="index === 0 || reordering || Boolean(savingTypeCode)" aria-label="上移" @click="move(index, -1)" />
+            <el-button text :icon="ArrowDown" :disabled="index === types.length - 1 || reordering || Boolean(savingTypeCode)" aria-label="下移" @click="move(index, 1)" />
           </div>
           <div class="type-name">
             <strong>{{ definition.name }}</strong>
@@ -184,6 +188,7 @@ onMounted(() => {
           <span>{{ definition.questionCount }} 道题 · {{ definition.paperItemCount }} 个试卷快照</span>
           <el-switch
             :model-value="definition.isEnabled"
+            :disabled="Boolean(savingTypeCode) || reordering"
             :aria-label="`${definition.name}启用状态`"
             @change="toggleEnabled(definition, Boolean($event))"
           />
@@ -248,20 +253,21 @@ onMounted(() => {
 
 <style scoped>
 .question-types-page { overflow: auto; }
-.page-main { min-width: 980px; padding: 24px 28px 40px; }
-.types-card { margin-top: 16px; overflow: hidden; }
-.types-table { display: grid; grid-template-columns: 68px 150px 110px minmax(150px, 1fr) 165px 64px 156px; align-items: center; gap: 12px; padding: 14px 18px; }
-.types-table--header { border-bottom: 1px solid var(--border); background: #f8fafc; color: #64748b; font-size: 13px; font-weight: 700; }
+.page-main { min-width: 0; padding: 20px 24px 36px; }
+.types-card { margin-top: 14px; overflow-x: auto; }
+.types-table { min-width: 820px; display: grid; grid-template-columns: 68px 156px 116px minmax(150px, 1fr) 175px 64px 156px; align-items: center; gap: 12px; padding: 14px 18px; font-size: var(--tk-text-sm); }
+.types-table--header { border-bottom: 1px solid var(--tk-border-base); background: var(--tk-bg-sidebar); color: var(--tk-ink-muted); font-size: var(--tk-text-xs); font-weight: 600; }
 .types-header-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.types-table--row { min-height: 84px; border-bottom: 1px solid #edf1f6; color: #334155; }
+.types-table--row { min-height: 78px; border-bottom: 1px solid var(--tk-border-subtle); color: var(--tk-ink-secondary); transition: background-color var(--tk-dur-fast) ease; }
+.types-table--row:hover { background: var(--tk-bg-hover); }
 .types-table--row:last-child { border-bottom: 0; }
 .order-actions, .row-actions, .alias-list { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .order-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.type-name { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.type-name small { width: 100%; overflow: hidden; color: #94a3b8; text-overflow: ellipsis; }
-.muted, .form-help, .inline-help { color: #94a3b8; font-size: 12px; }
+.type-name { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--tk-ink-primary); }
+.type-name small { width: 100%; overflow: hidden; color: var(--tk-ink-muted); font-family: var(--tk-font-mono); font-size: var(--tk-text-xs); text-overflow: ellipsis; }
+.muted, .form-help, .inline-help { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); }
 .full-width { width: 100%; }
 .behavior-option { display: flex; justify-content: space-between; gap: 20px; }
-.behavior-option small { color: #94a3b8; }
+.behavior-option small { color: var(--tk-ink-muted); }
 .inline-help { margin-left: 10px; }
 </style>

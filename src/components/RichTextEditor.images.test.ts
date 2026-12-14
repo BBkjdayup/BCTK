@@ -118,7 +118,8 @@ describe('RichTextEditor managed image resizing', () => {
     expect(reopened.image.width).toBe(210)
     expect(reopened.image.height).toBe(105)
     expect(reopened.image.getAttribute('src')).toBe(dataUrl)
-    expect(get).toHaveBeenCalledTimes(2)
+    // 接入全局受管图片 LRU 缓存后，重新打开同一图片直接命中缓存，无需重复调用后端读取
+    expect(get).toHaveBeenCalledTimes(1)
   })
 
   it.each([0.5, 2])('uses visible dimensions and table-cell limits at page scale %s', async (scale) => {

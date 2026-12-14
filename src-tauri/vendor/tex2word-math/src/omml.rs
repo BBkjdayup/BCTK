@@ -3,192 +3,308 @@
 
 use crate::parser::Node;
 
+/// OMML 单公式最大输出字节上限（2 MiB），防止异常结构展开触发内存耗尽。
+pub(crate) const MAX_OMML_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Is `c` a character that is legal in XML 1.0 text? Control characters other
-/// than tab/newline/carriage-return are forbidden and would make the document
-/// part unparseable, so they are dropped by [`escape`].
+/// than tab/newline/carriage-return and XML 1.0 non-characters (`U+FFFE`/`U+FFFF`)
+/// are forbidden and would make the document part unparseable, so they are dropped.
 fn is_xml_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..)
-}
-
-/// Escape XML text/attribute content. `"` is escaped so the result is safe in
-/// attribute position (e.g. `m:begChr`), and XML-illegal control characters are
-/// dropped rather than emitted verbatim.
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c if is_xml_char(c) => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// A run of math-italic text (`<m:r>`).
-fn run(s: &str) -> String {
-    if s.is_empty() {
-        return String::new();
-    }
-    format!("<m:r><m:t>{}</m:t></m:r>", escape(s))
-}
-
-/// An upright run (`<m:nor/>` suppresses the default math italic).
-fn upright(s: &str) -> String {
-    if s.is_empty() {
-        return String::new();
-    }
-    format!(
-        "<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">{}</m:t></m:r>",
-        escape(s)
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\r'
+            | ' '..='\u{d7ff}'
+            | '\u{e000}'..='\u{fffd}'
+            | '\u{10000}'..='\u{10ffff}'
     )
 }
 
-/// Render a node's content as the children of a container (`m:e`/`m:num`/…),
-/// guaranteeing at least one run so required elements are never empty.
-fn cell(node: &Node) -> String {
-    let r = render(node);
-    if r.is_empty() {
-        "<m:r><m:t></m:t></m:r>".to_string()
-    } else {
-        r
+/// 带累计字节预算上限的 OMML 顺序写入器，实时拦截超大展开避免 OOM。
+struct OmmlWriter {
+    out: String,
+    max_bytes: usize,
+}
+
+impl OmmlWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_bytes,
+        }
     }
+
+    fn push_str(&mut self, s: &str) -> Result<(), String> {
+        if self.out.len().saturating_add(s.len()) > self.max_bytes {
+            return Err("公式转换后的 OMML 体积超过安全上限".into());
+        }
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, c: char) -> Result<(), String> {
+        if self.out.len().saturating_add(c.len_utf8()) > self.max_bytes {
+            return Err("公式转换后的 OMML 体积超过安全上限".into());
+        }
+        self.out.push(c);
+        Ok(())
+    }
+
+    /// 转义 XML 文本与属性值并写入缓冲区；丢弃 XML 1.0 非法字符。
+    fn push_escaped(&mut self, s: &str) -> Result<(), String> {
+        for c in s.chars() {
+            match c {
+                '&' => self.push_str("&amp;")?,
+                '<' => self.push_str("&lt;")?,
+                '>' => self.push_str("&gt;")?,
+                '"' => self.push_str("&quot;")?,
+                c if is_xml_char(c) => self.push_char(c)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn write_run(&mut self, s: &str) -> Result<(), String> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+            self.push_str("<m:r><m:t xml:space=\"preserve\">")?;
+        } else {
+            self.push_str("<m:r><m:t>")?;
+        }
+        self.push_escaped(s)?;
+        self.push_str("</m:t></m:r>")
+    }
+
+    fn write_upright(&mut self, s: &str) -> Result<(), String> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        self.push_str("<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">")?;
+        self.push_escaped(s)?;
+        self.push_str("</m:t></m:r>")
+    }
+
+    /// 将节点渲染到容器（`m:e`/`m:num` 等）中，若为空则补齐空 `<m:r><m:t></m:t></m:r>`。
+    fn write_cell(&mut self, node: &Node) -> Result<(), String> {
+        let before = self.out.len();
+        self.write_node(node)?;
+        if self.out.len() == before {
+            self.push_str("<m:r><m:t></m:t></m:r>")?;
+        }
+        Ok(())
+    }
+
+    fn write_node(&mut self, node: &Node) -> Result<(), String> {
+        match node {
+            Node::Run(s) => self.write_run(s),
+            Node::Upright(s) => self.write_upright(s),
+            Node::Row(items) => {
+                for item in items {
+                    self.write_node(item)?;
+                }
+                Ok(())
+            }
+            Node::Frac(num, den) => {
+                self.push_str("<m:f><m:fPr><m:type m:val=\"bar\"/></m:fPr><m:num>")?;
+                self.write_cell(num)?;
+                self.push_str("</m:num><m:den>")?;
+                self.write_cell(den)?;
+                self.push_str("</m:den></m:f>")
+            }
+            Node::NoBarFrac(num, den) => {
+                self.push_str("<m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>")?;
+                self.write_cell(num)?;
+                self.push_str("</m:num><m:den>")?;
+                self.write_cell(den)?;
+                self.push_str("</m:den></m:f>")
+            }
+            Node::Sup(base, sup) => {
+                self.push_str("<m:sSup><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e><m:sup>")?;
+                self.write_cell(sup)?;
+                self.push_str("</m:sup></m:sSup>")
+            }
+            Node::Sub(base, sub) => {
+                self.push_str("<m:sSub><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e><m:sub>")?;
+                self.write_cell(sub)?;
+                self.push_str("</m:sub></m:sSub>")
+            }
+            Node::SubSup(base, sub, sup) => {
+                self.push_str("<m:sSubSup><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e><m:sub>")?;
+                self.write_cell(sub)?;
+                self.push_str("</m:sub><m:sup>")?;
+                self.write_cell(sup)?;
+                self.push_str("</m:sup></m:sSubSup>")
+            }
+            Node::Sqrt(rad) => {
+                self.push_str("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>")?;
+                self.write_cell(rad)?;
+                self.push_str("</m:e></m:rad>")
+            }
+            Node::Root(index, rad) => {
+                self.push_str("<m:rad><m:radPr><m:degHide m:val=\"0\"/></m:radPr><m:deg>")?;
+                self.write_cell(index)?;
+                self.push_str("</m:deg><m:e>")?;
+                self.write_cell(rad)?;
+                self.push_str("</m:e></m:rad>")
+            }
+            Node::Nary {
+                op,
+                sub,
+                sup,
+                body,
+                over_under,
+            } => {
+                let limloc = if *over_under { "undOvr" } else { "subSup" };
+                let sub_hide = if sub.is_some() { "0" } else { "1" };
+                let sup_hide = if sup.is_some() { "0" } else { "1" };
+                self.push_str("<m:nary><m:naryPr><m:chr m:val=\"")?;
+                self.push_escaped(op)?;
+                self.push_str("\"/><m:limLoc m:val=\"")?;
+                self.push_str(limloc)?;
+                self.push_str("\"/><m:subHide m:val=\"")?;
+                self.push_str(sub_hide)?;
+                self.push_str("\"/><m:supHide m:val=\"")?;
+                self.push_str(sup_hide)?;
+                self.push_str("\"/></m:naryPr><m:sub>")?;
+                if let Some(n) = sub {
+                    self.write_node(n)?;
+                }
+                self.push_str("</m:sub><m:sup>")?;
+                if let Some(n) = sup {
+                    self.write_node(n)?;
+                }
+                self.push_str("</m:sup><m:e>")?;
+                self.write_cell(body)?;
+                self.push_str("</m:e></m:nary>")
+            }
+            Node::Delim { open, close, body } => {
+                self.push_str("<m:d><m:dPr><m:begChr m:val=\"")?;
+                self.push_escaped(open)?;
+                self.push_str("\"/><m:endChr m:val=\"")?;
+                self.push_escaped(close)?;
+                self.push_str("\"/></m:dPr><m:e>")?;
+                self.write_cell(body)?;
+                self.push_str("</m:e></m:d>")
+            }
+            Node::Accent { chr, base } => {
+                let mut buf = [0u8; 4];
+                let chr_str = chr.encode_utf8(&mut buf);
+                self.push_str("<m:acc><m:accPr><m:chr m:val=\"")?;
+                self.push_escaped(chr_str)?;
+                self.push_str("\"/></m:accPr><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e></m:acc>")
+            }
+            Node::Bar { top, base } => {
+                self.push_str("<m:bar><m:barPr><m:pos m:val=\"")?;
+                self.push_str(if *top { "top" } else { "bot" })?;
+                self.push_str("\"/></m:barPr><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e></m:bar>")
+            }
+            Node::Styled { sty, text } => {
+                if text.is_empty() {
+                    Ok(())
+                } else {
+                    self.push_str("<m:r><m:rPr><m:sty m:val=\"")?;
+                    self.push_str(sty)?;
+                    self.push_str("\"/></m:rPr><m:t xml:space=\"preserve\">")?;
+                    self.push_escaped(text)?;
+                    self.push_str("</m:t></m:r>")
+                }
+            }
+            Node::Binom(num, den) => {
+                self.push_str(
+                    "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e>\
+                     <m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>",
+                )?;
+                self.write_cell(num)?;
+                self.push_str("</m:num><m:den>")?;
+                self.write_cell(den)?;
+                self.push_str("</m:den></m:f></m:e></m:d>")
+            }
+            Node::GroupChr { chr, pos, base } => {
+                let mut buf = [0u8; 4];
+                let chr_str = chr.encode_utf8(&mut buf);
+                self.push_str("<m:groupChr><m:groupChrPr><m:chr m:val=\"")?;
+                self.push_escaped(chr_str)?;
+                self.push_str("\"/><m:pos m:val=\"")?;
+                self.push_str(pos)?;
+                self.push_str("\"/></m:groupChrPr><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e></m:groupChr>")
+            }
+            Node::Limit { upper, base, limit } => {
+                if *upper {
+                    self.push_str("<m:limUpp><m:e>")?;
+                    self.write_cell(base)?;
+                    self.push_str("</m:e><m:lim>")?;
+                    self.write_cell(limit)?;
+                    self.push_str("</m:lim></m:limUpp>")
+                } else {
+                    self.push_str("<m:limLow><m:e>")?;
+                    self.write_cell(base)?;
+                    self.push_str("</m:e><m:lim>")?;
+                    self.write_cell(limit)?;
+                    self.push_str("</m:lim></m:limLow>")
+                }
+            }
+            Node::Boxed(base) => {
+                self.push_str("<m:box><m:e>")?;
+                self.write_cell(base)?;
+                self.push_str("</m:e></m:box>")
+            }
+            Node::Matrix { rows, delim } => {
+                if let Some((open, close)) = delim {
+                    self.push_str("<m:d><m:dPr><m:begChr m:val=\"")?;
+                    self.push_escaped(open)?;
+                    self.push_str("\"/><m:endChr m:val=\"")?;
+                    self.push_escaped(close)?;
+                    self.push_str("\"/></m:dPr><m:e>")?;
+                }
+                let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                self.push_str("<m:m>")?;
+                for row in rows {
+                    self.push_str("<m:mr>")?;
+                    for c in 0..ncols {
+                        self.push_str("<m:e>")?;
+                        match row.get(c) {
+                            Some(node) => self.write_cell(node)?,
+                            None => self.push_str("<m:r><m:t></m:t></m:r>")?,
+                        }
+                        self.push_str("</m:e>")?;
+                    }
+                    self.push_str("</m:mr>")?;
+                }
+                self.push_str("</m:m>")?;
+                if delim.is_some() {
+                    self.push_str("</m:e></m:d>")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 在指定输出字节上限内将数学 AST 渲染为 OMML，超限时立即返回错误。
+pub fn try_render(node: &Node, max_bytes: usize) -> Result<String, String> {
+    let mut writer = OmmlWriter::new(max_bytes);
+    writer.write_node(node)?;
+    Ok(writer.out)
 }
 
 /// Render a math node to OMML.
 pub fn render(node: &Node) -> String {
-    match node {
-        Node::Run(s) => run(s),
-        Node::Upright(s) => upright(s),
-        Node::Row(items) => items.iter().map(render).collect(),
-        Node::Frac(num, den) => format!(
-            "<m:f><m:fPr><m:type m:val=\"bar\"/></m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>",
-            cell(num),
-            cell(den)
-        ),
-        Node::NoBarFrac(num, den) => format!(
-            "<m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>",
-            cell(num),
-            cell(den)
-        ),
-        Node::Sup(base, sup) => format!(
-            "<m:sSup><m:e>{}</m:e><m:sup>{}</m:sup></m:sSup>",
-            cell(base),
-            cell(sup)
-        ),
-        Node::Sub(base, sub) => format!(
-            "<m:sSub><m:e>{}</m:e><m:sub>{}</m:sub></m:sSub>",
-            cell(base),
-            cell(sub)
-        ),
-        Node::SubSup(base, sub, sup) => format!(
-            "<m:sSubSup><m:e>{}</m:e><m:sub>{}</m:sub><m:sup>{}</m:sup></m:sSubSup>",
-            cell(base),
-            cell(sub),
-            cell(sup)
-        ),
-        Node::Sqrt(rad) => format!(
-            "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>{}</m:e></m:rad>",
-            cell(rad)
-        ),
-        Node::Root(index, rad) => format!(
-            "<m:rad><m:radPr><m:degHide m:val=\"0\"/></m:radPr><m:deg>{}</m:deg><m:e>{}</m:e></m:rad>",
-            cell(index),
-            cell(rad)
-        ),
-        Node::Nary {
-            op,
-            sub,
-            sup,
-            body,
-            over_under,
-        } => {
-            let limloc = if *over_under { "undOvr" } else { "subSup" };
-            let (sub_hide, sub_xml) = match sub {
-                Some(n) => ("0", render(n)),
-                None => ("1", String::new()),
-            };
-            let (sup_hide, sup_xml) = match sup {
-                Some(n) => ("0", render(n)),
-                None => ("1", String::new()),
-            };
-            format!(
-                "<m:nary><m:naryPr><m:chr m:val=\"{}\"/><m:limLoc m:val=\"{}\"/>\
-                 <m:subHide m:val=\"{}\"/><m:supHide m:val=\"{}\"/></m:naryPr>\
-                 <m:sub>{}</m:sub><m:sup>{}</m:sup><m:e>{}</m:e></m:nary>",
-                escape(op),
-                limloc,
-                sub_hide,
-                sup_hide,
-                sub_xml,
-                sup_xml,
-                cell(body)
-            )
-        }
-        Node::Delim { open, close, body } => format!(
-            "<m:d><m:dPr><m:begChr m:val=\"{}\"/><m:endChr m:val=\"{}\"/></m:dPr><m:e>{}</m:e></m:d>",
-            escape(open),
-            escape(close),
-            cell(body)
-        ),
-        Node::Accent { chr, base } => format!(
-            "<m:acc><m:accPr><m:chr m:val=\"{}\"/></m:accPr><m:e>{}</m:e></m:acc>",
-            escape(&chr.to_string()),
-            cell(base)
-        ),
-        Node::Bar { top, base } => format!(
-            "<m:bar><m:barPr><m:pos m:val=\"{}\"/></m:barPr><m:e>{}</m:e></m:bar>",
-            if *top { "top" } else { "bot" },
-            cell(base)
-        ),
-        Node::Styled { sty, text } => {
-            if text.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "<m:r><m:rPr><m:sty m:val=\"{}\"/></m:rPr><m:t xml:space=\"preserve\">{}</m:t></m:r>",
-                    sty,
-                    escape(text)
-                )
-            }
-        }
-        Node::Binom(num, den) => format!(
-            "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e>\
-             <m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>\
-             </m:e></m:d>",
-            cell(num),
-            cell(den)
-        ),
-        Node::Matrix { rows, delim } => {
-            let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
-            let mut m = String::from("<m:m>");
-            for row in rows {
-                m.push_str("<m:mr>");
-                for c in 0..ncols {
-                    // pad short rows so every m:mr has ncols cells
-                    let content = row.get(c).map_or_else(
-                        || "<m:r><m:t></m:t></m:r>".to_string(),
-                        cell,
-                    );
-                    m.push_str(&format!("<m:e>{content}</m:e>"));
-                }
-                m.push_str("</m:mr>");
-            }
-            m.push_str("</m:m>");
-            match delim {
-                Some((open, close)) => format!(
-                    "<m:d><m:dPr><m:begChr m:val=\"{}\"/><m:endChr m:val=\"{}\"/></m:dPr><m:e>{}</m:e></m:d>",
-                    escape(open),
-                    escape(close),
-                    m
-                ),
-                None => m,
-            }
-        }
-    }
+    try_render(node, MAX_OMML_OUTPUT_BYTES).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -329,5 +445,61 @@ mod tests {
         // XML-illegal control characters must not reach the output verbatim.
         let out = render(&parse("a\u{0C}b\u{08}"));
         assert!(!out.contains('\u{0C}') && !out.contains('\u{08}'), "{out}");
+    }
+
+    #[test]
+    fn extended_commands_and_escaped_linebreak_before_right() {
+        assert!(crate::try_to_omath(r"\overbrace{a+b}")
+            .unwrap()
+            .contains("<m:groupChr>"));
+        assert!(crate::try_to_omath(r"\underbrace{a+b}")
+            .unwrap()
+            .contains("<m:groupChr>"));
+        assert!(crate::try_to_omath(r"\overset{a}{=}")
+            .unwrap()
+            .contains("<m:limUpp>"));
+        assert!(crate::try_to_omath(r"\underset{x\to 0}{=}")
+            .unwrap()
+            .contains("<m:limLow>"));
+        assert!(crate::try_to_omath(r"\boxed{x=1}")
+            .unwrap()
+            .contains("<m:box>"));
+        assert!(crate::try_to_omath(r"\overleftrightarrow{AB}")
+            .unwrap()
+            .contains("\u{20E1}"));
+        assert!(crate::try_to_omath(r"\sum\limits_{i=1}^{n} i")
+            .unwrap()
+            .contains("<m:nary>"));
+        assert!(crate::try_to_omath(r"\biguplus_{i} A_i")
+            .unwrap()
+            .contains("⨄"));
+        assert!(crate::try_to_omath(r"\bigsqcap_{i} A_i")
+            .unwrap()
+            .contains("⨅"));
+        assert!(crate::try_to_omath(r"\left( a \middle| b \right)")
+            .unwrap()
+            .contains("<m:d>"));
+        // `\\right` in matrix inside `\left(...\right)` must not terminate `\left` early.
+        let mat = crate::try_to_omath(r"\left(\begin{matrix}a \\right\end{matrix}\right)").unwrap();
+        assert!(mat.contains("<m:m>") && mat.contains("right"), "{mat}");
+    }
+
+    #[test]
+    fn try_render_enforces_byte_budget_and_drops_xml_nonchars() {
+        // 构造超过较小预算的 AST，确认 try_render 实时返回 Err 而不持续分配
+        let big = Node::Matrix {
+            rows: vec![vec![Node::Run("x".into()); 16]; 16],
+            delim: None,
+        };
+        assert!(try_render(&big, 128).is_err());
+        assert!(try_render(&big, 64 * 1024).is_ok());
+
+        // XML 1.0 禁止的非字符 U+FFFE 与 U+FFFF 必须被过滤
+        let clean = render(&Node::Run("a\u{FFFE}\u{FFFF}b".into()));
+        assert!(
+            !clean.contains('\u{FFFE}') && !clean.contains('\u{FFFF}'),
+            "{clean}"
+        );
+        assert!(clean.contains(">ab<"), "{clean}");
     }
 }

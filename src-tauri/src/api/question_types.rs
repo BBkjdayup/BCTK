@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+use crate::infra::now_millis_i64 as now_millis;
 
 use super::models::{
     CommandError, CommandResult, QuestionTypeDefinitionApi, SaveQuestionTypeRequestApi,
@@ -35,18 +37,7 @@ struct QuestionTypeRow {
     updated_at_ms: i64,
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
-}
-
-pub(crate) fn normalized_name_key(value: &str) -> String {
+fn normalized_name_key(value: &str) -> String {
     value
         .trim()
         .nfkc()
@@ -129,7 +120,7 @@ fn validate_request(
 }
 
 async fn ensure_name_available(
-    pool: &SqlitePool,
+    connection: &mut SqliteConnection,
     keys: &[String],
     excluding_code: Option<&str>,
 ) -> CommandResult<()> {
@@ -146,7 +137,7 @@ async fn ensure_name_available(
         .bind(key)
         .bind(excluding_code)
         .bind(excluding_code)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(CommandError::database)?;
         if conflict.is_some() {
@@ -222,12 +213,13 @@ pub async fn save(
     let (name, name_key, aliases, default_options) = validate_request(request)?;
     let mut keys = vec![name_key.clone()];
     keys.extend(aliases.iter().map(|alias| normalized_name_key(alias)));
-    ensure_name_available(pool, &keys, request.code.as_deref()).await?;
 
     let now = now_millis();
     let default_options_json =
         serde_json::to_string(&default_options).map_err(CommandError::database)?;
     let mut transaction = pool.begin().await.map_err(CommandError::database)?;
+    // 将名称与别名唯一性预检纳入写事务，消除并发写入时的 TOCTOU 竞态。
+    ensure_name_available(&mut transaction, &keys, request.code.as_deref()).await?;
     let code = if let Some(code) = request.code.as_deref() {
         let existing = sqlx::query_as::<_, (i64, String, i64)>(
             "SELECT is_builtin, behavior, \
@@ -318,6 +310,8 @@ pub async fn save(
 }
 
 pub async fn delete(pool: &SqlitePool, code: &str) -> CommandResult<()> {
+    let mut transaction = pool.begin().await.map_err(CommandError::database)?;
+    // 在同一事务内完成存在性、内置属性、题目/试卷引用预检与删除，避免并发 TOCTOU。
     let row = sqlx::query_as::<_, (i64, i64)>(
         "SELECT is_builtin, \
                 (SELECT COUNT(*) FROM questions q WHERE q.question_type = question_types.code) + \
@@ -325,7 +319,7 @@ pub async fn delete(pool: &SqlitePool, code: &str) -> CommandResult<()> {
          FROM question_types WHERE code = ?",
     )
     .bind(code)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(CommandError::database)?
     .ok_or_else(|| CommandError::validation("题型已经不存在。"))?;
@@ -339,23 +333,34 @@ pub async fn delete(pool: &SqlitePool, code: &str) -> CommandResult<()> {
     }
     sqlx::query("DELETE FROM question_types WHERE code = ?")
         .bind(code)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await
         .map_err(CommandError::database)?;
+    transaction.commit().await.map_err(CommandError::database)?;
     Ok(())
 }
 
 pub async fn save_order(pool: &SqlitePool, items: &[TaxonomyOrderItemApi]) -> CommandResult<()> {
+    let mut requested = HashSet::with_capacity(items.len());
+    let mut orders = HashSet::with_capacity(items.len());
+    for item in items {
+        if item.id.trim().is_empty() || !requested.insert(item.id.as_str()) {
+            return Err(CommandError::validation(
+                "题型排序列表包含空标识或重复标识。",
+            ));
+        }
+        if item.sort_order < 0 || !orders.insert(item.sort_order) {
+            return Err(CommandError::validation("排序值必须是互不重复的非负整数。"));
+        }
+    }
+    let now = now_millis();
+    // 将题型集合核对与排序更新纳入同一写事务，消除事务外 TOCTOU。
+    let mut transaction = pool.begin().await.map_err(CommandError::database)?;
     let database_codes = sqlx::query_scalar::<_, String>("SELECT code FROM question_types")
-        .fetch_all(pool)
+        .fetch_all(&mut *transaction)
         .await
         .map_err(CommandError::database)?;
-    let requested = items
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect::<HashSet<_>>();
-    if requested.len() != items.len()
-        || database_codes.len() != items.len()
+    if database_codes.len() != items.len()
         || database_codes
             .iter()
             .any(|code| !requested.contains(code.as_str()))
@@ -364,8 +369,6 @@ pub async fn save_order(pool: &SqlitePool, items: &[TaxonomyOrderItemApi]) -> Co
             "题型排序范围已经变化，请刷新后重试。",
         ));
     }
-    let now = now_millis();
-    let mut transaction = pool.begin().await.map_err(CommandError::database)?;
     for item in items {
         sqlx::query("UPDATE question_types SET sort_order = ?, updated_at_ms = ? WHERE code = ?")
             .bind(item.sort_order)
@@ -381,9 +384,7 @@ pub async fn save_order(pool: &SqlitePool, items: &[TaxonomyOrderItemApi]) -> Co
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use crate::db::Database;
+    use crate::db::remove_test_root;
 
     use super::*;
 
@@ -394,32 +395,10 @@ mod tests {
         ))
     }
 
-    async fn remove_test_root(root: &std::path::Path) {
-        // Let pending SQLite cleanup tasks run while Windows releases handles.
-        // Only transient sharing violations receive a bounded retry.
-        let mut delays = [20, 50, 100, 200, 400, 800, 1000].into_iter();
-        loop {
-            match fs::remove_dir_all(root) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error) => {
-                    if cfg!(windows)
-                        && matches!(error.raw_os_error(), Some(32 | 33))
-                        && let Some(delay) = delays.next()
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        continue;
-                    }
-                    panic!("failed to remove test database: {error}");
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn custom_type_round_trips_reorders_and_deletes_without_changing_builtin_codes() {
         let root = test_root();
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let builtins = list(database.pool()).await.unwrap();
         assert_eq!(builtins.len(), 5);
         assert!(builtins.iter().all(|item| item.is_builtin));
@@ -483,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn usage_counts_exclude_questions_in_recycle_bin() {
         let root = test_root();
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let subject_id = Uuid::now_v7().to_string();
         let chapter_id = Uuid::now_v7().to_string();
 
@@ -535,6 +514,203 @@ mod tests {
         assert_eq!(single_choice.question_count, 1);
 
         drop(definitions);
+        database.close().await;
+        remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn save_and_delete_enforce_transactional_uniqueness_and_reference_guards() {
+        let root = test_root();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+
+        let created = save(
+            database.pool(),
+            &SaveQuestionTypeRequestApi {
+                code: None,
+                name: "证明题".to_owned(),
+                behavior: "open_response".to_owned(),
+                aliases: vec!["推理论证题".to_owned()],
+                default_options: Vec::new(),
+                is_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. 与已有题型名称或别名（含全角/空格归一化后）冲突必须被拒绝
+        let name_conflict = save(
+            database.pool(),
+            &SaveQuestionTypeRequestApi {
+                code: None,
+                name: "证 明 题".to_owned(),
+                behavior: "open_response".to_owned(),
+                aliases: Vec::new(),
+                default_options: Vec::new(),
+                is_enabled: true,
+            },
+        )
+        .await
+        .expect_err("duplicate normalized name must be rejected");
+        assert_eq!(name_conflict.code, "VALIDATION_ERROR");
+
+        let alias_conflict = save(
+            database.pool(),
+            &SaveQuestionTypeRequestApi {
+                code: None,
+                name: "新题型".to_owned(),
+                behavior: "open_response".to_owned(),
+                aliases: vec!["推理论证题".to_owned()],
+                default_options: Vec::new(),
+                is_enabled: true,
+            },
+        )
+        .await
+        .expect_err("duplicate alias must be rejected");
+        assert_eq!(alias_conflict.code, "VALIDATION_ERROR");
+
+        // 更新自身时允许保留自己的名称与别名
+        let updated = save(
+            database.pool(),
+            &SaveQuestionTypeRequestApi {
+                code: Some(created.code.clone()),
+                name: "证明题".to_owned(),
+                behavior: "open_response".to_owned(),
+                aliases: vec!["推理论证题".to_owned(), "几何证明".to_owned()],
+                default_options: Vec::new(),
+                is_enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.aliases.len(), 2);
+
+        // 2. 被题目（哪怕已进回收站）或试卷引用时，delete 必须在事务内明确拒绝
+        let subject_id = Uuid::now_v7().to_string();
+        let chapter_id = Uuid::now_v7().to_string();
+        let question_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO subjects \
+             (id, name, name_key, sort_order, created_at_ms, updated_at_ms) \
+             VALUES (?, '测试学科', '测试学科', 10, 0, 0)",
+        )
+        .bind(&subject_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chapters \
+             (id, subject_id, name, name_key, sort_order, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, '测试章节', '测试章节', 10, 0, 0)",
+        )
+        .bind(&chapter_id)
+        .bind(&subject_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO questions (\
+                id, question_type, subject_id, chapter_id, content_schema_version, \
+                stem_json, answer_json, explanation_json, stem_plain, options_plain, \
+                answer_plain, explanation_plain, tags_plain, fingerprint_version, \
+                exact_fingerprint, content_version, last_used_at_ms, deleted_at_ms, \
+                created_at_ms, updated_at_ms\
+             ) VALUES (?, ?, ?, ?, 1, '{}', '{}', '{}', '题干', '', \
+                       '答案', '', '', 1, zeroblob(32), 1, NULL, 123, 0, 0)",
+        )
+        .bind(&question_id)
+        .bind(&created.code)
+        .bind(&subject_id)
+        .bind(&chapter_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+        let ref_err = delete(database.pool(), &created.code)
+            .await
+            .expect_err("question type referenced by question must not be deleted");
+        assert_eq!(ref_err.code, "VALIDATION_ERROR");
+
+        // 清理题目引用后可正常删除；删除不存在题型返回 VALIDATION_ERROR
+        sqlx::query("DELETE FROM questions WHERE id = ?")
+            .bind(&question_id)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        delete(database.pool(), &created.code).await.unwrap();
+        let missing_err = delete(database.pool(), &created.code)
+            .await
+            .expect_err("deleting missing question type must fail");
+        assert_eq!(missing_err.code, "VALIDATION_ERROR");
+
+        database.close().await;
+        remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn save_order_rejects_negative_duplicate_and_mismatched_orders() {
+        let root = test_root();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let builtins = list(database.pool()).await.unwrap();
+        assert!(builtins.len() >= 2);
+
+        // 1. 负数 sort_order 必须被拒绝
+        let mut negative_order = builtins
+            .iter()
+            .enumerate()
+            .map(|(index, item)| TaxonomyOrderItemApi {
+                id: item.code.clone(),
+                sort_order: index as i64,
+            })
+            .collect::<Vec<_>>();
+        negative_order[0].sort_order = -1;
+        let neg_err = save_order(database.pool(), &negative_order)
+            .await
+            .expect_err("negative sort_order must be rejected");
+        assert_eq!(neg_err.code, "VALIDATION_ERROR");
+
+        // 2. 重复 sort_order 必须被拒绝
+        let mut duplicate_order = builtins
+            .iter()
+            .enumerate()
+            .map(|(index, item)| TaxonomyOrderItemApi {
+                id: item.code.clone(),
+                sort_order: ((index + 1) * 10) as i64,
+            })
+            .collect::<Vec<_>>();
+        duplicate_order[1].sort_order = duplicate_order[0].sort_order;
+        let dup_err = save_order(database.pool(), &duplicate_order)
+            .await
+            .expect_err("duplicate sort_order must be rejected");
+        assert_eq!(dup_err.code, "VALIDATION_ERROR");
+
+        // 3. 缺项（范围不一致）必须在事务内被拒绝
+        let truncated = builtins
+            .iter()
+            .skip(1)
+            .enumerate()
+            .map(|(index, item)| TaxonomyOrderItemApi {
+                id: item.code.clone(),
+                sort_order: index as i64,
+            })
+            .collect::<Vec<_>>();
+        let scope_err = save_order(database.pool(), &truncated)
+            .await
+            .expect_err("incomplete question_type order list must be rejected");
+        assert_eq!(scope_err.code, "VALIDATION_ERROR");
+
+        // 4. 合法非负且互不重复的全量排序正常提交
+        let valid = builtins
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(index, item)| TaxonomyOrderItemApi {
+                id: item.code.clone(),
+                sort_order: index as i64,
+            })
+            .collect::<Vec<_>>();
+        save_order(database.pool(), &valid).await.unwrap();
+        assert_eq!(list(database.pool()).await.unwrap()[0].code, valid[0].id);
+
         database.close().await;
         remove_test_root(&root).await;
     }

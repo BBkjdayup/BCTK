@@ -4,11 +4,13 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use crate::infra::now_millis_i64 as now_millis;
+
 use super::models::{CommandError, CommandResult, TaxonomyOrderItemApi};
 
 const SUBJECT_NAME_MAX: usize = 50;
 const CHAPTER_NAME_MAX: usize = 100;
-const TAG_NAME_MAX: usize = 50;
+pub(super) const TAG_NAME_MAX: usize = 50;
 const SORT_STEP: i64 = 1024;
 
 pub async fn create_initial_subject(
@@ -162,6 +164,17 @@ pub async fn delete_subject(pool: &SqlitePool, id: &str, app_version: &str) -> C
             "该学科下还有 {chapter_count} 个章节、{question_count} 道题，请先移动或删除关联内容。"
         )));
     }
+    let import_item_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM word_import_items WHERE subject_id = ?")
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?;
+    if import_item_count > 0 {
+        return Err(CommandError::validation(format!(
+            "存在 {import_item_count} 道未完成的批量导入草稿题目引用了该学科，请先完成或清空导入草稿后再删除。"
+        )));
+    }
 
     sqlx::query("DELETE FROM subjects WHERE id = ?")
         .bind(id)
@@ -283,6 +296,17 @@ pub async fn delete_chapter(pool: &SqlitePool, id: &str, app_version: &str) -> C
         return Err(CommandError::validation(
             "该章节下还有单元，请先删除空单元。",
         ));
+    }
+    let import_item_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM word_import_items WHERE chapter_id = ?")
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(CommandError::database)?;
+    if import_item_count > 0 {
+        return Err(CommandError::validation(format!(
+            "存在 {import_item_count} 道未完成的批量导入草稿题目引用了该章节，请先完成或清空导入草稿后再删除。"
+        )));
     }
     sqlx::query("DELETE FROM chapters WHERE id = ?")
         .bind(id)
@@ -725,15 +749,6 @@ async fn write_log(
     Ok(())
 }
 
-fn now_millis() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 pub async fn create_unit(
     pool: &SqlitePool,
     chapter_id: &str,
@@ -962,7 +977,14 @@ pub(super) async fn validate_unit(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_key, validated_name};
+    use uuid::Uuid;
+
+    use crate::db::remove_test_root;
+
+    use super::{
+        create_chapter, create_subject, delete_chapter, delete_subject, normalize_key,
+        validated_name,
+    };
 
     #[test]
     fn names_are_trimmed_and_nfkc_normalized() {
@@ -970,5 +992,90 @@ mod tests {
         assert_eq!(name, "ABC");
         assert_eq!(key, "abc");
         assert_eq!(normalize_key("Ａbc"), "abc");
+    }
+
+    #[tokio::test]
+    async fn delete_subject_and_chapter_reject_rows_referenced_by_word_import_items() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-taxonomy-import-ref-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let pool = database.pool();
+
+        let subject_id = create_subject(pool, "待删除学科", "test").await.unwrap();
+        let chapter_id = create_chapter(pool, &subject_id, "待删除章节", "test")
+            .await
+            .unwrap();
+
+        let draft_id = Uuid::now_v7().to_string();
+        let session_id = Uuid::now_v7().to_string();
+        let item_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO drafts (id, draft_key, draft_kind, payload_schema_version, payload_json, \
+                 autosaved_at_ms, created_at_ms, updated_at_ms) \
+             VALUES (?, 'word_import:active', 'word_import_preview', 1, '{}', 1, 1, 1)",
+        )
+        .bind(&draft_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO word_import_sessions (id, draft_id, source_filename, source_sha256, \
+                 source_byte_size, parser_version, status, diagnostics_json, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, 'import.docx', ?, 128, 'w1', 'reviewing', '[]', 1, 1)",
+        )
+        .bind(&session_id)
+        .bind(&draft_id)
+        .bind([1_u8; 32].as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO word_import_items (id, session_id, source_ordinal, selected, \
+                 item_schema_version, payload_json, subject_id, chapter_id, validation_json, \
+                 duplicate_kind, item_status, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, 1, 1, 1, '{}', ?, ?, '{}', 'none', 'review', 1, 1)",
+        )
+        .bind(&item_id)
+        .bind(&session_id)
+        .bind(&subject_id)
+        .bind(&chapter_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // 空章节被批量导入草稿引用时，必须返回明确校验错误而非 SQLite 外键裸错
+        let chapter_err = delete_chapter(pool, &chapter_id, "test")
+            .await
+            .expect_err("chapter referenced by word_import_items must not be deleted");
+        assert_eq!(chapter_err.code, "VALIDATION_ERROR");
+        assert!(chapter_err.message.contains("批量导入草稿"));
+
+        // 清除章节引用后可删除空章节，但保留学科引用时删除空学科仍必须返回明确校验错误
+        sqlx::query("UPDATE word_import_items SET chapter_id = NULL WHERE id = ?")
+            .bind(&item_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        delete_chapter(pool, &chapter_id, "test").await.unwrap();
+
+        let subject_err = delete_subject(pool, &subject_id, "test")
+            .await
+            .expect_err("subject referenced by word_import_items must not be deleted");
+        assert_eq!(subject_err.code, "VALIDATION_ERROR");
+        assert!(subject_err.message.contains("批量导入草稿"));
+
+        // 清空导入草稿后空学科可以正常删除
+        sqlx::query("DELETE FROM drafts WHERE id = ?")
+            .bind(&draft_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        delete_subject(pool, &subject_id, "test").await.unwrap();
+
+        database.close().await;
+        drop(database);
+        remove_test_root(&root).await;
     }
 }

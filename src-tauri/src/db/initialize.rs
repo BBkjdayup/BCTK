@@ -1,12 +1,15 @@
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use sha2::{Digest, Sha384};
 use sqlx::{
     Connection, Row, SqliteConnection, SqlitePool,
-    migrate::Migrator,
+    migrate::{Migration, Migrator},
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -19,6 +22,51 @@ use crate::startup::StartupProgress;
 pub const APPLICATION_ID: i64 = 1_515_473_749;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// 数据库结构迁移完成后的异步收尾 Future 类型别名。
+pub type PostMigrationFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = DatabaseResult<()>> + Send + 'a>>;
+
+/// 数据库结构迁移完成后的异步收尾钩子。
+///
+/// 由上层业务层（例如 `api`）注入文档草稿资源引用回填与待升级题目指纹重建逻辑，
+/// 保持 `db` 层仅依赖基础存储与启动进度，彻底解除 `db <-> api` 双向循环依赖。
+pub trait PostMigrationHook: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        connection: &'a mut SqliteConnection,
+        progress: &'a StartupProgress,
+    ) -> PostMigrationFuture<'a>;
+}
+
+/// 空后处理钩子：仅用于底层 `db` 单元测试，不执行业务层派生数据回填。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct NoopPostMigrationHook;
+
+#[cfg(test)]
+impl PostMigrationHook for NoopPostMigrationHook {
+    fn run<'a>(
+        &'a self,
+        _connection: &'a mut SqliteConnection,
+        _progress: &'a StartupProgress,
+    ) -> PostMigrationFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn migrator() -> &'static Migrator {
+    &MIGRATOR
+}
+
+#[cfg(test)]
+pub(crate) async fn connect_raw_connection(
+    path: &Path,
+    create_if_missing: bool,
+) -> DatabaseResult<SqliteConnection> {
+    connect_connection(path, create_if_missing).await
+}
 
 #[derive(Clone, Debug)]
 pub struct Database {
@@ -64,14 +112,25 @@ impl Database {
             .unwrap_or(0)
     }
 
-    pub async fn open(data_root: impl Into<PathBuf>, app_version: &str) -> DatabaseResult<Self> {
-        Self::open_with_progress(data_root, app_version, &StartupProgress::default()).await
+    pub async fn open_with_hook(
+        data_root: impl Into<PathBuf>,
+        app_version: &str,
+        post_migration: &dyn PostMigrationHook,
+    ) -> DatabaseResult<Self> {
+        Self::open_with_progress_and_hook(
+            data_root,
+            app_version,
+            &StartupProgress::default(),
+            post_migration,
+        )
+        .await
     }
 
-    pub async fn open_with_progress(
+    pub async fn open_with_progress_and_hook(
         data_root: impl Into<PathBuf>,
         app_version: &str,
         progress: &StartupProgress,
+        post_migration: &dyn PostMigrationHook,
     ) -> DatabaseResult<Self> {
         progress.stage("database", "正在打开本地题库");
         let paths = DatabasePaths::new(data_root);
@@ -80,7 +139,8 @@ impl Database {
         paths.prepare()?;
 
         if existed_nonempty {
-            Self::upgrade_existing_database_safely(&paths, app_version, progress).await?;
+            Self::upgrade_existing_database_safely(&paths, app_version, progress, post_migration)
+                .await?;
         }
 
         let pool = connect_pool(paths.database_file(), true, 4).await?;
@@ -92,7 +152,7 @@ impl Database {
         };
 
         if let Err(error) = bootstrap_result {
-            pool.close().await;
+            close_sqlite_pool(&pool).await;
             return Err(error);
         }
 
@@ -131,6 +191,7 @@ impl Database {
         paths: &DatabasePaths,
         app_version: &str,
         progress: &StartupProgress,
+        post_migration: &dyn PostMigrationHook,
     ) -> DatabaseResult<()> {
         progress.stage("source_validation", "正在检查原题库完整性");
         let mut source = connect_connection(paths.database_file(), false).await?;
@@ -162,8 +223,13 @@ impl Database {
             return Err(error);
         }
 
-        if let Err(error) =
-            Self::migrate_and_verify_candidate(&files.candidate, app_version, progress).await
+        if let Err(error) = Self::migrate_and_verify_candidate(
+            &files.candidate,
+            app_version,
+            progress,
+            post_migration,
+        )
+        .await
         {
             let _ = remove_owned_work_file(&files.candidate);
             return Err(error);
@@ -307,12 +373,72 @@ impl Database {
             let checksum: Vec<u8> = row.try_get("checksum")?;
             let success: bool = row.try_get("success")?;
 
-            if !success || version != migration.version || checksum != migration.checksum.as_ref() {
+            let checksum_matches = checksum == migration.checksum.as_ref()
+                || compatible_line_ending_checksum(migration.sql.as_ref(), &checksum).is_some();
+            if !success || version != migration.version || !checksum_matches {
                 return Ok(false);
             }
         }
 
         Ok(true)
+    }
+
+    /// 构造与当前数据库历史账本行尾摘要对齐的迁移器。
+    ///
+    /// 若历史版本（例如 0.1.109/0.1.110 工作区打包残留 CRLF 的 0033/0034/0036 迁移）已将
+    /// 合法的 CRLF SHA-384 写入 `_sqlx_migrations`，此处仅在内存中对齐该条已成功迁移的
+    /// 预期摘要，不篡改数据库历史记录，也不放行任何 SQL 内容篡改。
+    async fn build_aligned_migrator(connection: &mut SqliteConnection) -> DatabaseResult<Migrator> {
+        let migration_table_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = '_sqlx_migrations'\
+             )",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+
+        let mut applied_checksums = HashMap::<i64, Vec<u8>>::new();
+        if migration_table_exists == 1 {
+            let rows: Vec<(i64, Vec<u8>)> =
+                sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success = 1")
+                    .fetch_all(&mut *connection)
+                    .await?;
+            for (version, checksum) in rows {
+                applied_checksums.insert(version, checksum);
+            }
+        }
+
+        let migrations: Vec<Migration> = MIGRATOR
+            .iter()
+            .cloned()
+            .map(|mut migration| {
+                if migration.migration_type.is_up_migration()
+                    && let Some(applied) = applied_checksums.get(&migration.version)
+                    && applied.as_slice() != migration.checksum.as_ref()
+                    && let Some(matched) =
+                        compatible_line_ending_checksum(migration.sql.as_ref(), applied)
+                {
+                    migration.checksum = Cow::Owned(matched);
+                }
+                migration
+            })
+            .collect();
+
+        Ok(Migrator {
+            migrations: Cow::Owned(migrations),
+            ignore_missing: MIGRATOR.ignore_missing,
+            locking: MIGRATOR.locking,
+            no_tx: MIGRATOR.no_tx,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn create_consistent_snapshot_for_test(
+        source: &mut SqliteConnection,
+        candidate: &Path,
+    ) -> DatabaseResult<()> {
+        Self::create_consistent_snapshot(source, candidate).await
     }
 
     async fn create_consistent_snapshot(
@@ -330,9 +456,16 @@ impl Database {
         candidate: &Path,
         app_version: &str,
         progress: &StartupProgress,
+        post_migration: &dyn PostMigrationHook,
     ) -> DatabaseResult<()> {
         let mut connection = connect_connection(candidate, false).await?;
-        let result = Self::migrate_candidate_contents(&mut connection, app_version, progress).await;
+        let result = Self::migrate_candidate_contents(
+            &mut connection,
+            app_version,
+            progress,
+            post_migration,
+        )
+        .await;
         // Close the worker's file handle even on migration errors before the
         // caller removes its candidate (especially important on Windows).
         let closed = connection.close().await;
@@ -351,19 +484,15 @@ impl Database {
         connection: &mut SqliteConnection,
         app_version: &str,
         progress: &StartupProgress,
+        post_migration: &dyn PostMigrationHook,
     ) -> DatabaseResult<()> {
         progress.stage("schema", "正在升级题库结构");
         Self::verify_application_id_connection(connection, false).await?;
         Self::force_delete_journal(connection).await?;
         Self::prepare_legacy_builtin_question_type_conflicts(connection).await?;
-        MIGRATOR.run_direct(&mut *connection).await?;
-        crate::api::content_identity::rebuild_pending_with_progress(
-            connection,
-            None,
-            |done, total| progress.rebuilding(done, total),
-        )
-        .await
-        .map_err(|error| DatabaseError::IntegrityCheck(error.message))?;
+        let aligned_migrator = Self::build_aligned_migrator(connection).await?;
+        aligned_migrator.run_direct(&mut *connection).await?;
+        post_migration.run(connection, progress).await?;
         progress.stage("candidate_validation", "正在校验升级后的题库");
         Self::ensure_database_identity_connection(connection, app_version).await?;
         Self::verify_integrity_connection(connection).await?;
@@ -390,6 +519,18 @@ impl Database {
     async fn prepare_legacy_builtin_question_type_conflicts(
         connection: &mut SqliteConnection,
     ) -> DatabaseResult<()> {
+        let migration_table_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = '_sqlx_migrations'\
+             )",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        if migration_table_exists != 1 {
+            return Ok(());
+        }
+
         let migration_15_applied: i64 = sqlx::query_scalar(
             "SELECT EXISTS(\
                  SELECT 1 FROM _sqlx_migrations \
@@ -640,8 +781,50 @@ impl Database {
     }
 
     pub async fn close(&self) {
-        self.pool.close().await;
+        close_sqlite_pool(&self.pool).await;
     }
+}
+
+// SQLx 0.8.6 may enqueue a connection while close() waits for its last permit.
+// At that point all permits have returned, so a second drain closes that worker.
+async fn close_sqlite_pool(pool: &SqlitePool) {
+    pool.close().await;
+    if pool.size() != 0 {
+        pool.close().await;
+    }
+}
+
+/// 按迁移版本号查找当前程序内置嵌入的向上迁移 SQL 文本。
+pub(crate) fn migration_sql_for_version(version: i64) -> Option<&'static str> {
+    MIGRATOR.iter().find_map(|migration| {
+        if migration.migration_type.is_up_migration() && migration.version == version {
+            match &migration.sql {
+                Cow::Borrowed(sql) => Some(*sql),
+                Cow::Owned(_) => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+/// 校验数据库中记录的迁移摘要是否等于同一 SQL 文本在 LF 或 CRLF 换行符下的 SHA-384 摘要。
+/// 仅用于兼容跨平台/跨工作树构建导致的行尾字节差异，任何 SQL 内容修改仍会被严格拒绝。
+pub(crate) fn compatible_line_ending_checksum(
+    sql: &str,
+    applied_checksum: &[u8],
+) -> Option<Vec<u8>> {
+    let lf = sql.replace("\r\n", "\n");
+    let lf_digest = Sha384::digest(lf.as_bytes());
+    if applied_checksum == &lf_digest[..] {
+        return Some(applied_checksum.to_vec());
+    }
+    let crlf = lf.replace('\n', "\r\n");
+    let crlf_digest = Sha384::digest(crlf.as_bytes());
+    if applied_checksum == &crlf_digest[..] {
+        return Some(applied_checksum.to_vec());
+    }
+    None
 }
 
 async fn unique_legacy_question_type_name(
@@ -760,11 +943,7 @@ fn file_is_nonempty(path: &Path) -> DatabaseResult<bool> {
 }
 
 fn sync_file(path: &Path) -> DatabaseResult<()> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?
-        .sync_all()?;
+    crate::infra::sync_file(path)?;
     Ok(())
 }
 
@@ -883,8 +1062,7 @@ fn switch_database_files(original: &Path, candidate: &Path, backup: &Path) -> st
 }
 
 fn unix_millis() -> DatabaseResult<i64> {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    Ok(elapsed.as_millis().min(i64::MAX as u128) as i64)
+    Ok(crate::infra::unix_timestamp_millis()?)
 }
 
 #[cfg(test)]
@@ -900,162 +1078,6 @@ mod tests {
             "zhitiku-db-{name}-{}",
             uuid::Uuid::now_v7().simple()
         ))
-    }
-
-    #[tokio::test]
-    async fn startup_retries_large_legacy_upgrade_from_original_after_interrupted_candidate() {
-        let root = test_root("startup-interrupted-candidate");
-        let paths = DatabasePaths::new(&root);
-        paths.prepare().unwrap();
-        let mut source = connect_connection(paths.database_file(), true)
-            .await
-            .unwrap();
-        sqlx::query("PRAGMA application_id = 1515473749")
-            .execute(&mut source)
-            .await
-            .unwrap();
-        source.ensure_migrations_table().await.unwrap();
-        for migration in MIGRATOR.iter().filter(|migration| migration.version <= 21) {
-            source.apply(migration).await.unwrap();
-        }
-        let subject = uuid::Uuid::now_v7().to_string();
-        let chapter = uuid::Uuid::now_v7().to_string();
-        let rich = serde_json::json!({"schemaVersion":1,"html":"<p>x<sup>2</sup></p>","plainText":"old-cache"}).to_string();
-        let mut transaction = source.begin().await.unwrap();
-        sqlx::query("INSERT INTO app_meta VALUES (1, ?, 'old-startup-test', 1)")
-            .bind(uuid::Uuid::now_v7().to_string())
-            .execute(&mut *transaction)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO subjects (id, name, name_key, created_at_ms, updated_at_ms) VALUES (?, 'test', 'test', 1, 1)").bind(&subject).execute(&mut *transaction).await.unwrap();
-        sqlx::query("INSERT INTO chapters (id, subject_id, name, name_key, created_at_ms, updated_at_ms) VALUES (?, ?, 'test', 'test', 1, 1)").bind(&chapter).bind(&subject).execute(&mut *transaction).await.unwrap();
-        for index in 0..1025 {
-            sqlx::query("INSERT INTO questions (id, question_type, subject_id, chapter_id, stem_json, answer_json, explanation_json, stem_plain, answer_plain, exact_fingerprint, content_version, created_at_ms, updated_at_ms) VALUES (?, 'short_answer', ?, ?, ?, ?, ?, 'old-cache', 'old-cache', zeroblob(32), 4, 1, 7)")
-                .bind(format!("00000000-0000-7000-8000-{index:012}")).bind(&subject).bind(&chapter).bind(&rich).bind(&rich).bind(&rich)
-                .execute(&mut *transaction).await.unwrap();
-        }
-        transaction.commit().await.unwrap();
-
-        // Model a previous process stopping after one committed rebuild batch.
-        // Only the disposable candidate is deliberately damaged in this fixture.
-        let abandoned = paths
-            .database_file()
-            .parent()
-            .unwrap()
-            .join(".zhitiku-migration-interrupted-test.sqlite3");
-        Database::create_consistent_snapshot(&mut source, &abandoned)
-            .await
-            .unwrap();
-        source.close().await.unwrap();
-        let original = fs::read(paths.database_file()).unwrap();
-        let mut candidate = connect_connection(&abandoned, false).await.unwrap();
-        MIGRATOR.run_direct(&mut candidate).await.unwrap();
-        sqlx::query("UPDATE questions SET stem_json = '{}' WHERE id = '00000000-0000-7000-8000-000000000065'").execute(&mut candidate).await.unwrap();
-        assert!(
-            crate::api::content_identity::rebuild_pending(&mut candidate, None)
-                .await
-                .is_err()
-        );
-        let rebuilt: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM questions WHERE fingerprint_version = 2")
-                .fetch_one(&mut candidate)
-                .await
-                .unwrap();
-        assert_eq!(rebuilt, 64);
-        candidate.close().await.unwrap();
-        assert_eq!(fs::read(paths.database_file()).unwrap(), original);
-        let abandoned_bytes = fs::read(&abandoned).unwrap();
-
-        let progress = StartupProgress::default();
-        progress.start_logging(&root.join("diagnostics"), "test");
-        let database = Database::open_with_progress(&root, "test", &progress)
-            .await
-            .unwrap();
-        let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM questions WHERE fingerprint_version = 2 AND stem_json = ? AND content_version = 4 AND updated_at_ms = 7 AND stem_plain = 'x2'").bind(&rich).fetch_one(database.pool()).await.unwrap();
-        assert_eq!(preserved, 1025);
-        database.close().await;
-        assert_eq!(
-            fs::read(&abandoned).unwrap(),
-            abandoned_bytes,
-            "a prior candidate must never replace the original on retry"
-        );
-        let backups: Vec<_> = fs::read_dir(paths.backup_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        let mut backup = connect_connection(&backups[0], false).await.unwrap();
-        let legacy_rows: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM questions WHERE fingerprint_version = 1 AND stem_json = ?",
-        )
-        .bind(&rich)
-        .fetch_one(&mut backup)
-        .await
-        .unwrap();
-        assert_eq!(legacy_rows, 1025);
-        backup.close().await.unwrap();
-        let log = fs::read_to_string(root.join("diagnostics/logs/startup-latest.jsonl")).unwrap();
-        assert!(log.contains("\"phase\":\"snapshot\""));
-        assert!(log.contains("\"completed\":1025"));
-        assert!(log.contains("\"phase\":\"switched_validation\""));
-        drop(progress);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn acceptance_v21_upgrade_rebuilds_math_identity_and_retains_original_database() {
-        let root = test_root("v21-rich-identity");
-        let paths = DatabasePaths::new(&root);
-        paths.prepare().unwrap();
-        let mut connection = connect_connection(paths.database_file(), true)
-            .await
-            .unwrap();
-        sqlx::query("PRAGMA application_id = 1515473749")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        connection.ensure_migrations_table().await.unwrap();
-        for migration in MIGRATOR.iter().filter(|m| m.version <= 21) {
-            connection.apply(migration).await.unwrap();
-        }
-        sqlx::query("INSERT INTO app_meta (singleton_id, database_uuid, created_by_app_version, created_at_ms) VALUES (1, ?, '0.1.83', 1)")
-            .bind(uuid::Uuid::now_v7().to_string()).execute(&mut connection).await.unwrap();
-        let subject = uuid::Uuid::now_v7().to_string();
-        let chapter = uuid::Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO subjects (id, name, name_key, sort_order, created_at_ms, updated_at_ms) VALUES (?, '验收', '验收', 0, 1, 1)")
-            .bind(&subject).execute(&mut connection).await.unwrap();
-        sqlx::query("INSERT INTO chapters (id, subject_id, name, name_key, sort_order, created_at_ms, updated_at_ms) VALUES (?, ?, '公式', '公式', 0, 1, 1)")
-            .bind(&chapter).bind(&subject).execute(&mut connection).await.unwrap();
-        let blank = serde_json::json!({"schemaVersion":1,"html":"","plainText":""}).to_string();
-        for latex in ["x^2", "x^3"] {
-            let rich = serde_json::json!({"schemaVersion":1,"html":format!("<p><span data-latex='{latex}'></span></p>"),"plainText":""}).to_string();
-            sqlx::query("INSERT INTO questions (id, question_type, subject_id, chapter_id, stem_json, answer_json, explanation_json, stem_plain, answer_plain, exact_fingerprint, content_version, created_at_ms, updated_at_ms) VALUES (?, 'short_answer', ?, ?, ?, ?, ?, '', '', zeroblob(32), 4, 1, 7)")
-                .bind(uuid::Uuid::now_v7().to_string()).bind(&subject).bind(&chapter).bind(&rich).bind(&rich).bind(&blank)
-                .execute(&mut connection).await.unwrap();
-        }
-        connection.close().await.unwrap();
-        let database = Database::open(&root, "0.1.84-test").await.unwrap();
-        let rebuilt: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT exact_fingerprint) FROM questions WHERE fingerprint_version = 2 AND fingerprint_comparable = 1 AND content_version = 4 AND updated_at_ms = 7 AND stem_plain IN ('x^2', 'x^3')")
-            .fetch_one(database.pool()).await.unwrap();
-        assert_eq!(rebuilt, 2);
-        assert!(
-            fs::read_dir(paths.backup_dir())
-                .unwrap()
-                .filter_map(Result::ok)
-                .any(|entry| entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("zhitiku-pre-migration-"))
-        );
-        database.close().await;
-        drop(database);
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(error) => panic!("v21 acceptance test cleanup failed: {error}"),
-            }
-        }
     }
 
     #[tokio::test]
@@ -1088,7 +1110,9 @@ mod tests {
             .bind(&question).bind(&subject).bind(&chapter).bind(&rich).bind(&rich).bind(&rich).execute(&mut connection).await.unwrap();
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "unit-test").await.unwrap();
+        let database = Database::open_with_hook(&root, "unit-test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         let row: (String, String, String, i64, i64, i64, Option<String>) = sqlx::query_as("SELECT subject_id,chapter_id,stem_json,content_version,created_at_ms,updated_at_ms,unit_id FROM questions WHERE id=?")
             .bind(&question).fetch_one(database.pool()).await.unwrap();
         assert_eq!(row, (subject, chapter, rich, 7, 11, 22, None));
@@ -1142,13 +1166,7 @@ mod tests {
         original_connection.close().await.unwrap();
         database.close().await;
         drop(database);
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(error) => panic!("unit migration test cleanup failed: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[test]
@@ -1168,9 +1186,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pool_shutdown_drains_a_connection_returned_during_close() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let returning = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hooks = (returning.clone(), release.clone());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .after_release(move |_, _| {
+                let (returning, release) = hooks.clone();
+                Box::pin(async move {
+                    returning.notify_one();
+                    release.notified().await;
+                    Ok(true)
+                })
+            })
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        drop(pool.acquire().await.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), returning.notified())
+            .await
+            .unwrap();
+        tokio::join!(biased; super::close_sqlite_pool(&pool), async { release.notify_one() });
+        assert_eq!(pool.size(), 0);
+        assert!(pool.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_root_cleanup_yields_until_a_windows_handle_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = test_root("delayed-close");
+        fs::create_dir(&root).unwrap();
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(root.join("database.sqlite"))
+            .unwrap();
+        tokio::join!(crate::db::remove_test_root(&root), async {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            drop(held);
+        });
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
     async fn fresh_database_initializes_and_reopens_without_backup() {
         let root = test_root("fresh");
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = Database::open_with_hook(&root, "test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         let database_uuid = database.database_uuid().await.unwrap();
         assert_eq!(
             database.schema_version().await.unwrap(),
@@ -1178,12 +1245,14 @@ mod tests {
         );
         database.close().await;
 
-        let reopened = Database::open(&root, "test").await.unwrap();
+        let reopened = Database::open_with_hook(&root, "test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         assert_eq!(reopened.database_uuid().await.unwrap(), database_uuid);
         reopened.close().await;
 
         assert_eq!(fs::read_dir(root.join("backup")).unwrap().count(), 0);
-        fs::remove_dir_all(root).unwrap();
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1227,7 +1296,9 @@ mod tests {
         assert_eq!(applied_v15_checksum, expected_v15_checksum);
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "0.1.52-test").await.unwrap();
+        let database = Database::open_with_hook(&root, "0.1.52-test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         let latest_schema_version = MIGRATOR
             .iter()
             .map(|migration| migration.version)
@@ -1252,15 +1323,7 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         drop(backups);
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => panic!("failed to clean v15 upgrade test directory: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1315,7 +1378,9 @@ mod tests {
         }
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "0.1.76-test").await.unwrap();
+        let database = Database::open_with_hook(&root, "0.1.76-test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         let deferred_kind = sqlx::query_scalar::<_, String>(
             "SELECT conflict_kind FROM cloud_sync_conflicts WHERE id = ?",
         )
@@ -1334,15 +1399,7 @@ mod tests {
         assert_eq!(content_kind, "content");
         database.close().await;
 
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => panic!("failed to clean v20 upgrade test directory: {error}"),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1359,9 +1416,11 @@ mod tests {
             .unwrap();
         connection.close().await.unwrap();
 
-        let error = Database::open(&root, "test").await.unwrap_err();
+        let error = Database::open_with_hook(&root, "test", &NoopPostMigrationHook)
+            .await
+            .unwrap_err();
         assert!(matches!(error, DatabaseError::UnrecognizedDatabase));
-        fs::remove_dir_all(root).unwrap();
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1392,7 +1451,9 @@ mod tests {
         .unwrap();
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = Database::open_with_hook(&root, "test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         assert_eq!(
             database.schema_version().await.unwrap(),
             Database::current_schema_version()
@@ -1427,7 +1488,7 @@ mod tests {
         assert_eq!(application_id, APPLICATION_ID);
         backup.close().await.unwrap();
 
-        fs::remove_dir_all(root).unwrap();
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1595,7 +1656,9 @@ mod tests {
         .unwrap();
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "0.1.45").await.unwrap();
+        let database = Database::open_with_hook(&root, "0.1.45", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         assert_eq!(
             database.schema_version().await.unwrap(),
             Database::current_schema_version()
@@ -1644,7 +1707,7 @@ mod tests {
         assert_eq!(integrity, "ok");
         database.close().await;
 
-        let pre_migration_backups: Vec<_> = fs::read_dir(paths.backup_dir())
+        let pre_migration_backup_count = fs::read_dir(paths.backup_dir())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|entry| {
@@ -1653,17 +1716,9 @@ mod tests {
                     .to_string_lossy()
                     .starts_with("zhitiku-pre-migration-")
             })
-            .collect();
-        assert_eq!(pre_migration_backups.len(), 1);
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(_) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => panic!("failed to clean upgrade test directory: {error}"),
-            }
-        }
+            .count();
+        assert_eq!(pre_migration_backup_count, 1);
+        crate::db::remove_test_root(&root).await;
     }
 
     #[tokio::test]
@@ -1913,7 +1968,9 @@ mod tests {
         }
         connection.close().await.unwrap();
 
-        let database = Database::open(&root, "0.1.52-test").await.unwrap();
+        let database = Database::open_with_hook(&root, "0.1.52-test", &NoopPostMigrationHook)
+            .await
+            .unwrap();
         let builtins: Vec<(String, String)> = sqlx::query_as(
             "SELECT code, default_options_json FROM question_types WHERE is_builtin = 1 \
              ORDER BY sort_order",
@@ -2029,6 +2086,237 @@ mod tests {
                 .unwrap();
         assert_eq!(foreign_key_errors, 0);
         database.close().await;
-        fs::remove_dir_all(root).unwrap();
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn post_migration_hook_runs_on_candidate_and_aborts_switch_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingHook {
+            calls: AtomicUsize,
+        }
+
+        impl PostMigrationHook for FailingHook {
+            fn run<'a>(
+                &'a self,
+                _connection: &'a mut SqliteConnection,
+                _progress: &'a StartupProgress,
+            ) -> PostMigrationFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(DatabaseError::IntegrityCheck(
+                        "simulated post-migration hook failure".to_owned(),
+                    ))
+                })
+            }
+        }
+
+        let root = test_root("post-migration-hook-abort");
+        let paths = DatabasePaths::new(&root);
+        paths.prepare().unwrap();
+        let mut connection = connect_connection(paths.database_file(), true)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA application_id = 1515473749")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.ensure_migrations_table().await.unwrap();
+        for migration in MIGRATOR.iter().filter(|m| m.version <= 25) {
+            connection.apply(migration).await.unwrap();
+        }
+        sqlx::query("INSERT INTO app_meta (singleton_id, database_uuid, created_by_app_version, created_at_ms) VALUES (1, ?, '0.1.0', 1)")
+            .bind(uuid::Uuid::now_v7().to_string())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+
+        let original_bytes = fs::read(paths.database_file()).unwrap();
+        let hook = FailingHook {
+            calls: AtomicUsize::new(0),
+        };
+        let err = Database::open_with_hook(&root, "0.1.108", &hook)
+            .await
+            .expect_err("后处理钩子报错时必须中止切换");
+        assert!(matches!(err, DatabaseError::IntegrityCheck(_)), "{err:?}");
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(paths.database_file()).unwrap(),
+            original_bytes,
+            "后处理钩子失败不得修改原始数据库文件"
+        );
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[test]
+    fn all_migration_files_use_lf_line_endings_only() {
+        for migration in MIGRATOR.iter() {
+            assert!(
+                !migration.sql.contains('\r'),
+                "迁移 {}（{}）包含 CR 字符，必须规范为纯 LF 换行符以保持跨环境校验和一致",
+                migration.version,
+                migration.description
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_line_ending_checksum_accepts_lf_and_crlf_and_rejects_tampering() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|item| item.version == 33)
+            .expect("migration 33 must exist");
+        let lf_sql = migration.sql.replace("\r\n", "\n");
+        let crlf_sql = lf_sql.replace('\n', "\r\n");
+        let lf_digest = Sha384::digest(lf_sql.as_bytes());
+        let crlf_digest = Sha384::digest(crlf_sql.as_bytes());
+        assert_ne!(lf_digest, crlf_digest);
+
+        assert_eq!(
+            compatible_line_ending_checksum(migration.sql.as_ref(), &lf_digest),
+            Some(lf_digest.to_vec())
+        );
+        assert_eq!(
+            compatible_line_ending_checksum(migration.sql.as_ref(), &crlf_digest),
+            Some(crlf_digest.to_vec())
+        );
+
+        let tampered_digest = Sha384::digest(format!("{lf_sql} ").as_bytes());
+        assert!(
+            compatible_line_ending_checksum(migration.sql.as_ref(), &tampered_digest).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_database_with_crlf_checksums_opens_and_upgrades_across_versions() {
+        // 场景 A：已升至最新版（0048）但 0033/0034/0036 为旧版工作区 CRLF 校验和的数据库可直接打开
+        let current_root = test_root("crlf-current-open");
+        let db = Database::open_with_hook(&current_root, "0.1.110", &NoopPostMigrationHook)
+            .await
+            .unwrap();
+        let crlf_versions = [33_i64, 34, 36];
+        for version in crlf_versions {
+            let migration = MIGRATOR.iter().find(|m| m.version == version).unwrap();
+            let crlf_sql = migration.sql.replace("\r\n", "\n").replace('\n', "\r\n");
+            let crlf_digest = Sha384::digest(crlf_sql.as_bytes());
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                .bind(crlf_digest.as_slice())
+                .bind(version)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        db.close().await;
+
+        let reopened = Database::open_with_hook(&current_root, "0.1.111", &NoopPostMigrationHook)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.schema_version().await.unwrap(),
+            Database::current_schema_version()
+        );
+        reopened.close().await;
+        crate::db::remove_test_root(&current_root).await;
+
+        // 场景 B：停在 0047 且 0033/0034/0036 为 CRLF 校验和的数据库，安全升级至最新版并正常打开
+        let upgrade_root = test_root("crlf-upgrade-47");
+        let paths = DatabasePaths::new(&upgrade_root);
+        paths.prepare().unwrap();
+        let mut connection = connect_connection(paths.database_file(), true)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA application_id = 1515473749")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.ensure_migrations_table().await.unwrap();
+        for migration in MIGRATOR.iter().filter(|m| m.version <= 47) {
+            let mut applied = migration.clone();
+            if crlf_versions.contains(&applied.version) {
+                let crlf_sql = applied.sql.replace("\r\n", "\n").replace('\n', "\r\n");
+                applied.checksum = Cow::Owned(Sha384::digest(crlf_sql.as_bytes()).to_vec());
+            }
+            connection.apply(&applied).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO app_meta (singleton_id, database_uuid, created_by_app_version, created_at_ms) \
+             VALUES (1, ?, '0.1.108', 1)",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        connection.close().await.unwrap();
+
+        let upgraded = Database::open_with_hook(&upgrade_root, "0.1.111", &NoopPostMigrationHook)
+            .await
+            .unwrap();
+        assert_eq!(
+            upgraded.schema_version().await.unwrap(),
+            Database::current_schema_version()
+        );
+        upgraded.close().await;
+        crate::db::remove_test_root(&upgrade_root).await;
+    }
+
+    #[tokio::test]
+    async fn existing_database_with_tampered_migration_checksum_is_still_rejected() {
+        let root = test_root("tampered-checksum-reject");
+        let db = Database::open_with_hook(&root, "0.1.110", &NoopPostMigrationHook)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 33")
+            .bind(&[0xde_u8, 0xad, 0xbe, 0xef][..])
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.close().await;
+
+        let err = Database::open_with_hook(&root, "0.1.111", &NoopPostMigrationHook)
+            .await
+            .expect_err("真实篡改的迁移校验和必须继续被严格拒绝");
+        assert!(
+            err.to_string().contains("migration 33"),
+            "unexpected error: {err}"
+        );
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn half_initialized_database_without_migrations_table_self_heals_on_open() {
+        let root = test_root("half-initialized-self-heal");
+        let paths = DatabasePaths::new(&root);
+        paths.prepare().unwrap();
+
+        // 构造仅写入 APPLICATION_ID、尚未建任何表（包括 _sqlx_migrations）的半初始化库
+        let mut connection = connect_connection(paths.database_file(), true)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA application_id = 1515473749")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        // 写入空页确保数据库文件非空，从而触发 upgrade_existing_database_safely 路径
+        sqlx::query("VACUUM")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        assert!(file_is_nonempty(paths.database_file()).unwrap());
+
+        let database = crate::api::open_database(&root, "0.1.111-test")
+            .await
+            .expect("仅有 APPLICATION_ID 且无 _sqlx_migrations 表的半初始化库必须自动迁移自愈");
+        assert_eq!(
+            database.schema_version().await.unwrap(),
+            Database::current_schema_version()
+        );
+        assert!(!database.database_uuid().await.unwrap().is_empty());
+        database.verify_integrity().await.unwrap();
+        database.close().await;
+        drop(database);
+        crate::db::remove_test_root(&root).await;
     }
 }

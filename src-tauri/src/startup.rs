@@ -63,7 +63,7 @@ impl Default for StartupProgress {
 impl StartupProgress {
     /// Called only on the startup worker. Keep the previous run, without ever
     /// putting question content or credentials into these diagnostics.
-    pub fn start_logging(&self, app_local_root: &Path, app_version: &str) {
+    pub(crate) fn start_logging(&self, app_local_root: &Path, app_version: &str) {
         let logs = app_local_root.join("logs");
         let path = logs.join("startup-latest.jsonl");
         let opened = (|| -> std::io::Result<File> {
@@ -214,6 +214,7 @@ impl StartupState {
         self.completion.send_replace(Some(Ok(())));
     }
 
+    #[cfg(test)]
     pub fn failed(&self, message: String) {
         self.progress.finish(Some(message.clone()));
         self.completion.send_replace(Some(Err(message)));
@@ -243,6 +244,7 @@ pub async fn initialize(
     progress: &StartupProgress,
 ) -> Result<AppState, String> {
     progress.start_logging(&app_local_root, &app_version);
+    restore::prune_stale_move_verify_dirs();
     progress.stage("location", "正在检查题库位置");
     let bootstrap_dir = app_local_root.join("bootstrap");
     let startup =
@@ -256,51 +258,107 @@ pub async fn initialize(
             }
         };
     progress.stage("location_validation", "正在验证题库目录");
-    let mut selected_state = match data_move::validate_pending_target(&startup).await {
-        Ok(()) => {
-            initialize_data_root(
+    let mut selected_state = if startup.configured {
+        progress.stage("restore", "正在核对题库身份及上次恢复任务");
+        match data_move::prepare_configured_root(&app_local_root, &startup.selected_data_root).await
+        {
+            Ok(expected) => {
+                let state = AppState::initialize_with_progress(
+                    startup.selected_data_root.clone(),
+                    app_version.clone(),
+                    progress,
+                )
+                .await;
+                if let Ok(database) = state.database().await
+                    && !matches!(database.database_uuid().await, Ok(actual) if actual == expected)
+                {
+                    database.close().await;
+                    return Err("打开后的题库身份与登记不符，请检查原磁盘及目录。".to_owned());
+                }
+                state
+            }
+            // Keep explicit rescue available for an unreadable database, without
+            // ever allowing a retry to bypass location and restore validation.
+            Err(error) if error.code == "DATABASE_ERROR" => AppState::unavailable(
                 startup.selected_data_root.clone(),
                 app_version.clone(),
-                progress,
-            )
-            .await
+                error.message,
+            ),
+            Err(error) => {
+                return Err(format!(
+                    "题库位置无法确认，请检查目录配置后重新打开软件：{}",
+                    error.message
+                ));
+            }
         }
-        Err(error) => AppState::unavailable(
-            startup.selected_data_root.clone(),
-            app_version.clone(),
-            error.message,
-        ),
+    } else {
+        match data_move::validate_pending_target(&startup).await {
+            Ok(()) => {
+                initialize_data_root(
+                    startup.selected_data_root.clone(),
+                    app_version.clone(),
+                    progress,
+                )
+                .await
+            }
+            Err(error) => AppState::unavailable(
+                startup.selected_data_root.clone(),
+                app_version.clone(),
+                error.message,
+            ),
+        }
     };
     let selected_error = selected_state.initialization_error().await;
     progress.stage("location_commit", "正在确认题库位置");
-    match data_move::finalize_pending_startup(&bootstrap_dir, &startup, selected_error) {
-        Ok(Some(result)) if result.outcome == "rolled_back" => {
-            let fallback = PathBuf::from(result.active_data_root);
-            selected_state = match data_move::validate_existing_data_root(&fallback) {
-                Ok(()) => initialize_data_root(fallback, app_version.clone(), progress).await,
-                Err(error) => AppState::unavailable(
-                    fallback,
-                    app_version.clone(),
-                    format!(
-                        "迁移目标未启用，但原数据目录也无法安全打开：{}",
-                        error.message
-                    ),
-                ),
-            };
-        }
-        Ok(_) => {}
-        Err(error) => {
-            selected_state = AppState::unavailable(
-                startup.selected_data_root,
-                app_version,
-                format!("数据目录切换状态无法安全提交：{}", error.message),
-            )
+    if selected_error.is_some()
+        && let Some((fallback, expected_uuid)) = data_move::verified_fallback(&startup)
+            .await
+            .map_err(|error| {
+                format!(
+                    "迁移目标不可用，原题库核验失败。请重新连接原数据目录后重启：{}",
+                    error.message
+                )
+            })?
+    {
+        selected_state = initialize_data_root(fallback, app_version, progress).await;
+        let database = selected_state
+            .database()
+            .await
+            .map_err(|error| format!("原题库未能打开，迁移仍待处理：{}", error.message))?;
+        match database.database_uuid().await {
+            Ok(actual_uuid) if actual_uuid == expected_uuid => {}
+            Ok(_) => {
+                database.close().await;
+                return Err("打开后的原题库身份发生变化，迁移仍待处理。".into());
+            }
+            Err(error) => {
+                database.close().await;
+                return Err(error.to_string());
+            }
         }
     }
-    if let Err(error) =
-        uninstall::register_managed_data_root(&app_local_root, selected_state.data_root())
-    {
-        eprintln!("无法登记安全卸载数据目录：{error}");
+    let finalized =
+        match data_move::finalize_pending_startup(&bootstrap_dir, &startup, selected_error) {
+            Ok(result) => result.is_some(),
+            Err(error) => {
+                if let Ok(db) = selected_state.database().await {
+                    db.close().await;
+                }
+                return Err(format!("数据目录切换状态无法安全提交：{}", error.message));
+            }
+        };
+    // 迁移和回退刚提交的本次启动也必须使用已登记目录的维护/重试校验。
+    if startup.configured || finalized {
+        selected_state = selected_state.with_configured_location(app_local_root.clone());
+    }
+    if selected_state.initialization_error().await.is_none() {
+        if let Err(error) =
+            uninstall::register_managed_data_root(&app_local_root, selected_state.data_root())
+        {
+            eprintln!("无法登记安全卸载数据目录：{error}");
+        }
+        crate::api::builtin_templates::ensure_builtin_templates_seeded_for_state(&selected_state)
+            .await;
     }
     Ok(selected_state)
 }
@@ -308,6 +366,72 @@ pub async fn initialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_move_and_rollback_startup_keep_the_registered_location_for_maintenance() {
+        use crate::api::models::ScheduleDataMoveRequestApi;
+
+        for rollback in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let source = scratch.path().join("source");
+            let target = scratch.path().join("target");
+            let local = scratch.path().join("local");
+            let version = env!("CARGO_PKG_VERSION").to_owned();
+            fs::create_dir(&target).unwrap();
+            let original = AppState::initialize(source.clone(), version.clone()).await;
+            let plan = data_move::prepare_data_move(&original, target.clone())
+                .await
+                .unwrap();
+            data_move::schedule_data_move(
+                &original,
+                &local.join("bootstrap"),
+                &ScheduleDataMoveRequestApi {
+                    move_token: plan.move_token,
+                    expected_source_data_root: plan.source_data_root,
+                    expected_target_data_root: plan.target_data_root,
+                    confirmed_keep_old_data: true,
+                },
+            )
+            .await
+            .unwrap();
+            drop(original);
+            if rollback {
+                fs::write(target.join("export/changed.txt"), "changed").unwrap();
+            }
+            let state = initialize(source.clone(), local, version, &StartupProgress::default())
+                .await
+                .unwrap();
+            let expected = if rollback { source } else { target };
+            // Windows canonicalize 会增加扩展路径前缀，两端按同一规则比较。
+            assert_eq!(
+                fs::canonicalize(state.data_root()).unwrap(),
+                fs::canonicalize(expected).unwrap()
+            );
+            let mut lease = state.restore_maintenance_lease().await;
+            assert!(
+                state
+                    .flush_and_close_for_maintenance(&mut lease)
+                    .await
+                    .unwrap()
+            );
+            state.reopen_after_maintenance_failure(&mut lease).await;
+            assert!(lease.database().is_some());
+
+            // 只取走登记标记，数据库 UUID 仍然匹配。不能退化为默认位置的重开逻辑。
+            assert!(
+                state
+                    .flush_and_close_for_maintenance(&mut lease)
+                    .await
+                    .unwrap()
+            );
+            let marker = state.data_root().join(".tktiku-managed-data-v1");
+            fs::rename(&marker, scratch.path().join("offline-marker")).unwrap();
+            state.reopen_after_maintenance_failure(&mut lease).await;
+            assert!(lease.database().is_none());
+            assert!(state.is_location_locked());
+            assert!(!marker.exists());
+        }
+    }
 
     #[tokio::test]
     async fn bootstrap_waits_without_blocking_progress_and_handles_late_subscribers() {

@@ -1,16 +1,26 @@
 <script setup lang="ts">
 import UnitManager from '../components/UnitManager.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Delete, EditPen, MoreFilled, Plus } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
+import { useLifecycleGuard } from '../composables/useLifecycleGuard'
+import { useTaxonomyActions } from '../composables/useTaxonomyActions'
 import { useAppStore } from '../stores/app'
 import { errorMessage } from '../services/errors'
-import { askForName, normalizeName } from '../utils/taxonomyNamePrompt'
 import type { Chapter, Subject } from '../types/domain'
 import { buildTaxonomyOrderItems } from '../utils/taxonomyOrder'
 
 const appStore = useAppStore()
+const lifecycle = useLifecycleGuard()
+const {
+  promptCreateSubject,
+  promptRenameSubject,
+  confirmDeleteSubject,
+  promptCreateChapter,
+  promptRenameChapter,
+  confirmDeleteChapter,
+} = useTaxonomyActions({ lifecycle })
 const selectedSubjectId = ref<string>()
 const selectedChapterId = ref<string>()
 const selectedChapter = computed(() => orderedChapters.value.find((chapter) => chapter.id === selectedChapterId.value))
@@ -44,78 +54,17 @@ watch(orderedChapters, (chapters) => {
   if (!chapters.some((chapter) => chapter.id === selectedChapterId.value)) selectedChapterId.value = chapters[0]?.id
 }, { immediate: true })
 
-function subjectNameExists(name: string, exceptId?: string) {
-  const key = normalizeName(name)
-  return appStore.subjects.some(
-    (subject: Subject) => subject.id !== exceptId && normalizeName(subject.name) === key,
-  )
-}
-
-function chapterNameExists(subject: Subject, name: string, exceptId?: string) {
-  const key = normalizeName(name)
-  return subject.chapters.some(
-    (chapter) => chapter.id !== exceptId && normalizeName(chapter.name) === key,
-  )
-}
-
 async function addSubject() {
-  const name = await askForName('新增学科', '', 50)
-  if (!name) return
-  if (subjectNameExists(name)) {
-    ElMessage.warning('已经存在同名学科，请换一个名称')
-    return
-  }
-
-  try {
-    selectedSubjectId.value = await appStore.createSubject(name)
-    ElMessage.success(`已新增学科“${name}”`)
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '新增学科失败'))
-  }
+  const createdId = await promptCreateSubject()
+  if (createdId) selectedSubjectId.value = createdId
 }
 
 async function editSubject(subject: Subject) {
-  const name = await askForName('编辑学科', subject.name, 50)
-  if (!name || normalizeName(name) === normalizeName(subject.name)) return
-  if (subjectNameExists(name, subject.id)) {
-    ElMessage.warning('已经存在同名学科，请换一个名称')
-    return
-  }
-
-  try {
-    await appStore.updateSubject(subject.id, name)
-    ElMessage.success('学科名称已更新')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '更新学科失败'))
-  }
+  await promptRenameSubject(subject, '编辑学科')
 }
 
 async function deleteSubject(subject: Subject) {
-  if (subject.chapters.length || subject.questionCount) {
-    ElMessageBox.alert(
-      `“${subject.name}”下还有 ${subject.chapters.length} 个章节、${subject.questionCount} 道题。请先移动或删除关联内容。`,
-      '暂时无法删除',
-      { type: 'warning', confirmButtonText: '知道了' },
-    )
-    return
-  }
-
-  try {
-    await ElMessageBox.confirm(`确定删除学科“${subject.name}”吗？`, '删除学科', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-
-  try {
-    await appStore.deleteSubject(subject.id)
-    ElMessage.success('学科已删除')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '删除学科失败'))
-  }
+  await confirmDeleteSubject(subject, { alertWhenBlocked: true })
 }
 
 async function addChapter() {
@@ -124,68 +73,18 @@ async function addChapter() {
     ElMessage.warning('请先新增或选择一个学科')
     return
   }
-
-  const name = await askForName(`在“${subject.name}”中新增章节`, '', 100)
-  if (!name) return
-  if (chapterNameExists(subject, name)) {
-    ElMessage.warning('这个学科中已经存在同名章节')
-    return
-  }
-
-  try {
-    await appStore.createChapter(subject.id, name)
-    ElMessage.success(`已新增章节“${name}”`)
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '新增章节失败'))
-  }
+  await promptCreateChapter(subject)
 }
 
 async function editChapter(chapter: Chapter) {
   const subject = selectedSubject.value
   if (!subject) return
-  const name = await askForName('编辑章节', chapter.name, 100)
-  if (!name || normalizeName(name) === normalizeName(chapter.name)) return
-  if (chapterNameExists(subject, name, chapter.id)) {
-    ElMessage.warning('这个学科中已经存在同名章节')
-    return
-  }
-
-  try {
-    await appStore.updateChapter(chapter.id, name)
-    ElMessage.success('章节名称已更新')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '更新章节失败'))
-  }
+  await promptRenameChapter(subject, chapter, '编辑章节')
 }
 
 async function deleteChapter(chapter: Chapter) {
-  const subject = selectedSubject.value
-  if (!subject) return
-  if (chapter.questionCount || chapter.units?.length) {
-    ElMessageBox.alert(
-      `“${chapter.name}”中还有 ${chapter.questionCount} 道题、${chapter.units?.length ?? 0} 个单元，请先移走题目并删除空单元。`,
-      '暂时无法删除',
-      { type: 'warning', confirmButtonText: '知道了' },
-    )
-    return
-  }
-
-  try {
-    await ElMessageBox.confirm(`确定删除章节“${chapter.name}”吗？`, '删除章节', {
-      type: 'warning',
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-
-  try {
-    await appStore.deleteChapter(chapter.id)
-    ElMessage.success('章节已删除')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '删除章节失败'))
-  }
+  if (!selectedSubject.value) return
+  await confirmDeleteChapter(chapter, { alertWhenBlocked: true })
 }
 
 function destroyTaxonomySortables() {
@@ -219,11 +118,11 @@ async function saveDraggedSubjectOrder(orderedIds: string[]) {
   setSortablesDisabled(true)
   try {
     await appStore.saveSubjectOrder(items)
-    ElMessage.success('学科顺序已保存')
+    if (lifecycle.isActive()) ElMessage.success('学科顺序已保存')
   } catch (reason) {
-    subjectSortable?.sort(originalIds)
+    if (lifecycle.isActive()) subjectSortable?.sort(originalIds)
     await appStore.refreshTaxonomy()
-    ElMessage.error(errorMessage(reason, '保存学科排序失败'))
+    if (lifecycle.isActive()) ElMessage.error(errorMessage(reason, '保存学科排序失败'))
   } finally {
     reordering.value = false
     setSortablesDisabled(false)
@@ -245,11 +144,11 @@ async function saveDraggedChapterOrder(orderedIds: string[]) {
   setSortablesDisabled(true)
   try {
     await appStore.saveChapterOrder(subject.id, items)
-    ElMessage.success('章节顺序已保存')
+    if (lifecycle.isActive()) ElMessage.success('章节顺序已保存')
   } catch (reason) {
-    chapterSortable?.sort(originalIds)
+    if (lifecycle.isActive()) chapterSortable?.sort(originalIds)
     await appStore.refreshTaxonomy()
-    ElMessage.error(errorMessage(reason, '保存章节排序失败'))
+    if (lifecycle.isActive()) ElMessage.error(errorMessage(reason, '保存章节排序失败'))
   } finally {
     reordering.value = false
     setSortablesDisabled(false)
@@ -258,6 +157,7 @@ async function saveDraggedChapterOrder(orderedIds: string[]) {
 
 async function initializeTaxonomySortables() {
   await nextTick()
+  if (!lifecycle.isActive()) return
   destroyTaxonomySortables()
 
   if (subjectListRoot.value && orderedSubjects.value.length > 1) {
@@ -273,6 +173,7 @@ async function initializeTaxonomySortables() {
       chosenClass: 'is-drag-chosen',
       ghostClass: 'is-drag-ghost',
       dragClass: 'is-dragging',
+      disabled: reordering.value,
       onEnd: (event) => {
         if (event.oldIndex === event.newIndex) return
         void saveDraggedSubjectOrder(orderedElementIds(container, 'subjectId'))
@@ -293,6 +194,7 @@ async function initializeTaxonomySortables() {
       chosenClass: 'is-drag-chosen',
       ghostClass: 'is-drag-ghost',
       dragClass: 'is-dragging',
+      disabled: reordering.value,
       onEnd: (event) => {
         if (event.oldIndex === event.newIndex) return
         void saveDraggedChapterOrder(orderedElementIds(container, 'chapterId'))
@@ -302,7 +204,9 @@ async function initializeTaxonomySortables() {
 }
 
 onMounted(() => void initializeTaxonomySortables())
-onBeforeUnmount(destroyTaxonomySortables)
+onBeforeUnmount(() => {
+  destroyTaxonomySortables()
+})
 
 watch(
   () => [
@@ -444,8 +348,8 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 }
 
 .sort-status {
-  color: #2563eb;
-  font-size: 11px;
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
   white-space: nowrap;
 }
 
@@ -496,14 +400,14 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 .panel-heading h2,
 .chapter-heading h2 {
   margin: 0;
-  color: #111827;
+  color: var(--tk-ink-primary);
   font-size: 15px;
 }
 
 .panel-heading span,
 .chapter-heading span {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .subject-list {
@@ -520,36 +424,36 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
   align-items: center;
   gap: 6px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--tk-radius-sm);
   background: transparent;
-  color: #334155;
+  color: var(--tk-ink-secondary);
   text-align: left;
 }
 
 .subject-row:hover {
-  background: #f8fafc;
+  background: var(--tk-bg-hover);
 }
 
 .subject-row.is-active {
-  background: #eaf3ff;
-  color: #1d4ed8;
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
 }
 
 .subject-row strong {
   overflow: hidden;
-  font-size: 12px;
+  font-size: var(--tk-text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .subject-count {
-  color: #94a3b8;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   white-space: nowrap;
 }
 
 .drag-handle {
-  color: #94a3b8;
+  color: var(--tk-ink-subtle);
   cursor: grab;
   font-size: 16px;
   line-height: 1;
@@ -566,13 +470,13 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
   height: 26px;
   display: grid;
   place-items: center;
-  border-radius: 5px;
-  color: #94a3b8;
+  border-radius: var(--tk-radius-xs);
+  color: var(--tk-ink-muted);
 }
 
 .more-button:hover {
-  background: white;
-  color: #2563eb;
+  background: var(--tk-bg-surface);
+  color: var(--tk-brand-600);
 }
 
 .panel-empty,
@@ -584,7 +488,7 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
   justify-content: center;
   gap: 8px;
   padding: 28px;
-  color: #475569;
+  color: var(--tk-ink-secondary);
   text-align: center;
 }
 
@@ -592,20 +496,20 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 .chapter-empty span {
   max-width: 320px;
   margin-bottom: 4px;
-  color: #94a3b8;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   line-height: 1.65;
 }
 
 .panel-empty__icon,
 .chapter-empty__icon {
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   border-radius: 12px;
-  background: #eff6ff;
-  color: #2563eb;
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
   font-weight: 700;
 }
 
@@ -635,29 +539,29 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 .chapter-table__head {
   min-height: 44px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--border);
-  background: #f8fafc;
-  color: #64748b;
-  font-size: 11px;
+  border-bottom: 1px solid var(--tk-border-base);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   font-weight: 600;
 }
 
 .chapter-row {
-  min-height: 60px;
+  min-height: 58px;
   padding: 0 14px;
-  border-bottom: 1px solid #edf1f5;
-  color: #334155;
-  font-size: 12px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
 }
 
 .chapter-row:hover {
-  background: #fbfdff;
+  background: var(--tk-bg-hover);
 }
 
 .subject-row.is-drag-chosen,
 .chapter-row.is-drag-chosen {
-  background: #eff6ff;
-  box-shadow: inset 0 0 0 1px #93c5fd;
+  background: var(--tk-bg-selected);
+  box-shadow: inset 0 0 0 1px var(--tk-brand-300);
 }
 
 .subject-row.is-drag-ghost,
@@ -669,13 +573,13 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 .chapter-row.is-dragging,
 .subject-row.sortable-fallback,
 .chapter-row.sortable-fallback {
-  background: #fff;
-  box-shadow: 0 10px 24px rgb(15 23 42 / 18%);
+  background: var(--tk-bg-surface);
+  box-shadow: var(--tk-shadow-md);
 }
 
 .chapter-row strong {
   overflow: hidden;
-  color: #1f2937;
+  color: var(--tk-ink-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -704,7 +608,15 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 
 @media (max-width: 1280px) {
   .taxonomy-grid {
-    grid-template-columns: minmax(160px, .7fr) minmax(240px, 1fr) minmax(250px, 1.1fr);
+    grid-template-columns: minmax(150px, 0.7fr) minmax(200px, 1fr) minmax(210px, 1.05fr);
+    gap: 10px;
+  }
+}
+
+@media (max-width: 1040px) {
+  .taxonomy-grid {
+    grid-template-columns: minmax(140px, 0.65fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
   }
 }
 </style>
@@ -714,7 +626,7 @@ function handleSubjectCommand(command: string | number | object, subject: Subjec
 .chapter-heading > div:first-child { display: grid; gap: 5px; }
 .chapter-table__head, .chapter-row { grid-template-columns: 18px minmax(0, 1fr) 44px 68px; gap: 5px; padding: 12px 10px; }
 .chapter-row { cursor: pointer; }
-.chapter-row.is-active { background: #eff6ff; color: #1d4ed8; }
+.chapter-row.is-active { background: var(--tk-bg-selected); color: var(--tk-brand-600); }
 .row-actions .el-button + .el-button { margin-left: 6px; }
 .subject-row { padding: 10px 7px; gap: 5px; }
 .chapter-warning { margin: 12px; }

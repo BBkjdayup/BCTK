@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import UnitSelect from '../components/UnitSelect.vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
-import { type UnlistenFn } from '@tauri-apps/api/event'
-import { registerCloseGuard } from '../services/closeProtection'
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref } from 'vue'
+import * as VueRouter from 'vue-router'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { UploadFilled, Document, CircleCheck, Warning, Delete } from '@element-plus/icons-vue'
 import AppContextMenu from '../components/AppContextMenu.vue'
@@ -12,6 +11,8 @@ import RichTextEditor from '../components/RichTextEditor.vue'
 import FormulaCompatibilityNotice from '../components/FormulaCompatibilityNotice.vue'
 import { questionFormulaFields } from '../utils/formulaCompatibility'
 import QuestionStemSummary from '../components/QuestionStemSummary.vue'
+import { useWordImportDraft } from '../composables/useWordImportDraft'
+import { useWordImportDuplicates } from '../composables/useWordImportDuplicates'
 import { backend, isDesktopRuntime } from '../services/backend'
 import { errorMessage } from '../services/errors'
 import { explainImportError } from '../utils/importError'
@@ -25,138 +26,112 @@ import {
   type DocxImageOccurrence,
   type DocxTableOccurrence,
   type ExcelImportAnalysis,
-  type Question,
+  type ExcelTagSource,
   type QuestionDraft,
-  type QuestionDuplicateCandidate,
-  type QuestionDuplicateBatchItemResult,
-  type QuestionDuplicateBatchResult,
-  type QuestionDuplicateCheck,
-  type QuestionResourceRef,
-  type QuestionType,
-  type QuestionTypeBehavior,
   type RichContent,
   type WordImportDraftItem,
   type WordImportDraftPayload,
-  type WordImportDraftRecord,
 } from '../types/domain'
 import type { ContextMenuItem } from '../types/contextMenu'
-import { clonePlain } from '../utils/clonePlain'
 import { chunked, withTimeout } from '../utils/boundedBatch'
 import {
   applyWordImportBatchClassification,
   applyWordImportBatchTags,
   canOpenWordImportDuplicateDialog,
-  pendingWordImportItems,
   planWordImportOverwrites,
   setWordImportBatchSelection,
-  type WordImportDuplicateScanPhase,
-  wordImportQuestionSemanticSignature,
-  wordImportDuplicateActionTargets,
   wordImportBatchSelectionState,
-  wordImportDuplicateScanPercentage,
 } from '../utils/wordImportBatch'
-import {
-  recognizeWordQuestions,
-} from '../utils/wordImportRecognition'
-import { buildWordAnalysisLines } from '../utils/wordImportAnalysis'
-import { buildWordImportRichContent } from '../utils/wordImportRichContent'
-import {
-  DOCUMENT_ENTRY_PARSER_VERSION,
-  DOCUMENT_ENTRY_SOURCE_FILE_NAME,
-} from '../utils/documentTemplateRecognition'
-import {
-  canPersistWordImportReview,
-  expectedWordImportReviewParserVersion,
-  isDocumentEntryReviewDraft,
-} from '../utils/wordImportReviewAvailability'
+import { hasMeaningfulRichContent } from '../utils/richContent'
+import { canPersistWordImportReview } from '../utils/wordImportReviewAvailability'
 import { resolveTaxonomyDefault } from '../utils/taxonomyDefaults'
-import { activeQuestionResourceRefs } from '../utils/questionResourceRefs'
-import { normalizeExcelImportRow } from '../utils/excelImport'
+import { excelChoiceFields, legacyTagGroups, resolveExcelTags } from '../utils/excelImport'
 import {
   enabledQuestionTypes,
   isChoiceQuestionType,
   matchesChoiceBehavior,
   questionTypeLabel,
 } from '../utils/questionTypes'
-
-type ImportStatus = 'ok' | 'warning' | 'error'
-type DuplicateAction = 'skip' | 'overwrite' | 'keep'
-type ImportExecutionPhase =
-  | 'idle'
-  | 'checking'
-  | 'resolving'
-  | 'overwriting'
-  | 'creating'
-  | 'refreshing'
-  | 'preserving'
-  | 'stopping'
-
-class ImportWriteUncertainError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'ImportWriteUncertainError'
-  }
-}
-
-interface ImportItem {
-  id: string
-  ordinal: number
-  selected: boolean
-  type: QuestionType
-  stem: RichContent
-  options: RichContent[]
-  optionIds: string[]
-  answer: RichContent
-  explanation: RichContent
-  subjectId: string
-  chapterId: string
-  unitId?: string | null
-  unresolvedUnitName?: string | null
-  tagIds: string[]
-  resourceRefs: QuestionResourceRef[]
-  status: ImportStatus
-  diagnostic?: string
-  duplicateKind: 'none' | 'exact' | 'suspected'
-  duplicateCandidate: QuestionDuplicateCandidate | null
-  duplicateAction?: DuplicateAction
-  duplicateChecking: boolean
-  duplicateNeedsCheck: boolean
-  duplicateCheckError?: string
-  detectedUnknownTypeName?: string | null
-  suggestedBehavior?: QuestionTypeBehavior | null
-  pendingTagNames?: string[]
-  sourceRowNumber?: number
-}
-
-interface UnknownTypeDecision {
-  name: string
-  count: number
-  action: 'create' | 'map'
-  behavior: QuestionTypeBehavior
-  defaultOptionsText: string
-  mapTo: QuestionType
-}
-
-interface SelectedImportFile {
-  name: string
-  size: number
-  path?: string
-  kind: 'docx' | 'xlsx'
-}
-
-interface UnknownTagDecision {
-  name: string
-  count: number
-  create: boolean
-}
+import {
+  applyImportItemTypeChange,
+  buildExcelImportItems,
+  buildPostRecognitionDecisions,
+  buildWordAnalysisImportItems,
+  createPlainRichContent as rich,
+  CURRENT_WORD_IMPORT_PARSER_VERSION,
+  duplicateActionLabels,
+  emptyDuplicateState,
+  ensureImportItemOptionIds,
+  excelOptionContent,
+  formatImportExecutionLabel,
+  IMPORT_REFRESH_TIMEOUT_MS,
+  IMPORT_SAVE_BATCH_SIZE,
+  ImportWriteUncertainError,
+  isImportTagNameTooLong as tagNameTooLong,
+  refreshImportItemStatus,
+  removeImportItemOption,
+  resolveChosenLegacyTagNames,
+  validateImportItem,
+  type ImportExecutionPhase,
+  type ImportItem,
+  type LegacyTagChoice,
+  type SelectedImportFile,
+  type UnknownTagDecision,
+  type UnknownTypeDecision,
+} from '../utils/wordImportReviewHelpers'
+import {
+  buildImportItemDraft,
+  buildOverwriteBatchRequest,
+  buildOverwriteOperationKey,
+  buildWordImportDraftPayloadData,
+  deserializeWordImportDraftItem,
+  runIdempotentImportWriteWithNotice,
+  serializeWordImportDraftItem,
+  verifyCreateBatchResult,
+  verifyOverwriteBatchResult,
+} from '../utils/wordImportCommit'
 
 const appStore = useAppStore()
 const bankStore = useQuestionBankStore()
 const route = useRoute()
+
+/** 优先使用 vue-router 标准 useRouter()；在仅通过 global.mocks.$router 或局部 mock vue-router 的单测环境中安全回退 */
+function resolveNavigationRouter() {
+  try {
+    const useRouterFn = VueRouter.useRouter
+    if (typeof useRouterFn === 'function') {
+      const resolved = useRouterFn()
+      if (resolved) return resolved
+    }
+  } catch {
+    // 未挂载路由插件或测试环境局部 mock vue-router 时回退至实例 $router
+  }
+  return getCurrentInstance()?.appContext.config.globalProperties.$router as
+    | { push?: (to: { path: string; query?: Record<string, string | undefined> }) => unknown }
+    | undefined
+}
+
+const navigationRouter = resolveNavigationRouter()
+
+function navigateEntryMode(path: string) {
+  const subjectId = typeof route.query.subjectId === 'string' ? route.query.subjectId : bankStore.filters.subjectId
+  const chapterId = typeof route.query.chapterId === 'string' ? route.query.chapterId : bankStore.filters.chapterId
+  const unitId = typeof route.query.unitId === 'string' ? route.query.unitId : bankStore.filters.unitId
+  void navigationRouter?.push?.({
+    path,
+    query: {
+      ...(subjectId ? { subjectId } : {}),
+      ...(chapterId ? { chapterId } : {}),
+      ...(unitId ? { unitId } : {}),
+    },
+  })
+}
+
 const step = ref(0)
 const selectedFile = ref<SelectedImportFile | null>(null)
 const excelSheetNames = ref<string[]>([])
 const selectedExcelSheet = ref('')
+const pickingFile = ref(false)
 const excelInspectionRunning = ref(false)
 const templateCreating = ref(false)
 const dragActive = ref(false)
@@ -174,16 +149,6 @@ const importExecutionCompleted = ref(0)
 const importExecutionTotal = ref(0)
 const importExecutionNotice = ref('')
 const importCancelRequested = ref(false)
-const duplicateScanRunning = ref(false)
-const duplicateScanCompleted = ref(0)
-const duplicateScanTotal = ref(0)
-const duplicateScanPhase = ref<WordImportDuplicateScanPhase>('idle')
-const duplicateScanIncludesImportBatchPass = ref(false)
-const duplicateScanNotice = ref('')
-const duplicateDialogOpen = ref(false)
-const duplicateDialogItemId = ref<string | null>(null)
-const duplicateExistingQuestion = ref<Question | null>(null)
-const applyActionToSameKind = ref(true)
 const result = ref({ success: 0, failed: 0, skipped: 0 })
 const sessionTotalCount = ref(0)
 const batchSubjectId = ref('')
@@ -197,14 +162,7 @@ const contextMenuY = ref(0)
 const contextMenuTitle = ref('')
 const contextMenuItems = ref<ContextMenuItem[]>([])
 const contextItemId = ref<string | null>(null)
-const draftDirty = ref(false)
-const draftAutosaving = ref(false)
-const lastDraftAutosavedAt = ref<number | null>(null)
-const hasPersistedDraft = ref(false)
-const draftReady = ref(false)
-const recoveryChecking = ref(true)
-const draftReadBlocked = ref(false)
-const draftReadError = ref('')
+const preparingReview = ref(false)
 const importLimitNotice = ref('')
 const sourceRecognizedItemCount = ref(0)
 const omittedItemCount = ref(0)
@@ -212,8 +170,6 @@ const importSessionId = ref<string | null>(null)
 const pendingImageOccurrences = ref<DocxImageOccurrence[]>([])
 const pendingFormulaOccurrences = ref<DocxFormulaOccurrence[]>([])
 const pendingTableOccurrences = ref<DocxTableOccurrence[]>([])
-const CURRENT_WORD_IMPORT_PARSER_VERSION = 'w1-ooxml-images-formulas-tables-11'
-const CURRENT_EXCEL_IMPORT_PARSER_VERSION = 'xlsx-text-v2'
 const parserVersion = ref(CURRENT_WORD_IMPORT_PARSER_VERSION)
 const desktopAvailable = isDesktopRuntime()
 const isDocumentEntryReview = computed(() => route.query.source === 'document-entry')
@@ -237,7 +193,7 @@ function startRecognitionProgress() {
       if (recognitionTaskId.value !== id) return
       recognitionTask.value = state
       progress.value = state.total ? Math.min(99, Math.floor(100 * state.completed / state.total)) : 0
-    } catch { /* The running command remains authoritative if progress polling fails. */ }
+    } catch { /* 进度轮询失败时，以正在运行的识别命令结果为准。 */ }
     finally { polling = false }
   }, 400)
   timer = interval
@@ -260,84 +216,167 @@ function recognitionWasCancelled(reason: unknown) {
   return true
 }
 let prepareReviewTimer: ReturnType<typeof setTimeout> | undefined
-let autosaveTimer: ReturnType<typeof setInterval> | undefined
-let unlistenCloseRequested: UnlistenFn | undefined
-let initialDuplicateScan: Promise<boolean> | null = null
-let reviewItemCheckQueue: Promise<void> = Promise.resolve()
-let resolveDuplicateAction: ((action: DuplicateAction | null) => void) | undefined
-let activeDuplicateScans = 0
-let duplicateDialogRequest = 0
-let lastSavedReviewSnapshot: string | null = null
-let draftSaveTask: Promise<void> | null = null
-let draftDeleteTask: Promise<void> | null = null
+/** 清理识别完成到进入审查页之间的延迟定时器，并复位过渡态标志 */
+function clearPrepareReviewTimer() {
+  clearTimeout(prepareReviewTimer)
+  prepareReviewTimer = undefined
+  preparingReview.value = false
+}
 let recognitionRequest = 0
-let draftRecoveryRequest = 0
-let duplicateScanGeneration = 0
-const activeDuplicateScanIds = new Set<string>()
+let filePickSequence = 0
 const overwriteOperationIds = new Map<string, string>()
 let componentActive = true
-let closePromptOpen = false
 const failedImportItemIds = new Set<string>()
 const unknownTypeDialogOpen = ref(false)
 const resolvingUnknownTypes = ref(false)
 const unknownTypeDecisions = ref<UnknownTypeDecision[]>([])
+const legacyTagChoices = ref<LegacyTagChoice[]>([])
 const unknownTagDialogOpen = ref(false)
 const creatingUnknownTags = ref(false)
 const unknownTagDecisions = ref<UnknownTagDecision[]>([])
 
-const DUPLICATE_BATCH_SIZE = 100
-const DUPLICATE_BATCH_TIMEOUT_MS = 30_000
-const IMPORT_SAVE_BATCH_SIZE = 100
-const IMPORT_WRITE_TIMEOUT_MS = 60_000
-const IMPORT_REFRESH_TIMEOUT_MS = 15_000
-const IMPORT_DRAFT_TIMEOUT_MS = 15_000
-const MAX_WORD_IMPORT_ITEMS = 5_000
-const duplicateActionLabels: Record<DuplicateAction, string> = {
-  skip: '跳过此题',
-  overwrite: '覆盖原题',
-  keep: '继续保留',
-}
-const duplicateActionRules = new Map<'exact' | 'suspected', DuplicateAction>()
-
-function currentDuplicateAction(item: ImportItem): DuplicateAction | undefined {
-  return item.duplicateAction
-}
-
-function applyRememberedDuplicateAction(item: ImportItem) {
-  if (item.duplicateKind === 'none' || !item.duplicateCandidate || item.duplicateAction) return
-  const action = duplicateActionRules.get(item.duplicateKind)
-  if (!action || (action === 'overwrite' && item.duplicateCandidate.sourceKind === 'import-item')) return
-  item.duplicateAction = action
-}
-
 function explainDesktopRequirement() {
   ElMessage.info('浏览器只能演示页面，不能读取或导入电脑中的 Word、Excel 文件。请在 Windows 桌面版中执行。')
 }
-const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (character) => ({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;',
-})[character] ?? character)
-const rich = (text: string): RichContent => ({
-  schemaVersion: 1,
-  html: text.split(/\r?\n/).map((line) => `<p>${escapeHtml(line) || '<br>'}</p>`).join(''),
-  plainText: text,
+
+function itemValidationMessage(item: ImportItem) {
+  return validateImportItem(item, appStore.questionTypes, appStore.subjects)
+}
+
+function refreshItemStatus(item: ImportItem) {
+  return refreshImportItemStatus(item, appStore.questionTypes, appStore.subjects)
+}
+
+function validateItem(item: ImportItem) {
+  return refreshItemStatus(item)
+}
+
+function itemDraft(item: ImportItem): QuestionDraft {
+  return buildImportItemDraft(item, appStore.questionTypes)
+}
+
+function toWordImportDraftItem(item: ImportItem): WordImportDraftItem {
+  return serializeWordImportDraftItem(item, appStore.questionTypes)
+}
+
+function fromWordImportDraftItem(entry: WordImportDraftItem): ImportItem {
+  return deserializeWordImportDraftItem(entry, appStore.questionTypes, appStore.tags)
+}
+
+function buildWordImportDraftPayload(): WordImportDraftPayload {
+  return buildWordImportDraftPayloadData({
+    selectedFile: selectedFile.value,
+    items: items.value,
+    activeItemId: activeItemId.value,
+    parserVersion: parserVersion.value,
+    isDocumentEntryReview: isDocumentEntryReview.value,
+    importSessionId: importSessionId.value,
+    sourceRecognizedItemCount: sourceRecognizedItemCount.value,
+    omittedItemCount: omittedItemCount.value,
+    questionTypes: appStore.questionTypes,
+    serializeItem: toWordImportDraftItem,
+  })
+}
+
+const {
+  duplicateScanRunning,
+  duplicateScanNotice,
+  duplicateDialogOpen,
+  duplicateExistingQuestion,
+  applyActionToSameKind,
+  duplicateDialogItem,
+  duplicateCandidateIsImportItem,
+  duplicateRetryCount,
+  duplicateScanPercentage,
+  duplicateScanProgressLabel,
+  currentDuplicateAction,
+  applyRememberedDuplicateAction,
+  clearDuplicateActionRules,
+  scanDuplicates,
+  startReviewDuplicateScan,
+  awaitInitialDuplicateScan,
+  activateReviewItem,
+  cancelDuplicateScan,
+  retryDuplicateChecks,
+  invalidateDuplicateScans,
+  markDuplicateCheckNeeded,
+  openDuplicateDialog,
+  commitDuplicateAction,
+  onDuplicateDialogClosed,
+  resetDuplicateDialog,
+} = useWordImportDuplicates({
+  items,
+  activeItemId,
+  step,
+  isComponentActive: () => componentActive,
+  itemValidationMessage,
+  refreshItemStatus,
+  itemDraft,
 })
-const emptyDuplicateState = () => ({
-  duplicateKind: 'none' as const,
-  duplicateCandidate: null,
-  duplicateChecking: false,
-  duplicateNeedsCheck: true,
+
+const {
+  draftDirty,
+  draftAutosaving,
+  lastDraftAutosavedAt,
+  hasPersistedDraft,
+  draftReady,
+  recoveryChecking,
+  draftReadBlocked,
+  draftReadError,
+  staleDraftCleanupError,
+  updatePendingDraftCount,
+  clearLastSavedSnapshot,
+  autosaveWordImportDraft,
+  saveDraftManually,
+  deletePersistedWordImportDraft,
+  retryWordImportDraftRecovery,
+  discardUnreadableWordImportDraft,
+  preserveUnfinishedItems,
+  retryCleanupPersistedDraft,
+  startDraftLifecycle,
+  stopDraftLifecycle,
+  resetDraftOnStateReset,
+} = useWordImportDraft({
+  appStore,
+  desktopAvailable,
+  isDocumentEntryReview,
+  reviewPersistenceAvailable,
+  step,
+  selectedFile,
+  items,
+  activeItemId,
+  saving,
+  templateCreating,
+  preparingReview,
+  recognitionTaskId,
+  importSessionId,
+  parserVersion,
+  sourceRecognizedItemCount,
+  omittedItemCount,
+  importLimitNotice,
+  pendingImageOccurrences,
+  pendingFormulaOccurrences,
+  pendingTableOccurrences,
+  analysis,
+  progress,
+  parseLogs,
+  sessionTotalCount,
+  result,
+  failedImportItemIds,
+  isComponentActive: () => componentActive,
+  explainDesktopRequirement,
+  clearRecognitionError,
+  initializeBatchClassification,
+  refreshItemStatus,
+  preparePostRecognitionDialogs,
+  invalidateDuplicateScans,
+  clearDuplicateActionRules,
+  startReviewDuplicateScan,
+  fromWordImportDraftItem,
+  buildWordImportDraftPayload,
 })
+
 const activeItem = computed(() => items.value.find((item) => item.id === activeItemId.value) ?? null)
-const duplicateDialogItem = computed(() => (
-  items.value.find((item) => item.id === duplicateDialogItemId.value) ?? null
-))
-const duplicateCandidateIsImportItem = computed(() => (
-  duplicateDialogItem.value?.duplicateCandidate?.sourceKind === 'import-item'
-))
 const batchSelectionState = computed(() => wordImportBatchSelectionState(items.value))
 const selectedCount = computed(() => batchSelectionState.value.selectedCount)
 const allItemsSelected = computed({
@@ -347,24 +386,6 @@ const allItemsSelected = computed({
 const selectionIndeterminate = computed(() => batchSelectionState.value.indeterminate)
 const sessionProcessedCount = computed(() => Math.max(0, sessionTotalCount.value - items.value.length))
 const warningCount = computed(() => items.value.filter((item) => item.status !== 'ok').length)
-const duplicateRetryCount = computed(() => items.value.filter((item) => (
-  !itemValidationMessage(item) && (item.duplicateNeedsCheck || Boolean(item.duplicateCheckError))
-)).length)
-const duplicateScanPercentage = computed(() => wordImportDuplicateScanPercentage({
-  phase: duplicateScanPhase.value,
-  completed: duplicateScanCompleted.value,
-  total: duplicateScanTotal.value,
-  includesImportBatchPass: duplicateScanIncludesImportBatchPass.value,
-}))
-const duplicateScanProgressLabel = computed(() => {
-  if (duplicateScanPhase.value === 'database') {
-    return `正在与题库查重 ${duplicateScanCompleted.value}/${duplicateScanTotal.value}`
-  }
-  if (duplicateScanPhase.value === 'import-batch') {
-    return `正在检查本批次内部重复 ${duplicateScanCompleted.value}/${duplicateScanTotal.value}`
-  }
-  return '正在准备重复题检查'
-})
 const importExecutionPercentage = computed(() => {
   if (importExecutionPhase.value === 'checking') return duplicateScanPercentage.value
   if (!importExecutionTotal.value) return 0
@@ -372,24 +393,13 @@ const importExecutionPercentage = computed(() => {
     (importExecutionCompleted.value / importExecutionTotal.value) * 100,
   ))
 })
-const importExecutionLabel = computed(() => {
-  if (importExecutionPhase.value === 'checking') {
-    return duplicateScanRunning.value
-      ? duplicateScanProgressLabel.value
-      : '正在确认重复题检查结果'
-  }
-  if (importExecutionPhase.value === 'resolving') return '正在整理本批处理方案'
-  if (importExecutionPhase.value === 'overwriting') {
-    return `正在批量覆盖原题 ${importExecutionCompleted.value}/${importExecutionTotal.value}`
-  }
-  if (importExecutionPhase.value === 'creating') {
-    return `正在批量写入新题 ${importExecutionCompleted.value}/${importExecutionTotal.value}`
-  }
-  if (importExecutionPhase.value === 'refreshing') return '题目已写入，正在刷新题库统计'
-  if (importExecutionPhase.value === 'preserving') return '正在保存尚未处理的审查草稿'
-  if (importExecutionPhase.value === 'stopping') return '正在完成当前批次后停止'
-  return ''
-})
+const importExecutionLabel = computed(() => formatImportExecutionLabel(
+  importExecutionPhase.value,
+  importExecutionCompleted.value,
+  importExecutionTotal.value,
+  duplicateScanRunning.value,
+  duplicateScanProgressLabel.value,
+))
 const importCanCancel = computed(() => saving.value && [
   'checking',
   'resolving',
@@ -616,19 +626,24 @@ async function chooseNativeFile(kind: 'docx' | 'xlsx') {
     explainDesktopRequirement()
     return
   }
-  if (recoveryChecking.value || draftReadBlocked.value) return
+  if (recoveryChecking.value || draftReadBlocked.value || pickingFile.value || excelInspectionRunning.value) return
   const request = recognitionRequest
+  // 每次发起文件选择都递增代际号，并加选文件互斥锁防止同时弹出多个原生文件窗口
+  const pickSequence = ++filePickSequence
+  let inspectingExcel = false
+  pickingFile.value = true
   try {
     const path = kind === 'xlsx' ? await backend.pickXlsxFile() : await backend.pickDocxFile()
-    if (!path || !componentActive || request !== recognitionRequest || recoveryChecking.value) return
+    if (!path || !componentActive || request !== recognitionRequest || pickSequence !== filePickSequence || recoveryChecking.value) return
     const name = path.split(/[\\/]/).pop() ?? path
     if (!validateFile(name, 0, kind)) return
     excelSheetNames.value = []
     selectedExcelSheet.value = ''
     if (kind === 'xlsx') {
+      inspectingExcel = true
       excelInspectionRunning.value = true
       const inspected = await backend.inspectExcelWorkbook(path)
-      if (!componentActive || request !== recognitionRequest || recoveryChecking.value) return
+      if (!componentActive || request !== recognitionRequest || pickSequence !== filePickSequence || recoveryChecking.value) return
       excelSheetNames.value = inspected.sheetNames
       selectedExcelSheet.value = inspected.defaultSheetName
       selectedFile.value = { name: inspected.sourceFileName, size: inspected.sourceFileSize, path, kind }
@@ -636,10 +651,14 @@ async function chooseNativeFile(kind: 'docx' | 'xlsx') {
       selectedFile.value = { name, size: 0, path, kind }
     }
   } catch (reason) {
+    if (!componentActive || request !== recognitionRequest || pickSequence !== filePickSequence) return
     const explanation = explainImportError(reason, kind)
     ElMessage.error(`${explanation.title}。${explanation.action}`)
   } finally {
-    excelInspectionRunning.value = false
+    if (pickSequence === filePickSequence) {
+      pickingFile.value = false
+      if (inspectingExcel) excelInspectionRunning.value = false
+    }
   }
 }
 
@@ -649,19 +668,22 @@ async function downloadExcelTemplate() {
   try {
     const date = new Date().toISOString().slice(0, 10)
     const outputPath = await backend.pickXlsxSavePath(`TK试题题库_Excel导入模板_${date}.xlsx`)
-    if (!outputPath) return
+    if (!outputPath || !componentActive) return
     const saved = await backend.createExcelImportTemplate(outputPath)
+    if (!componentActive) return
     try {
       await ElMessageBox.confirm(
         `模板“${saved.outputFilename}”已保存。是否打开所在文件夹？`,
         'Excel 导入模板已生成',
         { confirmButtonText: '打开所在位置', cancelButtonText: '关闭', type: 'success' },
       )
+      if (!componentActive) return
       await backend.revealExportedFile(saved.outputPath)
     } catch {
       // 用户选择关闭提示，不影响已生成的模板。
     }
   } catch (reason) {
+    if (!componentActive) return
     ElMessage.error(errorMessage(reason, 'Excel 导入模板生成失败'))
   } finally {
     templateCreating.value = false
@@ -673,6 +695,7 @@ async function startRecognition() {
     explainDesktopRequirement()
     return
   }
+  if (recognitionTaskId.value || preparingReview.value) return
   if (!selectedFile.value || recoveryChecking.value || draftReadBlocked.value) return
   if (selectedFile.value.path) {
     if (selectedFile.value.kind === 'xlsx') {
@@ -690,7 +713,7 @@ async function startDesktopRecognition(path: string) {
   recognitionRequest += 1
   const request = recognitionRequest
   clearInterval(timer)
-  clearTimeout(prepareReviewTimer)
+  clearPrepareReviewTimer()
   step.value = 1
   progress.value = 6
   clearRecognitionError()
@@ -740,7 +763,9 @@ async function startDesktopRecognition(path: string) {
       return
     }
     parseLogs.value.push('文档读取完成，正在生成可人工审查的题目草稿')
+    preparingReview.value = true
     prepareReviewTimer = setTimeout(() => {
+      prepareReviewTimer = undefined
       try {
         prepareReview(result, request)
       } catch (reason) {
@@ -748,6 +773,8 @@ async function startDesktopRecognition(path: string) {
         step.value = 1
         draftReady.value = false
         showRecognitionError(reason, 'docx')
+      } finally {
+        if (request === recognitionRequest) preparingReview.value = false
       }
     }, 250)
   } catch (reason) {
@@ -762,97 +789,29 @@ async function startDesktopRecognition(path: string) {
 }
 
 function recognizeAnalysis(result: DocxAnalysis): ImportItem[] {
-  sourceRecognizedItemCount.value = 0
-  omittedItemCount.value = 0
-  const lines = buildWordAnalysisLines(
-    result,
-    pendingImageOccurrences.value,
-    pendingFormulaOccurrences.value,
-    pendingTableOccurrences.value,
-  )
-  if (!lines.length) return []
-
-  const questions = recognizeWordQuestions(lines, appStore.questionTypes)
-  sourceRecognizedItemCount.value = questions.length
-  omittedItemCount.value = Math.max(0, questions.length - MAX_WORD_IMPORT_ITEMS)
-  if (questions.length > MAX_WORD_IMPORT_ITEMS) {
-    const omitted = omittedItemCount.value
-    importLimitNotice.value = `这个文档识别到 ${questions.length} 个题目；为保证草稿可安全恢复，本次只载入前 ${MAX_WORD_IMPORT_ITEMS} 项，另有 ${omitted} 项未载入。请把原文档拆分后再次导入剩余内容。`
-  }
   const { subject, chapter, unit } = resolveTaxonomyDefault(
     appStore.subjects,
     route.query.subjectId,
     route.query.chapterId,
     route.query.unitId,
   )
-
-  return questions.slice(0, MAX_WORD_IMPORT_ITEMS).map((question, index) => {
-    const resourceRefs: QuestionResourceRef[] = []
-    const definition = appStore.questionTypes.find((item) => item.code === question.type)
-    const recognizedOptions = question.options.length
-      ? question.options
-      : (definition?.defaultOptions ?? []).map((value) => [{
-          paragraphIndex: -1,
-          text: value,
-          images: [],
-        }])
-    const optionIds = recognizedOptions.map(() => crypto.randomUUID())
-    const stem = buildWordImportRichContent(
-      question.stemLines,
-      pendingFormulaOccurrences.value,
-      resourceRefs,
-      'stem',
-    )
-    const options = recognizedOptions.map((optionLines, optionIndex) => (
-      buildWordImportRichContent(
-        optionLines,
-        pendingFormulaOccurrences.value,
-        resourceRefs,
-        'option',
-        optionIds[optionIndex],
-      )
-    ))
-    const answer = buildWordImportRichContent(
-      question.answerLines,
-      pendingFormulaOccurrences.value,
-      resourceRefs,
-      'answer',
-    )
-    const explanation = buildWordImportRichContent(
-      question.explanationLines,
-      pendingFormulaOccurrences.value,
-      resourceRefs,
-      'explanation',
-    )
-    const stemText = stem.plainText
-    const answerText = answer.plainText
-
-    const hasRequiredContent = Boolean(stemText && answerText && subject && chapter)
-    return {
-      id: crypto.randomUUID(),
-      ordinal: index + 1,
-      selected: true,
-      type: question.type,
-      stem,
-      options,
-      optionIds,
-      answer,
-      explanation,
-      subjectId: subject?.id ?? '',
-      chapterId: chapter?.id ?? '', unitId: unit?.id,
-      tagIds: [],
-      resourceRefs,
-      status: hasRequiredContent ? 'ok' : 'error',
-      diagnostic: hasRequiredContent
-        ? undefined
-        : answerText
-          ? '自动识别结果缺少题干或分类，请人工补充；这道题暂时不会写入题库。'
-          : '题目已识别，但源文档没有提供答案；请人工补充答案后再写入题库。',
-      detectedUnknownTypeName: question.unknownTypeName,
-      suggestedBehavior: question.suggestedBehavior,
-      ...emptyDuplicateState(),
-    }
+  const built = buildWordAnalysisImportItems({
+    result,
+    images: pendingImageOccurrences.value,
+    formulas: pendingFormulaOccurrences.value,
+    tables: pendingTableOccurrences.value,
+    questionTypes: appStore.questionTypes,
+    defaultSubjectId: subject?.id ?? '',
+    defaultChapterId: chapter?.id ?? '',
+    defaultUnitId: unit?.id,
   })
+  sourceRecognizedItemCount.value = built.sourceRecognizedItemCount
+  omittedItemCount.value = built.omittedItemCount
+  if (built.importLimitNotice) {
+    importLimitNotice.value = [importLimitNotice.value, built.importLimitNotice].filter(Boolean).join(' ')
+  }
+  if (built.warningLogs.length) parseLogs.value.push(...built.warningLogs)
+  return built.items
 }
 
 function prepareReview(analysisResult: DocxAnalysis, request = recognitionRequest) {
@@ -862,7 +821,7 @@ function prepareReview(analysisResult: DocxAnalysis, request = recognitionReques
   importLimitNotice.value = ''
   sourceRecognizedItemCount.value = 0
   omittedItemCount.value = 0
-  duplicateActionRules.clear()
+  clearDuplicateActionRules()
   const { subject, chapter, unit } = resolveTaxonomyDefault(
     appStore.subjects,
     route.query.subjectId,
@@ -887,7 +846,7 @@ function prepareReview(analysisResult: DocxAnalysis, request = recognitionReques
   step.value = 2
   draftReady.value = true
   draftDirty.value = true
-  lastSavedReviewSnapshot = null
+  clearLastSavedSnapshot()
   preparePostRecognitionDialogs()
 }
 
@@ -898,45 +857,19 @@ function prepareExcelReview(excel: ExcelImportAnalysis, request = recognitionReq
   sourceRecognizedItemCount.value = excel.sourceItemCount
   omittedItemCount.value = excel.omittedItemCount
   importLimitNotice.value = excel.warnings.join(' ')
-  duplicateActionRules.clear()
+  clearDuplicateActionRules()
   const { subject, chapter, unit } = resolveTaxonomyDefault(
     appStore.subjects,
     route.query.subjectId,
     route.query.chapterId,
     route.query.unitId,
   )
-  const defaults = { subjectId: subject?.id ?? '', chapterId: chapter?.id ?? '', unitId: unit?.id }
-  items.value = excel.rows.map((row, index) => {
-    const normalized = normalizeExcelImportRow(
-      row,
-      appStore.questionTypes,
-      appStore.subjects,
-      appStore.tags,
-      defaults,
-    )
-    return {
-      id: crypto.randomUUID(),
-      ordinal: index + 1,
-      sourceRowNumber: row.rowNumber,
-      selected: true,
-      type: normalized.type,
-      stem: rich(normalized.stem),
-      options: normalized.options.map(rich),
-      optionIds: normalized.options.map(() => crypto.randomUUID()),
-      answer: rich(normalized.answer),
-      explanation: rich(normalized.explanation),
-      subjectId: normalized.subjectId,
-      chapterId: normalized.chapterId,
-      unitId: normalized.unitId,
-      unresolvedUnitName: normalized.unknownUnitName,
-      tagIds: normalized.tagIds,
-      pendingTagNames: normalized.unknownTagNames,
-      resourceRefs: [],
-      status: 'error',
-      detectedUnknownTypeName: normalized.detectedUnknownTypeName,
-      suggestedBehavior: normalized.suggestedBehavior,
-      ...emptyDuplicateState(),
-    }
+  items.value = buildExcelImportItems({
+    excel,
+    questionTypes: appStore.questionTypes,
+    subjects: appStore.subjects,
+    tags: appStore.tags,
+    defaults: { subjectId: subject?.id ?? '', chapterId: chapter?.id ?? '', unitId: unit?.id },
   })
   sessionTotalCount.value = items.value.length
   result.value = { success: 0, failed: 0, skipped: 0 }
@@ -947,41 +880,15 @@ function prepareExcelReview(excel: ExcelImportAnalysis, request = recognitionReq
   step.value = 2
   draftReady.value = true
   draftDirty.value = true
-  lastSavedReviewSnapshot = null
+  clearLastSavedSnapshot()
   preparePostRecognitionDialogs()
 }
 
 function preparePostRecognitionDialogs() {
-  const unknownGroups = new Map<string, ImportItem[]>()
-  for (const item of items.value) {
-    if (!item.detectedUnknownTypeName) continue
-    const group = unknownGroups.get(item.detectedUnknownTypeName) ?? []
-    group.push(item)
-    unknownGroups.set(item.detectedUnknownTypeName, group)
-  }
-  unknownTypeDecisions.value = [...unknownGroups.entries()].map(([name, group]) => {
-    const behavior = group[0]?.suggestedBehavior ?? 'open_response'
-    const mapped = typeOptions.value.find((definition) => definition.behavior === behavior)
-      ?? typeOptions.value[0]
-    return {
-      name,
-      count: group.length,
-      action: 'create',
-      behavior,
-      defaultOptionsText: /判断|是非|正误/u.test(name) ? '正确\n错误' : '',
-      mapTo: mapped?.code ?? 'short_answer',
-    }
-  })
-  const unknownTags = new Map<string, { name: string, count: number }>()
-  for (const item of items.value) {
-    for (const name of item.pendingTagNames ?? []) {
-      const normalized = name.normalize('NFKC').trim().toLocaleLowerCase('zh-CN')
-      const current = unknownTags.get(normalized)
-      if (current) current.count += 1
-      else unknownTags.set(normalized, { name, count: 1 })
-    }
-  }
-  unknownTagDecisions.value = [...unknownTags.values()].map((entry) => ({ ...entry, create: true }))
+  const decisions = buildPostRecognitionDecisions(items.value, typeOptions.value, appStore.tags)
+  unknownTypeDecisions.value = decisions.unknownTypeDecisions
+  legacyTagChoices.value = decisions.legacyTagChoices
+  unknownTagDecisions.value = decisions.unknownTagDecisions
   if (unknownTypeDecisions.value.length) {
     unknownTypeDialogOpen.value = true
     return
@@ -990,7 +897,7 @@ function preparePostRecognitionDialogs() {
 }
 
 function continuePostRecognitionSetup() {
-  if (unknownTagDecisions.value.length) {
+  if (legacyTagChoices.value.length || unknownTagDecisions.value.length) {
     unknownTagDialogOpen.value = true
     return
   }
@@ -1006,7 +913,7 @@ async function startExcelRecognition(path: string) {
   recognitionRequest += 1
   const request = recognitionRequest
   clearInterval(timer)
-  clearTimeout(prepareReviewTimer)
+  clearPrepareReviewTimer()
   step.value = 1
   progress.value = 6
   clearRecognitionError()
@@ -1033,7 +940,9 @@ async function startExcelRecognition(path: string) {
     parseLogs.value.push(`识别到 ${started.analysis.sourceItemCount} 行题目数据`)
     for (const warning of started.analysis.warnings) parseLogs.value.push(`提示：${warning}`)
     parseLogs.value.push('Excel 读取完成，正在生成可人工审查的题目草稿')
+    preparingReview.value = true
     prepareReviewTimer = setTimeout(() => {
+      prepareReviewTimer = undefined
       try {
         prepareExcelReview(started.analysis, request)
       } catch (reason) {
@@ -1041,6 +950,8 @@ async function startExcelRecognition(path: string) {
         step.value = 1
         draftReady.value = false
         showRecognitionError(reason, 'xlsx')
+      } finally {
+        if (request === recognitionRequest) preparingReview.value = false
       }
     }, 180)
   } catch (reason) {
@@ -1057,84 +968,13 @@ async function startExcelRecognition(path: string) {
 const sourceKind = computed(() => selectedFile.value?.kind ?? 'docx')
 const sourceFormatLabel = computed(() => sourceKind.value === 'xlsx' ? 'Excel' : 'Word')
 
-function startReviewDuplicateScan() {
-  const eligibleItems = items.value.filter((item) => !itemValidationMessage(item))
-  const scan = scanDuplicates(eligibleItems)
-  initialDuplicateScan = scan
-  void scan.finally(() => {
-    if (initialDuplicateScan === scan) initialDuplicateScan = null
-  })
-}
-
-function itemValidationMessage(item: ImportItem) {
-  const needsOptions = isChoiceQuestionType(item.type, appStore.questionTypes)
-  if (!item.type || !item.stem.plainText.trim()) return '题型和题干均为必填项。'
-  if (!item.answer.plainText.trim()) return '题目已识别，但源文档没有提供答案；请人工补充答案后再写入题库。'
-  if (!item.subjectId || !item.chapterId) return '请为题目选择学科和章节。'
-  if (item.unresolvedUnitName) return `单元“${item.unresolvedUnitName}”不在当前章节下，请重新选择单元或清除单元限制。`
-  const chapter = appStore.subjects.find((subject) => subject.id === item.subjectId)?.chapters.find((entry) => entry.id === item.chapterId)
-  if (item.unitId && !chapter?.units?.some((unit) => unit.id === item.unitId)) return '所选单元不存在或不属于当前章节。'
-  if (needsOptions && (item.options.length < 2 || item.options.some((option) => !option.plainText.trim()))) {
-    return '选择题至少需要两个非空选项。'
-  }
-  return null
-}
-
-function refreshItemStatus(item: ImportItem) {
-  const validationError = itemValidationMessage(item)
-  if (validationError) {
-    item.status = 'error'
-    item.diagnostic = validationError
-    return false
-  }
-  if (item.duplicateChecking) {
-    item.status = 'warning'
-    item.diagnostic = '正在与本地题库进行重复内容检查…'
-    return false
-  }
-  if (item.duplicateCheckError) {
-    item.status = 'warning'
-    item.diagnostic = item.duplicateCheckError
-    return false
-  }
-  if (item.duplicateNeedsCheck) {
-    item.status = 'warning'
-    item.diagnostic = '内容已准备好，正在等待重复题检查。'
-    return false
-  }
-  if (item.duplicateKind !== 'none' && !item.duplicateAction) {
-    item.status = 'warning'
-    item.diagnostic = `检测到${item.duplicateKind === 'exact' ? '完全重复' : '疑似重复'}题目，请先选择处理方式。`
-    return false
-  }
-  item.status = 'ok'
-  item.diagnostic = undefined
-  return true
-}
-
-function validateItem(item: ImportItem) {
-  return refreshItemStatus(item)
-}
-
-function ensureOptionIds(item: ImportItem) {
-  while (item.optionIds.length < item.options.length) item.optionIds.push(crypto.randomUUID())
-  if (item.optionIds.length > item.options.length) item.optionIds.splice(item.options.length)
-}
-
-function activeResourceRefs(item: ImportItem) {
-  ensureOptionIds(item)
-  return activeQuestionResourceRefs(item.resourceRefs, {
-    stem: item.stem,
-    options: item.options.map((content, index) => ({
-      id: item.optionIds[index]!,
-      content,
-    })),
-    answer: item.answer,
-    explanation: item.explanation,
-  })
+function confirmSourceFields(item: ImportItem) {
+  item.fieldColumnReview = undefined
+  markDuplicateCheckNeeded(item)
 }
 
 async function confirmUnknownTypes() {
+  if (resolvingUnknownTypes.value) return
   if (unknownTypeDecisions.value.some((decision) => decision.action === 'map' && !decision.mapTo)) {
     ElMessage.warning('请为所有映射项选择一个现有题型')
     return
@@ -1148,14 +988,15 @@ async function confirmUnknownTypes() {
       ?? [...new Set(decision.defaultOptionsText.split(/[\n,，、]+/u).map((value) => value.trim()).filter(Boolean))]
     const groupNeedsOptions = items.value.some((item) => (
       item.detectedUnknownTypeName === decision.name
-      && (item.options.length < 2 || item.options.some((option) => !option.plainText.trim()))
+      && !item.options.some((option) => hasMeaningfulRichContent(option))
     ))
-    if (matchesChoiceBehavior(behavior) && groupNeedsOptions && defaults.length < 2) {
+    if (decision.action === 'create' && matchesChoiceBehavior(behavior) && groupNeedsOptions && defaults.length < 2) {
       ElMessage.warning(`题型“${decision.name}”使用选择结构，请填写至少两个默认选项，供未带选项的题目使用。`)
       return
     }
   }
   resolvingUnknownTypes.value = true
+  const resolvedNames = new Set<string>()
   try {
     for (const decision of unknownTypeDecisions.value) {
       const requestedDefaults = [...new Set(
@@ -1175,28 +1016,105 @@ async function confirmUnknownTypes() {
       for (const item of items.value) {
         if (item.detectedUnknownTypeName !== decision.name) continue
         item.type = definition.code
-        if (matchesChoiceBehavior(definition.behavior)
-          && (item.options.length < 2 || item.options.some((option) => !option.plainText.trim()))) {
-          item.options = definition.defaultOptions.map((option) => rich(option))
-          item.optionIds = definition.defaultOptions.map(() => crypto.randomUUID())
+        if (!matchesChoiceBehavior(definition.behavior)) {
+          item.options = []
+          item.optionIds = []
+          item.resourceRefs = item.resourceRefs.filter(ref => ref.contentSlot !== 'option')
+          if (selectedFile.value?.kind === 'xlsx' && !item.excelAnswerColumnReviewRequired) item.answerReviewRequired = false
+        } else if (selectedFile.value?.kind === 'xlsx') {
+          const fields = excelChoiceFields(item.options.map(option => option.plainText), item.answer.plainText, definition.code, definition.defaultOptions, definition.behavior === 'single_choice')
+          item.options = fields.options.map(excelOptionContent)
+          item.optionIds = fields.options.map(() => crypto.randomUUID())
+          item.answer = rich(fields.answer)
+        } else if (!item.options.some((option) => hasMeaningfulRichContent(option))) {
+          if (definition.defaultOptions.length > 0) {
+            item.options = definition.defaultOptions.map((option) => rich(option))
+            item.optionIds = definition.defaultOptions.map(() => crypto.randomUUID())
+          } else if (item.options.length < 2) {
+            item.options = [rich(''), rich('')]
+            item.optionIds = [crypto.randomUUID(), crypto.randomUUID()]
+          }
+          item.resourceRefs = item.resourceRefs.filter(ref => ref.contentSlot !== 'option')
         }
         item.detectedUnknownTypeName = null
         item.suggestedBehavior = null
         refreshItemStatus(item)
       }
+      resolvedNames.add(decision.name)
     }
     unknownTypeDialogOpen.value = false
+    unknownTypeDecisions.value = []
     draftDirty.value = true
     continuePostRecognitionSetup()
     ElMessage.success('来源文件中的新题型已经确认')
   } catch (reason) {
+    // 剔除中途抛错前已成功创建/映射的题型，避免重试时重复创建触发重名错误
+    if (resolvedNames.size > 0) {
+      unknownTypeDecisions.value = unknownTypeDecisions.value.filter(
+        (decision) => !resolvedNames.has(decision.name),
+      )
+      draftDirty.value = true
+    }
     ElMessage.error(errorMessage(reason, '新题型处理失败'))
   } finally {
     resolvingUnknownTypes.value = false
   }
 }
 
+function chosenLegacyTagNames(choice: LegacyTagChoice) {
+  return resolveChosenLegacyTagNames(choice, appStore.tags)
+}
+
+async function replaceExcelTags(item: ImportItem) {
+  const split = (value: string) => value.split(/\r?\n/u).map(name => name.trim()).filter(Boolean)
+  try {
+    const { value } = await ElMessageBox.prompt('每行填写一个标签，已有标签会自动匹配。', '填写替代标签', {
+      inputType: 'textarea',
+      inputValidator: (value: string) => {
+        const names = split(value || '')
+        return (names.length > 0 && !names.some(tagNameTooLong)) || '请填写标签，每个标签最多 50 字。'
+      },
+    })
+    if (!item.tagColumnReview || !items.value.some(row => row.id === item.id)) return
+    confirmTagColumns(item, { label:'手工填写', raw:value, names:split(value), legacyExport:false })
+  } catch (reason) {
+    if (reason !== 'cancel' && reason !== 'close') ElMessage.error(errorMessage(reason, '替代标签未能保存。'))
+  }
+}
+
+function confirmTagColumns(item: ImportItem, source?: ExcelTagSource) {
+  if (source) {
+    const grouped = source.legacyExport ? legacyTagGroups(source.raw, appStore.tags) : source.names
+    if (grouped.some(tagNameTooLong)) { ElMessage.warning('标签名称最多 50 字，请填写替代标签。'); return }
+    const resolved = resolveExcelTags(grouped, appStore.tags)
+    item.tagIds = resolved.tagIds
+    item.pendingTagNames = resolved.unknownTagNames
+    item.legacyTagText = source.legacyExport && grouped.some(name => name.includes('、')) ? source.raw : undefined
+  }
+  item.tagColumnReview = undefined
+  item.tagSources = undefined
+  validateItem(item)
+  if (item.pendingTagNames?.length || item.legacyTagText) preparePostRecognitionDialogs()
+}
+
 async function confirmUnknownTags() {
+  if (legacyTagChoices.value.length) {
+    const decisions = new Map(legacyTagChoices.value.map(choice => [choice.name, chosenLegacyTagNames(choice)]))
+    for (const item of items.value) {
+      if (!item.legacyTagText) continue
+      const names = decisions.get(item.legacyTagText)
+      if (!names) continue
+      const resolved = resolveExcelTags(names, appStore.tags)
+      item.tagIds = resolved.tagIds
+      item.pendingTagNames = resolved.unknownTagNames
+      item.legacyTagText = undefined
+      refreshItemStatus(item)
+    }
+    draftDirty.value = true
+    unknownTagDialogOpen.value = false
+    preparePostRecognitionDialogs()
+    return
+  }
   creatingUnknownTags.value = true
   try {
     const selectedKeys = new Set(
@@ -1236,890 +1154,33 @@ async function confirmUnknownTags() {
   }
 }
 
-function itemDraft(item: ImportItem): QuestionDraft {
-  ensureOptionIds(item)
-  return {
-    id: item.id,
-    type: item.type,
-    stem: clonePlain(item.stem),
-    options: isChoiceQuestionType(item.type, appStore.questionTypes)
-      ? item.options.map((content, position) => ({ id: item.optionIds[position]!, position, content: clonePlain(content) }))
-      : [],
-    answer: clonePlain(item.answer),
-    explanation: clonePlain(item.explanation),
-    subjectId: item.subjectId,
-    chapterId: item.chapterId,
-    unitId: item.unitId,
-    tagIds: [...item.tagIds],
-    resourceRefs: clonePlain(activeResourceRefs(item)),
-  }
-}
-
-function toWordImportDraftItem(item: ImportItem): WordImportDraftItem {
-  const candidate = item.duplicateKind === 'none' || !item.duplicateCandidate
-    ? null
-    : clonePlain(item.duplicateCandidate)
-  const duplicateKind = candidate ? item.duplicateKind : 'none'
-  return {
-    id: item.id,
-    ordinal: item.ordinal,
-    selected: item.selected,
-    payload: itemDraft(item),
-    unresolvedUnitName: item.unresolvedUnitName,
-    status: item.status,
-    diagnostic: item.diagnostic ?? null,
-    duplicateKind,
-    candidate,
-    action: candidate ? item.duplicateAction ?? null : null,
-    needsCheck: item.duplicateNeedsCheck || item.duplicateChecking || Boolean(item.duplicateCheckError),
-    checkError: item.duplicateCheckError ?? null,
-  }
-}
-
-function fromWordImportDraftItem(entry: WordImportDraftItem): ImportItem {
-  const candidate = entry.duplicateKind === 'none' || !entry.candidate
-    ? null
-    : clonePlain(entry.candidate)
-  return {
-    id: entry.id,
-    ordinal: entry.ordinal,
-    selected: entry.selected,
-    type: entry.payload.type,
-    stem: clonePlain(entry.payload.stem),
-    options: [...entry.payload.options]
-      .sort((left, right) => left.position - right.position)
-      .map((option) => clonePlain(option.content)),
-    optionIds: [...entry.payload.options]
-      .sort((left, right) => left.position - right.position)
-      .map((option) => option.id),
-    answer: clonePlain(entry.payload.answer),
-    explanation: clonePlain(entry.payload.explanation),
-    subjectId: entry.payload.subjectId,
-    chapterId: entry.payload.chapterId,
-    unitId: entry.payload.unitId,
-    unresolvedUnitName: entry.unresolvedUnitName,
-    tagIds: [...entry.payload.tagIds],
-    resourceRefs: clonePlain(entry.payload.resourceRefs ?? []),
-    status: entry.status,
-    diagnostic: entry.diagnostic ?? undefined,
-    duplicateKind: candidate ? entry.duplicateKind : 'none',
-    duplicateCandidate: candidate,
-    duplicateAction: candidate ? entry.action ?? undefined : undefined,
-    duplicateChecking: false,
-    // A recovered candidate may have changed or been recycled while the app
-    // was closed, so every recovered item is checked again before import.
-    duplicateNeedsCheck: true,
-    duplicateCheckError: undefined,
-  }
-}
-
-function buildWordImportDraftPayload(): WordImportDraftPayload {
-  if (!selectedFile.value) throw new Error('没有可保存的批量导入来源文件。')
-  if (items.value.length > MAX_WORD_IMPORT_ITEMS
-    || items.value.some((item) => !Number.isInteger(item.ordinal) || item.ordinal < 1 || item.ordinal > MAX_WORD_IMPORT_ITEMS)) {
-    throw new Error(`单次批量导入草稿最多保存 ${MAX_WORD_IMPORT_ITEMS} 道题，请拆分来源文件后重试。`)
-  }
-  const activeId = items.value.some((item) => item.id === activeItemId.value)
-    ? activeItemId.value
-    : items.value[0]?.id ?? null
-  return {
-    schemaVersion: 1,
-    sourceFileName: selectedFile.value.name.normalize('NFC').trim(),
-    sourceFileSize: Math.max(0, Math.trunc(selectedFile.value.size)),
-    parserVersion: parserVersion.value,
-    importSessionId: importSessionId.value,
-    sourceItemCount: Math.max(
-      sourceRecognizedItemCount.value,
-      items.value.length + omittedItemCount.value,
-    ),
-    omittedItemCount: omittedItemCount.value,
-    activeItemId: activeId,
-    items: items.value.map(toWordImportDraftItem),
-  }
-}
-
-function reviewSnapshot() {
-  return JSON.stringify({
-    sourceFile: selectedFile.value
-      ? { name: selectedFile.value.name, size: selectedFile.value.size }
-      : null,
-    sourceRecognizedItemCount: sourceRecognizedItemCount.value,
-    omittedItemCount: omittedItemCount.value,
-    activeItemId: activeItemId.value,
-    items: items.value.map((item) => ({
-      id: item.id,
-      ordinal: item.ordinal,
-      selected: item.selected,
-      type: item.type,
-      stem: item.stem,
-      options: item.options,
-      optionIds: item.optionIds,
-      answer: item.answer,
-      explanation: item.explanation,
-      subjectId: item.subjectId,
-      chapterId: item.chapterId,
-      unitId: item.unitId,
-      unresolvedUnitName: item.unresolvedUnitName,
-      tagIds: item.tagIds,
-      resourceRefs: item.resourceRefs,
-      status: item.status,
-      diagnostic: item.diagnostic ?? null,
-      duplicateKind: item.duplicateKind,
-      duplicateCandidate: item.duplicateCandidate,
-      duplicateAction: item.duplicateAction ?? null,
-      duplicateChecking: item.duplicateChecking,
-      duplicateNeedsCheck: item.duplicateNeedsCheck,
-      duplicateCheckError: item.duplicateCheckError ?? null,
-    })),
-  })
-}
-
-function updatePendingDraftCount(delta: number) {
-  appStore.pendingDraftCount = Math.max(0, appStore.pendingDraftCount + delta)
-}
-
-async function autosaveWordImportDraft(showFailure = true, force = false) {
-  if (draftDeleteTask) return false
-  if (!draftReady.value || step.value !== 2 || !selectedFile.value) return true
-  if (saving.value && !force) return false
-  try {
-    if (!draftSaveTask) {
-      if (!draftDirty.value && !force) return true
-      draftAutosaving.value = true
-      // Keep the actual write pending even if a caller times out. Starting a
-      // second write (or deleting the draft) before it settles can restore stale data.
-      draftSaveTask = (async () => {
-        do {
-          const snapshot = reviewSnapshot()
-          if (!force && snapshot === lastSavedReviewSnapshot) {
-            draftDirty.value = false
-            return
-          }
-          const saved = await backend.saveWordImportDraft(buildWordImportDraftPayload())
-          if (!hasPersistedDraft.value) updatePendingDraftCount(1)
-          hasPersistedDraft.value = true
-          lastDraftAutosavedAt.value = saved.autosavedAt
-          lastSavedReviewSnapshot = snapshot
-          draftDirty.value = snapshot !== reviewSnapshot()
-          force = false
-        } while (draftDirty.value)
-      })().catch(reason => {
-        draftDirty.value = true
-        throw reason
-      }).finally(() => {
-        draftSaveTask = null
-        draftAutosaving.value = false
-      })
-    }
-    await withTimeout(
-      draftSaveTask,
-      IMPORT_DRAFT_TIMEOUT_MS,
-      '批量导入草稿保存超时，仍在等待本地写入。请留在本页，完成后再离开。',
-    )
-    return !draftDirty.value
-  } catch (reason) {
-    if (showFailure) {
-      ElMessage.error(errorMessage(reason, '批量导入草稿保存失败，请检查本地数据库。'))
-    }
-    return false
-  }
-}
-
-async function saveDraftManually() {
-  if (!reviewPersistenceAvailable.value) {
-    explainDesktopRequirement()
-    return
-  }
-  if (await autosaveWordImportDraft(true, true)) {
-    ElMessage.success(!desktopAvailable && isDocumentEntryReview.value
-      ? '审查草稿已保存到当前浏览器演示数据。'
-      : '批量导入审查草稿已保存到本地数据库。')
-  }
-}
-
-async function deletePersistedWordImportDraft() {
-  if (draftSaveTask) await withTimeout(draftSaveTask, IMPORT_DRAFT_TIMEOUT_MS, '草稿仍在写入，暂时不能删除。')
-  if (!draftDeleteTask) {
-    draftAutosaving.value = true
-    draftDeleteTask = backend.deleteWordImportDraft().then(() => {
-      if (hasPersistedDraft.value) updatePendingDraftCount(-1)
-      hasPersistedDraft.value = false
-      lastDraftAutosavedAt.value = null
-      lastSavedReviewSnapshot = null
-    }).finally(() => {
-      draftDeleteTask = null
-      draftAutosaving.value = false
-    })
-  }
-  await withTimeout(
-    draftDeleteTask,
-    IMPORT_DRAFT_TIMEOUT_MS,
-    '批量导入草稿清理超时，请稍后重试。',
-  )
-  importSessionId.value = null
-  pendingImageOccurrences.value = []
-  pendingFormulaOccurrences.value = []
-  pendingTableOccurrences.value = []
-  parserVersion.value = CURRENT_WORD_IMPORT_PARSER_VERSION
-}
-
-function restoreWordImportDraft(saved: WordImportDraftRecord) {
-  invalidateDuplicateScans()
-  draftReady.value = false
-  sourceRecognizedItemCount.value = saved.payload.sourceItemCount ?? saved.payload.items.length
-  omittedItemCount.value = saved.payload.omittedItemCount ?? 0
-  importLimitNotice.value = omittedItemCount.value > 0
-    ? `原文档共识别到 ${sourceRecognizedItemCount.value} 个题目；此前受单次 ${MAX_WORD_IMPORT_ITEMS} 项安全上限影响，有 ${omittedItemCount.value} 项未载入。请拆分原文档后再次导入剩余内容。`
-    : ''
-  selectedFile.value = {
-    name: saved.payload.sourceFileName,
-    size: saved.payload.sourceFileSize,
-    kind: saved.payload.sourceFileName.toLocaleLowerCase('zh-CN').endsWith('.xlsx') ? 'xlsx' : 'docx',
-  }
-  importSessionId.value = saved.payload.importSessionId ?? null
-  parserVersion.value = saved.payload.parserVersion
-  pendingImageOccurrences.value = []
-  pendingFormulaOccurrences.value = []
-  pendingTableOccurrences.value = []
-  analysis.value = null
-  clearRecognitionError()
-  progress.value = 100
-  parseLogs.value = []
-  duplicateActionRules.clear()
-  items.value = saved.payload.items.map(fromWordImportDraftItem)
-  sessionTotalCount.value = Math.max(
-    items.value.length,
-    (saved.payload.sourceItemCount ?? items.value.length) - (saved.payload.omittedItemCount ?? 0),
-  )
-  result.value = { success: 0, failed: 0, skipped: 0 }
-  failedImportItemIds.clear()
-  initializeBatchClassification()
-  activeItemId.value = items.value.some((item) => item.id === saved.payload.activeItemId)
-    ? saved.payload.activeItemId ?? null
-    : items.value[0]?.id ?? null
-  items.value.forEach(refreshItemStatus)
-  step.value = 2
-  draftReady.value = true
-  draftDirty.value = true
-  lastSavedReviewSnapshot = null
-
-  const eligibleItems = items.value.filter((item) => !itemValidationMessage(item))
-  const scan = scanDuplicates(eligibleItems)
-  initialDuplicateScan = scan
-  void scan.finally(() => {
-    if (initialDuplicateScan === scan) initialDuplicateScan = null
-  })
-}
-
-async function offerWordImportDraftRecovery() {
-  draftRecoveryRequest += 1
-  const request = draftRecoveryRequest
-  recoveryChecking.value = true
-  draftReadBlocked.value = false
-  draftReadError.value = ''
-  try {
-    const saved = await backend.getWordImportDraft()
-    if (!componentActive || request !== draftRecoveryRequest || !saved) return
-
-    hasPersistedDraft.value = true
-    lastDraftAutosavedAt.value = saved.autosavedAt
-    const documentEntryDraft = isDocumentEntryReviewDraft(
-      saved.payload.sourceFileName,
-      DOCUMENT_ENTRY_SOURCE_FILE_NAME,
-    )
-    const excelDraft = saved.payload.sourceFileName.toLocaleLowerCase('zh-CN').endsWith('.xlsx')
-    const expectedParserVersion = excelDraft
-      ? CURRENT_EXCEL_IMPORT_PARSER_VERSION
-      : expectedWordImportReviewParserVersion(
-          documentEntryDraft,
-          CURRENT_WORD_IMPORT_PARSER_VERSION,
-          DOCUMENT_ENTRY_PARSER_VERSION,
-        )
-    if (
-      isDocumentEntryReview.value
-      && documentEntryDraft
-      && saved.payload.parserVersion === expectedParserVersion
-    ) {
-      restoreWordImportDraft(saved)
-      return
-    }
-    if (saved.payload.parserVersion !== expectedParserVersion) {
-      try {
-        await ElMessageBox.confirm(
-          documentEntryDraft
-            ? '发现由旧版文档识别规则生成的录入草稿。当前版本已改进题型自动判断；建议返回文档编辑页重新识别。若你已手工校对，也可以继续恢复旧草稿。'
-            : `发现“${saved.payload.sourceFileName}”由旧版识别器生成的导入草稿。建议删除旧草稿后重新选择原文件；若你已手工校对，也可以继续恢复。`,
-          documentEntryDraft ? '旧版文档录入草稿' : '旧版批量导入草稿',
-          {
-            type: 'warning',
-            confirmButtonText: documentEntryDraft ? '删除旧草稿' : '删除并重新选择',
-            cancelButtonText: '仍恢复旧草稿',
-            showClose: false,
-            closeOnClickModal: false,
-            closeOnPressEscape: false,
-            closeOnHashChange: false,
-          },
-        )
-      } catch {
-        if (componentActive && request === draftRecoveryRequest) restoreWordImportDraft(saved)
-        return
-      }
-      if (!componentActive || request !== draftRecoveryRequest) return
-      try {
-        await deletePersistedWordImportDraft()
-        ElMessage.success(documentEntryDraft
-          ? '旧版草稿已删除，请返回文档式批量录入重新识别。'
-          : '旧版草稿已删除，请重新选择原文件。')
-        return
-      } catch (reason) {
-        if (!componentActive || request !== draftRecoveryRequest) return
-        ElMessage.error(errorMessage(reason, '旧版草稿删除失败。为避免覆盖数据，已恢复这份草稿。'))
-        restoreWordImportDraft(saved)
-        return
-      }
-    }
-    try {
-      await ElMessageBox.confirm(
-        documentEntryDraft
-          ? `发现文档式批量录入的未完成审查草稿，共 ${saved.payload.items.length} 道待审查题目。是否恢复？`
-          : `发现“${saved.payload.sourceFileName}”的未完成导入草稿，共 ${saved.payload.items.length} 道待审查题目。是否恢复？`,
-        documentEntryDraft ? '恢复文档式批量录入草稿' : '恢复批量导入草稿',
-        {
-          type: 'info',
-          confirmButtonText: '恢复草稿',
-          cancelButtonText: '删除草稿',
-          showClose: false,
-          closeOnClickModal: false,
-          closeOnPressEscape: false,
-          closeOnHashChange: false,
-        },
-      )
-    } catch (action) {
-      if (!componentActive || request !== draftRecoveryRequest) return
-      if (action !== 'cancel') {
-        restoreWordImportDraft(saved)
-        return
-      }
-      try {
-        await deletePersistedWordImportDraft()
-        return
-      } catch (reason) {
-        if (!componentActive || request !== draftRecoveryRequest) return
-        ElMessage.error(errorMessage(reason, '草稿删除失败。为避免覆盖数据，已改为恢复这份草稿。'))
-      }
-    }
-    if (!componentActive || request !== draftRecoveryRequest) return
-    restoreWordImportDraft(saved)
-  } catch (reason) {
-    if (componentActive && request === draftRecoveryRequest) {
-      draftReadBlocked.value = true
-      draftReadError.value = errorMessage(reason, '无法读取现有批量导入草稿。')
-      ElMessage.error('现有批量导入草稿无法读取；为避免覆盖，已暂停新的导入。')
-    }
-  } finally {
-    if (componentActive && request === draftRecoveryRequest) recoveryChecking.value = false
-  }
-}
-
-async function retryWordImportDraftRecovery() {
-  if (recoveryChecking.value) return
-  await offerWordImportDraftRecovery()
-}
-
-async function discardUnreadableWordImportDraft() {
-  if (recoveryChecking.value) return
-  try {
-    await ElMessageBox.confirm(
-      '现有批量导入草稿无法读取。删除后无法恢复；只有确认不再需要旧草稿时才继续。',
-      '删除无法读取的草稿',
-      {
-        type: 'error',
-        confirmButtonText: '确认永久删除',
-        cancelButtonText: '保留并返回',
-        showClose: false,
-        closeOnClickModal: false,
-        closeOnPressEscape: false,
-      },
-    )
-  } catch {
-    return
-  }
-
-  recoveryChecking.value = true
-  try {
-    await backend.deleteWordImportDraft()
-    await appStore.initialize()
-    await offerWordImportDraftRecovery()
-  } catch (reason) {
-    draftReadBlocked.value = true
-    draftReadError.value = errorMessage(reason, '无法删除旧草稿。')
-    ElMessage.error(draftReadError.value)
-  } finally {
-    if (componentActive) recoveryChecking.value = false
-  }
-}
-
-function warnBeforeBrowserClose(event: BeforeUnloadEvent) {
-  if (!draftDirty.value && !saving.value && !draftAutosaving.value && !recognitionTaskId.value) return
-  event.preventDefault()
-  event.returnValue = ''
-}
-
-async function registerCloseProtection() {
-  window.addEventListener('beforeunload', warnBeforeBrowserClose)
-  unlistenCloseRequested = registerCloseGuard(async () => {
-    if (recognitionTaskId.value) {
-      ElMessage.info('文件仍在识别或保存，请等待完成，或先取消识别。')
-      return false
-    }
-    if (!draftDirty.value && !saving.value && !draftAutosaving.value) return true
-    if (saving.value || draftDeleteTask) {
-      ElMessage.warning('正在保存导入内容，请等待完成后再关闭软件。')
-      return false
-    }
-    if (draftSaveTask) return await autosaveWordImportDraft()
-    if (closePromptOpen) return false
-    closePromptOpen = true
-    try {
-      await ElMessageBox.confirm('当前批量导入审查还有未保存的修改。关闭软件前先保存本地草稿吗？', '关闭软件', {
-        type: 'warning', confirmButtonText: '保存草稿并关闭', cancelButtonText: '继续审查', closeOnClickModal: false,
-      })
-      return await autosaveWordImportDraft()
-    } catch { return false }
-    finally { closePromptOpen = false }
-  })
-}
-
-watch([items, activeItemId], () => {
-  if (draftReady.value && step.value === 2) draftDirty.value = true
-}, { deep: true })
-
 onMounted(() => {
   componentActive = true
-  if (!desktopAvailable && !isDocumentEntryReview.value) {
-    recoveryChecking.value = false
-    return
-  }
-  void offerWordImportDraftRecovery()
-  void registerCloseProtection()
-  autosaveTimer = setInterval(() => { void autosaveWordImportDraft() }, 60_000)
+  startDraftLifecycle()
 })
 
 onBeforeUnmount(() => {
   if (recognitionTaskId.value) void backend.cancelBackgroundTask(recognitionTaskId.value).catch(() => undefined)
   componentActive = false
   recognitionRequest += 1
-  draftRecoveryRequest += 1
+  filePickSequence += 1
+  stopDraftLifecycle()
   invalidateDuplicateScans()
   clearInterval(timer)
-  clearTimeout(prepareReviewTimer)
-  clearInterval(autosaveTimer)
-  unlistenCloseRequested?.()
-  window.removeEventListener('beforeunload', warnBeforeBrowserClose)
+  clearPrepareReviewTimer()
   ElMessageBox.close()
-  duplicateDialogRequest += 1
-  resolveDuplicateAction?.(null)
-  resolveDuplicateAction = undefined
+  resetDuplicateDialog()
 })
-
-onBeforeRouteLeave(async () => {
-  if (recognitionTaskId.value) {
-    ElMessage.info('文件仍在识别或保存，请等待完成，或先取消识别。')
-    return false
-  }
-  if (recoveryChecking.value) {
-    ElMessage.info('请先完成未完成草稿检查，再离开批量导入页面。')
-    return false
-  }
-  if (saving.value) {
-    ElMessage.warning('正在写入题库，请等待本次导入结束后再离开。')
-    return false
-  }
-  if (draftDeleteTask) {
-    ElMessage.info('本地草稿正在保存，请等待完成后再离开。')
-    return false
-  }
-  if (draftSaveTask) return await autosaveWordImportDraft()
-  if (!draftDirty.value) return true
-  try {
-    await ElMessageBox.confirm(
-      '当前批量导入审查还有未保存的修改，确定离开吗？草稿会保留。',
-      '未保存内容',
-      {
-        type: 'warning',
-        confirmButtonText: '保留草稿并离开',
-        cancelButtonText: '继续审查',
-      },
-    )
-    return await autosaveWordImportDraft()
-  } catch {
-    return false
-  }
-})
-
-function duplicateContentSignature(item: ImportItem) {
-  return JSON.stringify({
-    type: item.type,
-    stem: item.stem,
-    options: item.options,
-    answer: item.answer,
-  })
-}
-
-function duplicateResultChanged(item: ImportItem, result: QuestionDuplicateCheck) {
-  return item.duplicateKind !== result.status
-    || item.duplicateCandidate?.id !== result.candidate?.id
-    || item.duplicateCandidate?.contentVersion !== result.candidate?.contentVersion
-    || item.duplicateCandidate?.similarityPercent !== result.candidate?.similarityPercent
-}
-
-function importItemCandidate(previous: ImportItem): QuestionDuplicateCandidate {
-  const preview = [...previous.stem.plainText.trim().replace(/\s+/gu, ' ')]
-  return {
-    id: previous.id,
-    type: previous.type,
-    stemPreview: preview.length > 160 ? `${preview.slice(0, 160).join('')}…` : preview.join(''),
-    subjectName: '本批导入',
-    chapterName: `第 ${previous.ordinal} 题`,
-    similarityPercent: 100,
-    contentVersion: 0,
-    sourceKind: 'import-item',
-    sourceOrdinal: previous.ordinal,
-  }
-}
-
-function normalizeBatchCheck(
-  batchResult: QuestionDuplicateBatchResult,
-  entry: ImportItem,
-  seenFingerprints: Map<string, ImportItem>,
-) {
-  const result = batchResult.items.find((candidate) => candidate.clientId === entry.id)
-  if (!result) throw new Error('批量重复检查返回结果不完整。')
-  let check = clonePlain(result.check)
-  const exactPrevious = result.exactFingerprint ? seenFingerprints.get(result.exactFingerprint) : undefined
-  const previous = exactPrevious
-    ?? (check.status === 'exact' && check.candidate?.sourceKind === 'import-item'
-      ? items.value.find((candidate) => candidate.id === check.candidate?.id)
-      : undefined)
-  if (exactPrevious && check.status !== 'exact') {
-    check = {
-      status: 'exact',
-      candidate: importItemCandidate(exactPrevious),
-      evaluatedCandidateCount: 1,
-      suspectedThresholdPercent: check.suspectedThresholdPercent,
-      similarityMethod: check.similarityMethod,
-    }
-  } else if (previous && check.candidate?.sourceKind === 'import-item') {
-    check.candidate = importItemCandidate(previous)
-  }
-  if (result.exactFingerprint && !seenFingerprints.has(result.exactFingerprint)) {
-    seenFingerprints.set(result.exactFingerprint, entry)
-  }
-  return check
-}
-
-function normalizeImportBatchCheck(
-  result: QuestionDuplicateBatchItemResult,
-  entry: ImportItem,
-) {
-  if (result.clientId !== entry.id) throw new Error('批次内重复检查返回结果不匹配。')
-  const check = clonePlain(result.check)
-  if (check.candidate?.sourceKind === 'import-item') {
-    const previous = items.value.find((candidate) => candidate.id === check.candidate?.id)
-    if (previous) {
-      check.candidate = {
-        ...importItemCandidate(previous),
-        similarityPercent: check.candidate.similarityPercent,
-      }
-    }
-  }
-  return check
-}
-
-function mergeImportBatchCheck(item: ImportItem, check: QuestionDuplicateCheck) {
-  const currentIsDatabaseExact = item.duplicateKind === 'exact'
-    && item.duplicateCandidate?.sourceKind !== 'import-item'
-  if (currentIsDatabaseExact || check.status === 'none') return
-
-  const shouldReplace = check.status === 'exact'
-    ? item.duplicateKind !== 'exact'
-    : item.duplicateKind === 'none'
-      || (item.duplicateKind === 'suspected'
-        && (check.candidate?.similarityPercent ?? 0)
-          > (item.duplicateCandidate?.similarityPercent ?? 0))
-  if (!shouldReplace) return
-  if (duplicateResultChanged(item, check)) item.duplicateAction = undefined
-  item.duplicateKind = check.status
-  item.duplicateCandidate = check.candidate ? clonePlain(check.candidate) : null
-}
-
-function markDuplicateBatchUnverified(entries: ImportItem[], message: string) {
-  for (const entry of entries) {
-    if (!items.value.includes(entry)) continue
-    entry.duplicateAction = undefined
-    entry.duplicateNeedsCheck = true
-    entry.duplicateCheckError = message
-    refreshItemStatus(entry)
-  }
-}
-
-async function scanDuplicates(
-  entries: ImportItem[],
-  generation = duplicateScanGeneration,
-  mode: 'full' | 'exact' = 'full',
-): Promise<boolean> {
-  const eligible = entries.filter((entry) => !itemValidationMessage(entry))
-  if (generation !== duplicateScanGeneration) return false
-  if (!eligible.length) return true
-  const previousNeedsCheck = new Map(eligible.map((entry) => [entry.id, entry.duplicateNeedsCheck]))
-  const signatures = new Map(eligible.map((entry) => [entry.id, duplicateContentSignature(entry)]))
-  const seenFingerprints = new Map<string, ImportItem>()
-  const includeImportBatchPass = mode === 'full' && eligible.length > 1
-  const scanId = crypto.randomUUID()
-  activeDuplicateScanIds.add(scanId)
-  activeDuplicateScans += 1
-  duplicateScanRunning.value = true
-  duplicateScanPhase.value = 'database'
-  duplicateScanIncludesImportBatchPass.value = includeImportBatchPass
-  duplicateScanCompleted.value = 0
-  duplicateScanTotal.value = eligible.length
-  duplicateScanNotice.value = ''
-  for (const entry of eligible) {
-    entry.duplicateChecking = true
-    entry.duplicateCheckError = undefined
-    refreshItemStatus(entry)
-  }
-  try {
-    for (const batch of chunked(eligible, DUPLICATE_BATCH_SIZE)) {
-      if (generation !== duplicateScanGeneration) return false
-      try {
-        const result = await withTimeout(
-          backend.checkQuestionDuplicatesBatch({
-            mode,
-            scanId,
-            items: batch.map((entry) => ({ clientId: entry.id, draft: itemDraft(entry) })),
-          }),
-          DUPLICATE_BATCH_TIMEOUT_MS,
-          `重复检查超过 ${DUPLICATE_BATCH_TIMEOUT_MS / 1_000} 秒，已停止等待。`,
-        )
-        if (generation !== duplicateScanGeneration) return false
-        for (const entry of batch) {
-          if (!items.value.includes(entry)) continue
-          if (signatures.get(entry.id) !== duplicateContentSignature(entry)) {
-            const message = '题目内容在重复检查期间发生变化，本批题目需要重新检查。'
-            duplicateScanNotice.value = message
-            markDuplicateBatchUnverified(eligible, message)
-            return false
-          }
-          const check = normalizeBatchCheck(result, entry, seenFingerprints)
-          const preserveFreshSuspected = mode === 'exact'
-            && !previousNeedsCheck.get(entry.id)
-            && entry.duplicateKind === 'suspected'
-            && check.status === 'none'
-          if (!preserveFreshSuspected) {
-            if (duplicateResultChanged(entry, check)) entry.duplicateAction = undefined
-            entry.duplicateKind = check.status
-            entry.duplicateCandidate = check.candidate ? clonePlain(check.candidate) : null
-            if (check.status === 'none') entry.duplicateAction = undefined
-          }
-          entry.duplicateNeedsCheck = false
-          entry.duplicateCheckError = undefined
-          applyRememberedDuplicateAction(entry)
-        }
-      } catch (reason) {
-        if (generation !== duplicateScanGeneration) return false
-        void backend.cancelQuestionDuplicateScan(scanId)
-        const message = `重复题检查失败：${errorMessage(reason, '无法读取本地题库')}`
-        duplicateScanNotice.value = `${message} 本批题目均未通过完整检查，可点击“重试检查”继续。`
-        markDuplicateBatchUnverified(eligible, message)
-        return false
-      } finally {
-        if (generation === duplicateScanGeneration) {
-          duplicateScanCompleted.value = Math.min(
-            duplicateScanTotal.value,
-            duplicateScanCompleted.value + batch.length,
-          )
-        }
-      }
-    }
-
-    if (generation !== duplicateScanGeneration) return false
-    const importCandidates = eligible.filter((entry) => !(
-      entry.duplicateKind === 'exact' && entry.duplicateCandidate?.sourceKind !== 'import-item'
-    ))
-    if (includeImportBatchPass && importCandidates.length > 1
-      && generation === duplicateScanGeneration) {
-      duplicateScanPhase.value = 'import-batch'
-      duplicateScanCompleted.value = eligible.length - importCandidates.length
-      try {
-        const result = await withTimeout(
-          backend.checkQuestionDuplicatesBatch({
-            mode: 'import',
-            scanId,
-            items: importCandidates.map((entry) => ({ clientId: entry.id, draft: itemDraft(entry) })),
-          }),
-          DUPLICATE_BATCH_TIMEOUT_MS * 2,
-          `批次内重复检查超过 ${(DUPLICATE_BATCH_TIMEOUT_MS * 2) / 1_000} 秒，已停止等待。`,
-        )
-        if (generation !== duplicateScanGeneration) return false
-        const checksById = new Map(result.items.map((check) => [check.clientId, check]))
-        for (const entry of importCandidates) {
-          if (!items.value.includes(entry)) continue
-          if (signatures.get(entry.id) !== duplicateContentSignature(entry)) {
-            const message = '题目内容在批次内重复检查期间发生变化，本批题目需要重新检查。'
-            duplicateScanNotice.value = message
-            markDuplicateBatchUnverified(eligible, message)
-            return false
-          }
-          const check = checksById.get(entry.id)
-          if (!check) throw new Error('批次内重复检查返回结果不完整。')
-          mergeImportBatchCheck(entry, normalizeImportBatchCheck(check, entry))
-          entry.duplicateNeedsCheck = false
-          entry.duplicateCheckError = undefined
-          applyRememberedDuplicateAction(entry)
-        }
-        duplicateScanCompleted.value = duplicateScanTotal.value
-      } catch (reason) {
-        if (generation !== duplicateScanGeneration) return false
-        void backend.cancelQuestionDuplicateScan(scanId)
-        const message = `批次内重复检查失败：${errorMessage(reason, '无法比较本批题目')}`
-        duplicateScanNotice.value = `${message} 本批题目均未通过完整检查，可点击“重试检查”继续。`
-        markDuplicateBatchUnverified(eligible, message)
-        return false
-      }
-    } else if (includeImportBatchPass && generation === duplicateScanGeneration) {
-      duplicateScanPhase.value = 'import-batch'
-      duplicateScanCompleted.value = duplicateScanTotal.value
-    }
-    return generation === duplicateScanGeneration
-  } finally {
-    activeDuplicateScanIds.delete(scanId)
-    if (generation === duplicateScanGeneration) {
-      for (const entry of eligible) {
-        if (!items.value.includes(entry)) continue
-        entry.duplicateChecking = false
-        refreshItemStatus(entry)
-      }
-      activeDuplicateScans = Math.max(0, activeDuplicateScans - 1)
-      duplicateScanRunning.value = activeDuplicateScans > 0
-    }
-  }
-}
-
-async function checkItemDuplicate(item: ImportItem, generation = duplicateScanGeneration) {
-  if (generation !== duplicateScanGeneration || !items.value.includes(item)) return false
-  const signature = duplicateContentSignature(item)
-  await scanDuplicates([item], generation)
-  return generation === duplicateScanGeneration
-    && items.value.includes(item)
-    && signature === duplicateContentSignature(item)
-    && !item.duplicateNeedsCheck
-    && !item.duplicateCheckError
-}
-
-function queueReviewItemCheck(item: ImportItem) {
-  const generation = duplicateScanGeneration
-  reviewItemCheckQueue = reviewItemCheckQueue
-    .catch(() => undefined)
-    .then(async () => {
-      const runningScan = initialDuplicateScan
-      if (runningScan) await runningScan
-      if (
-        generation !== duplicateScanGeneration
-        || !componentActive
-        || step.value !== 2
-        || !items.value.includes(item)
-      ) return
-      if (itemValidationMessage(item)) {
-        refreshItemStatus(item)
-        return
-      }
-      if (!item.duplicateNeedsCheck && !item.duplicateCheckError) {
-        refreshItemStatus(item)
-        return
-      }
-      await checkItemDuplicate(item, generation)
-    })
-    .catch((reason) => {
-      if (generation !== duplicateScanGeneration || !items.value.includes(item)) return
-      item.duplicateNeedsCheck = true
-      item.duplicateCheckError = `自动检查失败：${errorMessage(reason, '无法读取本地题库')}`
-      refreshItemStatus(item)
-    })
-}
-
-function activateReviewItem(item: ImportItem) {
-  const previous = activeItem.value
-  if (previous?.id === item.id) return
-  activeItemId.value = item.id
-  if (!previous || !items.value.includes(previous)) return
-  refreshItemStatus(previous)
-  if (
-    !itemValidationMessage(previous)
-    && (previous.duplicateNeedsCheck || Boolean(previous.duplicateCheckError))
-  ) {
-    queueReviewItemCheck(previous)
-  }
-}
-
-function cancelDuplicateScan() {
-  invalidateDuplicateScans('重复题检查已取消，可点击“重试检查”继续。')
-  duplicateScanNotice.value = '重复题检查已取消，尚未检查的题目不会被导入。'
-}
-
-function retryDuplicateChecks() {
-  const pending = items.value.filter((entry) => (
-    !itemValidationMessage(entry) && (entry.duplicateNeedsCheck || entry.duplicateCheckError)
-  ))
-  const scan = scanDuplicates(pending)
-  initialDuplicateScan = scan
-  void scan.finally(() => {
-    if (initialDuplicateScan === scan) initialDuplicateScan = null
-  })
-}
-
-function invalidateDuplicateScans(unverifiedMessage = '重复题检查已失效，请重新检查。') {
-  if (activeDuplicateScans > 0 || activeDuplicateScanIds.size > 0) {
-    markDuplicateBatchUnverified(
-      items.value.filter((entry) => !itemValidationMessage(entry)),
-      unverifiedMessage,
-    )
-  }
-  for (const scanId of activeDuplicateScanIds) {
-    void backend.cancelQuestionDuplicateScan(scanId)
-  }
-  activeDuplicateScanIds.clear()
-  duplicateScanGeneration += 1
-  activeDuplicateScans = 0
-  duplicateScanRunning.value = false
-  duplicateScanCompleted.value = 0
-  duplicateScanTotal.value = 0
-  duplicateScanPhase.value = 'idle'
-  duplicateScanIncludesImportBatchPass.value = false
-  duplicateScanNotice.value = ''
-  initialDuplicateScan = null
-}
-
-function markDuplicateCheckNeeded(item: ImportItem) {
-  item.duplicateNeedsCheck = true
-  item.duplicateCheckError = undefined
-  item.duplicateAction = undefined
-  refreshItemStatus(item)
-}
 
 function addOption(item: ImportItem) {
+  ensureImportItemOptionIds(item)
   item.options.push(rich(''))
   item.optionIds.push(crypto.randomUUID())
   markDuplicateCheckNeeded(item)
 }
 
 function removeOption(item: ImportItem, index: number) {
-  const removedOptionId = item.optionIds[index]
-  item.options.splice(index, 1)
-  item.optionIds.splice(index, 1)
-  if (removedOptionId) {
-    item.resourceRefs = item.resourceRefs.filter((entry) => entry.optionId !== removedOptionId)
-  }
+  removeImportItemOption(item, index, appStore.questionTypes)
   markDuplicateCheckNeeded(item)
 }
 
@@ -2128,25 +1189,17 @@ function updateOption(item: ImportItem, index: number, content: RichContent) {
   markDuplicateCheckNeeded(item)
 }
 
-function updateDuplicateRichField(item: ImportItem, field: 'stem' | 'answer', content: RichContent) {
+function updateDuplicateRichField(
+  item: ImportItem,
+  field: 'stem' | 'answer' | 'explanation',
+  content: RichContent,
+) {
   item[field] = content
   markDuplicateCheckNeeded(item)
 }
 
 function onTypeChanged(item: ImportItem) {
-  if (!isChoiceQuestionType(item.type, appStore.questionTypes)) {
-    item.options = []
-    item.optionIds = []
-    item.resourceRefs = item.resourceRefs.filter((entry) => entry.contentSlot !== 'option')
-  } else if (item.type === 'true_false') {
-    const defaults = appStore.questionTypes.find((definition) => definition.code === item.type)?.defaultOptions
-      ?? ['正确', '错误']
-    item.options = defaults.map((value) => rich(value))
-    item.optionIds = defaults.map(() => crypto.randomUUID())
-  } else if (item.options.length < 2) {
-    item.options = [rich(''), rich('')]
-    item.optionIds = [crypto.randomUUID(), crypto.randomUUID()]
-  }
+  applyImportItemTypeChange(item, appStore.questionTypes, selectedFile.value?.kind)
   markDuplicateCheckNeeded(item)
 }
 
@@ -2156,95 +1209,6 @@ function onSubjectChanged(item: ImportItem) {
   item.unitId = undefined
   item.unresolvedUnitName = undefined
   validateItem(item)
-}
-
-async function openDuplicateDialog(item: ImportItem): Promise<DuplicateAction | null> {
-  if (duplicateDialogOpen.value || resolveDuplicateAction) {
-    ElMessage.info('请先处理当前打开的重复题。')
-    return null
-  }
-  duplicateDialogRequest += 1
-  const request = duplicateDialogRequest
-  if (duplicateScanRunning.value) {
-    ElMessage.info('整批重复题检查尚未完成，请等待进度结束后再选择处理方式。')
-    return null
-  }
-  if (item.duplicateChecking) {
-    ElMessage.info('这道题仍在执行重复检查，请稍候。')
-    return null
-  }
-  if (item.duplicateNeedsCheck || item.duplicateCheckError) {
-    const checked = await checkItemDuplicate(item)
-    if (request !== duplicateDialogRequest || !checked) return null
-  }
-  if (!item.duplicateCandidate || item.duplicateKind === 'none') return null
-  duplicateDialogItemId.value = item.id
-  duplicateExistingQuestion.value = null
-  applyActionToSameKind.value = true
-  duplicateDialogOpen.value = true
-  const decision = new Promise<DuplicateAction | null>((resolve) => {
-    resolveDuplicateAction = resolve
-  })
-  const candidateId = item.duplicateCandidate.id
-  if (item.duplicateCandidate.sourceKind === 'import-item') return decision
-  void backend.getQuestion(candidateId).then((question) => {
-    if (
-      request === duplicateDialogRequest
-      && duplicateDialogOpen.value
-      && duplicateDialogItemId.value === item.id
-    ) {
-      duplicateExistingQuestion.value = question
-    }
-  }).catch(() => {
-    // The compact candidate returned by duplicate detection is enough to make a decision.
-  })
-  return decision
-}
-
-function commitDuplicateAction(action: DuplicateAction) {
-  const current = duplicateDialogItem.value
-  if (
-    !current
-    || current.duplicateChecking
-    || current.duplicateNeedsCheck
-    || current.duplicateCheckError
-    || !current.duplicateCandidate
-    || current.duplicateKind === 'none'
-  ) {
-    ElMessage.warning('重复检查结果已变化，请重新检查后再选择处理方式。')
-    return
-  }
-  if (action === 'overwrite' && current.duplicateCandidate.sourceKind === 'import-item') {
-    ElMessage.warning('批次内较早的题目尚未写入题库，不能使用“覆盖原题”；请选择跳过或继续保留。')
-    return
-  }
-  if (applyActionToSameKind.value) duplicateActionRules.set(current.duplicateKind, action)
-  const affected = wordImportDuplicateActionTargets(
-    items.value,
-    current,
-    action,
-    applyActionToSameKind.value,
-  )
-  for (const item of affected) {
-    item.duplicateAction = action
-    refreshItemStatus(item)
-  }
-  const resolve = resolveDuplicateAction
-  resolveDuplicateAction = undefined
-  duplicateDialogRequest += 1
-  duplicateDialogOpen.value = false
-  resolve?.(action)
-}
-
-function onDuplicateDialogClosed() {
-  duplicateDialogRequest += 1
-  if (resolveDuplicateAction) {
-    const resolve = resolveDuplicateAction
-    resolveDuplicateAction = undefined
-    resolve(null)
-  }
-  duplicateDialogItemId.value = null
-  duplicateExistingQuestion.value = null
 }
 
 function beginImportExecution(total: number) {
@@ -2261,38 +1225,6 @@ function requestImportCancellation() {
   importExecutionPhase.value = 'stopping'
   importExecutionNotice.value = '不会中断正在提交的数据库事务；当前批次完成后将保留其余题目。'
   if (duplicateScanRunning.value) cancelDuplicateScan()
-}
-
-function overwriteOperationKey(entries: ImportItem[]) {
-  return JSON.stringify(entries.map((item) => ({
-    clientId: item.id,
-    targetQuestionId: item.duplicateCandidate?.id ?? null,
-    baseContentVersion: item.duplicateCandidate?.contentVersion ?? null,
-    semanticSignature: wordImportQuestionSemanticSignature(itemDraft(item)),
-  })))
-}
-
-async function runIdempotentImportWrite<T>(start: () => Promise<T>, label: string): Promise<T> {
-  const firstTimeoutMessage = `${label}超过 ${IMPORT_WRITE_TIMEOUT_MS / 1_000} 秒，正在确认是否已经写入。`
-  try {
-    return await withTimeout(start(), IMPORT_WRITE_TIMEOUT_MS, firstTimeoutMessage)
-  } catch (reason) {
-    if (!(reason instanceof Error) || reason.message !== firstTimeoutMessage) throw reason
-    importExecutionNotice.value = `${label}响应较慢，正在使用同一批次标识安全确认结果。`
-    try {
-      const result = await withTimeout(
-        start(),
-        IMPORT_WRITE_TIMEOUT_MS,
-        `${label}在再次确认后仍未返回。`,
-      )
-      importExecutionNotice.value = ''
-      return result
-    } catch (retryReason) {
-      throw new ImportWriteUncertainError(
-        `${label}的最终写入结果暂时无法确认；后续批次已停止，未确认题目已保留。${errorMessage(retryReason, '')}`,
-      )
-    }
-  }
 }
 
 async function confirmImport() {
@@ -2322,7 +1254,7 @@ async function confirmImport() {
   beginImportExecution(selected.length)
   saving.value = true
   try {
-    if (initialDuplicateScan && !await initialDuplicateScan) {
+    if (!await awaitInitialDuplicateScan()) {
       ElMessage.warning(importCancelRequested.value
         ? '已停止导入，本次没有写入任何题目。'
         : '重复题检查未完整完成，本次没有写入任何题目；请重试检查后再导入。')
@@ -2330,14 +1262,12 @@ async function confirmImport() {
     }
     const validSelected = selected.filter((item) => !itemValidationMessage(item))
 
-    // Editing a question marks its duplicate result stale. Fresh results from
-    // the complete review scan can be reused; optimistic versions still protect
-    // overwrite targets if another window changes the database meanwhile.
+    // 编辑题目会使其查重结论失效；完整扫描后的有效结果可直接复用，覆盖时由乐观锁兜底。
     const requiresDuplicateRecheck = validSelected.some((item) => (
       item.duplicateChecking || item.duplicateNeedsCheck || Boolean(item.duplicateCheckError)
     ))
     const duplicateScanSucceeded = !requiresDuplicateRecheck || await scanDuplicates(
-      validSelected, duplicateScanGeneration, 'full',
+      validSelected, undefined, 'full',
     )
     if (!duplicateScanSucceeded) {
       ElMessage.warning(importCancelRequested.value
@@ -2407,9 +1337,7 @@ async function confirmImport() {
       }
     }
 
-    // A source workbook can repeat one logical row many times. Writing all of
-    // them against the same optimistic-lock version guarantees conflicts after
-    // the first write, so equivalent rows are coalesced before any mutation.
+    // 源文件可能包含多行指向同一原题的重复记录，先合并等价覆盖并阻断内容冲突。
     const overwritePlan = planWordImportOverwrites(requestedOverwriteItems, itemDraft)
     if (overwritePlan.conflicts.length) {
       const conflictItemIds = new Set<string>()
@@ -2440,32 +1368,17 @@ async function confirmImport() {
     for (const chunk of chunked(overwritePlan.representatives, IMPORT_SAVE_BATCH_SIZE)) {
       if (importCancelRequested.value) break
       importExecutionPhase.value = 'overwriting'
-      const operationKey = overwriteOperationKey(chunk)
+      const operationKey = buildOverwriteOperationKey(chunk, appStore.questionTypes)
       const operationId = overwriteOperationIds.get(operationKey) ?? crypto.randomUUID()
       overwriteOperationIds.set(operationKey, operationId)
-      const request = {
-        operationId,
-        items: chunk.map((item) => {
-          const draft = itemDraft(item)
-          draft.questionId = item.duplicateCandidate!.id
-          draft.baseContentVersion = item.duplicateCandidate!.contentVersion
-          return { clientId: item.id, draft }
-        }),
-      }
+      const request = buildOverwriteBatchRequest(chunk, operationId, appStore.questionTypes)
       try {
-        const saved = await runIdempotentImportWrite(
+        const saved = await runIdempotentImportWriteWithNotice(
           () => backend.saveImportedQuestionOverwrites(request),
           `批量覆盖 ${chunk.length} 道题`,
+          (message) => { importExecutionNotice.value = message },
         )
-        const expected = new Map(chunk.map((item) => [item.id, item.duplicateCandidate!.id]))
-        const returned = new Map(saved.items.map((item) => [item.clientId, item.questionId]))
-        if (saved.operationId !== operationId
-          || saved.updatedCount !== chunk.length
-          || saved.items.length !== chunk.length
-          || returned.size !== expected.size
-          || [...expected].some(([clientId, questionId]) => returned.get(clientId) !== questionId)) {
-          throw new Error('批量覆盖返回的题目标识与本批请求不一致，请保留草稿并重试。')
-        }
+        verifyOverwriteBatchResult(chunk, operationId, saved)
         overwriteOperationIds.delete(operationKey)
         for (const item of chunk) {
           batchSuccess += 1
@@ -2492,27 +1405,18 @@ async function confirmImport() {
       }
     }
 
-    // New questions and explicitly kept duplicates are committed with their
-    // stable import IDs. A retry after an uncertain response is therefore
-    // idempotent and cannot create a second copy.
+    // 新题与显式保留的重复题携带稳定导入 ID 写入，超时重试天然幂等不产生双份记录。
     for (const chunk of chunked(createItems, IMPORT_SAVE_BATCH_SIZE)) {
       if (importCancelRequested.value) break
       importExecutionPhase.value = 'creating'
       try {
         const drafts = chunk.map(itemDraft)
-        const savedIds = await runIdempotentImportWrite(
+        const savedIds = await runIdempotentImportWriteWithNotice(
           () => backend.saveImportedQuestions(drafts),
           `批量写入 ${chunk.length} 道新题`,
+          (message) => { importExecutionNotice.value = message },
         )
-        const expectedIds = new Set(chunk.map((item) => item.id))
-        const returnedIds = new Set(savedIds)
-        if (
-          savedIds.length !== expectedIds.size
-          || returnedIds.size !== expectedIds.size
-          || [...returnedIds].some((id) => !expectedIds.has(id))
-        ) {
-          throw new Error('批量保存返回的题目标识与本批请求不一致，请重试导入。')
-        }
+        verifyCreateBatchResult(chunk, savedIds)
         for (const item of chunk) {
           batchSuccess += 1
           completedIds.add(item.id)
@@ -2569,7 +1473,11 @@ async function confirmImport() {
     importExecutionPhase.value = 'preserving'
     const draftPreserved = await preserveUnfinishedItems(completedIds)
     if (!draftPreserved) {
-      ElMessage.warning('已完成本批可写入题目的导入，但剩余题目草稿尚未保存，请留在当前页面后重试。')
+      if (items.value.length) {
+        ElMessage.warning('已完成本批可写入题目的导入，但剩余题目草稿尚未保存，请留在当前页面后重试。')
+        return
+      }
+      step.value = 3
       return
     }
     if (items.value.length) {
@@ -2594,33 +1502,6 @@ async function confirmImport() {
       startReviewDuplicateScan()
     }
   }
-}
-
-async function preserveUnfinishedItems(completedIds: ReadonlySet<string>) {
-  const remaining = pendingWordImportItems(items.value, completedIds)
-  if (!remaining.length) {
-    try {
-      await deletePersistedWordImportDraft()
-    } catch (reason) {
-      draftDirty.value = true
-      ElMessage.warning(errorMessage(reason, '题目已处理，但旧审查草稿暂时无法删除。请留在本页并使用“重新选择”重试清理。'))
-      return false
-    }
-    draftReady.value = false
-    items.value = []
-    activeItemId.value = null
-    draftDirty.value = false
-    return true
-  }
-
-  draftReady.value = false
-  items.value = remaining
-  activeItemId.value = remaining.some((item) => item.id === activeItemId.value)
-    ? activeItemId.value
-    : remaining[0]?.id ?? null
-  draftReady.value = true
-  draftDirty.value = true
-  return await autosaveWordImportDraft(true, true)
 }
 
 async function skipItem(item: ImportItem) {
@@ -2649,7 +1530,11 @@ async function skipItem(item: ImportItem) {
     }
     const draftPreserved = await preserveUnfinishedItems(new Set([item.id]))
     if (!draftPreserved) {
-      ElMessage.warning('题目已从当前列表移除，但草稿尚未保存，请留在本页并重试保存。')
+      if (items.value.length) {
+        ElMessage.warning('题目已从当前列表移除，但草稿尚未保存，请留在本页并重试保存。')
+        return
+      }
+      step.value = 3
       return
     }
     if (!items.value.length) {
@@ -2664,21 +1549,16 @@ async function skipItem(item: ImportItem) {
 
 function resetState() {
   recognitionRequest += 1
+  filePickSequence += 1
   invalidateDuplicateScans()
   clearInterval(timer)
-  clearTimeout(prepareReviewTimer)
+  clearPrepareReviewTimer()
   timer = undefined
-  prepareReviewTimer = undefined
-  duplicateDialogRequest += 1
-  resolveDuplicateAction?.(null)
-  resolveDuplicateAction = undefined
-  duplicateDialogOpen.value = false
-  duplicateDialogItemId.value = null
-  duplicateExistingQuestion.value = null
-  duplicateActionRules.clear()
+  resetDuplicateDialog()
   selectedFile.value = null
   excelSheetNames.value = []
   selectedExcelSheet.value = ''
+  pickingFile.value = false
   excelInspectionRunning.value = false
   progress.value = 0
   parseLogs.value = []
@@ -2709,16 +1589,18 @@ function resetState() {
   importCancelRequested.value = false
   unknownTypeDialogOpen.value = false
   unknownTypeDecisions.value = []
+  legacyTagChoices.value = []
   unknownTagDialogOpen.value = false
   unknownTagDecisions.value = []
-  draftReady.value = false
-  draftDirty.value = false
-  lastSavedReviewSnapshot = null
-  lastDraftAutosavedAt.value = null
+  resetDraftOnStateReset()
   step.value = 0
 }
 
 async function reset() {
+  if (recognitionTaskId.value || preparingReview.value) {
+    ElMessage.info('文件仍在识别，请等待完成或先点击“取消识别”。')
+    return
+  }
   if (saving.value || draftAutosaving.value) {
     ElMessage.info('正在保存数据，请稍候再重新选择文件。')
     return
@@ -2764,6 +1646,14 @@ async function reset() {
         title="浏览器界面演示不会读取 Word 或 Excel 文件，也不会把识别结果写入真实题库。请安装并打开 Windows 桌面版后执行导入。"
       />
 
+      <div v-if="step === 0 && !isDocumentEntryReview" class="word-entry-mode">
+        <div class="tk-segmented" role="tablist" aria-label="录题方式切换">
+          <button type="button" role="tab" aria-selected="false" class="tk-segmented__item" @click="navigateEntryMode('/questions/new')">单题精编</button>
+          <button type="button" role="tab" aria-selected="false" class="tk-segmented__item" @click="navigateEntryMode('/questions/document')">文档式批量录入</button>
+          <button type="button" role="tab" aria-selected="true" class="tk-segmented__item is-active">Word / Excel 导入</button>
+        </div>
+      </div>
+
       <div class="import-progress">
         <el-steps :active="step" align-center finish-status="success" class="import-steps">
           <el-step title="选择文件" />
@@ -2771,7 +1661,7 @@ async function reset() {
           <el-step title="审查分类" />
           <el-step title="导入完成" />
         </el-steps>
-        <el-button v-if="step > 0 && step < 3" :disabled="saving || draftAutosaving" @click="reset">重新选择</el-button>
+        <el-button v-if="step > 0 && step < 3" :disabled="saving || draftAutosaving || Boolean(recognitionTaskId) || preparingReview" @click="reset">重新选择</el-button>
       </div>
 
       <div v-if="step === 0" class="select-layout">
@@ -2804,8 +1694,8 @@ async function reset() {
             <h2>选择批量导入文件</h2>
             <p>支持 Word `.docx` 和 Excel `.xlsx`；最大 100 MB，所有内容只在本机解析</p>
             <div class="file-actions">
-              <button type="button" class="file-button" :disabled="recoveryChecking" @click="chooseNativeFile('docx')">选择 Word 文件</button>
-              <button type="button" class="file-button file-button--excel" :disabled="recoveryChecking || excelInspectionRunning" @click="chooseNativeFile('xlsx')">
+              <button type="button" class="file-button" :disabled="recoveryChecking || pickingFile || excelInspectionRunning" @click="chooseNativeFile('docx')">选择 Word 文件</button>
+              <button type="button" class="file-button file-button--excel" :disabled="recoveryChecking || pickingFile || excelInspectionRunning" @click="chooseNativeFile('xlsx')">
                 {{ excelInspectionRunning ? '正在检查…' : '选择 Excel 文件' }}
               </button>
             </div>
@@ -2851,7 +1741,7 @@ async function reset() {
           </details>
           <div class="recognition-error-actions">
             <el-button size="small" @click="copyRecognitionErrorDetails">复制错误详情</el-button>
-            <el-button size="small" @click="reset">重新选择文件</el-button>
+            <el-button size="small" :disabled="saving || draftAutosaving || Boolean(recognitionTaskId) || preparingReview" @click="reset">重新选择文件</el-button>
           </div>
         </div>
         <div class="parse-log">
@@ -2950,7 +1840,7 @@ async function reset() {
             <div class="review-item__content">
               <strong>{{ questionTypeLabel(item.type, appStore.questionTypes) }}</strong>
               <RichContentView
-                v-if="item.stem.plainText.trim()"
+                v-if="hasMeaningfulRichContent(item.stem)"
                 class="review-item__preview"
                 :content="item.stem"
               />
@@ -2962,12 +1852,16 @@ async function reset() {
           </button>
         </div>
 
-        <div v-if="activeItem" class="review-editor surface">
+        <div v-if="activeItem" :key="activeItem.id" class="review-editor surface">
           <FormulaCompatibilityNotice :fields="questionFormulaFields(activeItem, `第 ${activeItem.ordinal} 题 `)" />
           <div v-if="activeItem.diagnostic" :class="activeItem.status === 'error' ? 'warning-banner' : 'info-banner'">
             {{ activeItem.diagnostic }}
           </div>
           <div class="review-meta">
+            <div v-if="activeItem.fieldColumnReview">
+              <pre>{{ activeItem.fieldColumnReview }}</pre>
+              <el-button size="small" @click="confirmSourceFields(activeItem)">已核对，保留当前字段内容</el-button>
+            </div>
             <el-form-item label="题型" required>
               <el-select v-model="activeItem.type" @change="onTypeChanged(activeItem)">
                 <el-option v-for="type in typeOptions" :key="type.code" :label="type.name" :value="type.code" />
@@ -2988,6 +1882,13 @@ async function reset() {
               <el-button v-if="activeItem.unresolvedUnitName" link type="warning" @click="activeItem.unresolvedUnitName = undefined; activeItem.unitId = undefined; validateItem(activeItem)">设为未分单元</el-button>
             </el-form-item>
             <el-form-item label="标签">
+              <div v-if="activeItem.tagColumnReview">
+                <div>请核对标签原文。超过 50 字的名称请在下方重新选择或忽略。</div>
+                <pre>{{ activeItem.tagColumnReview }}</pre>
+                <el-button v-for="source in activeItem.tagSources" :key="source.label" :disabled="source.names.some(tagNameTooLong)" size="small" @click="confirmTagColumns(activeItem, source)">采用{{ source.label }}</el-button>
+                <el-button size="small" @click="replaceExcelTags(activeItem)">填写替代标签</el-button>
+                <el-button size="small" @click="confirmTagColumns(activeItem)">已核对本题标签</el-button>
+              </div>
               <el-select v-model="activeItem.tagIds" multiple filterable collapse-tags placeholder="可选">
                 <el-option v-for="tag in appStore.tags" :key="tag.id" :label="tag.name" :value="tag.id" />
               </el-select>
@@ -3008,7 +1909,7 @@ async function reset() {
               <label>选项</label>
               <el-button v-if="activeItem.type !== 'true_false'" size="small" @click="addOption(activeItem)">添加选项</el-button>
             </div>
-            <div v-for="(option, optionIndex) in activeItem.options" :key="optionIndex" class="review-option">
+            <div v-for="(option, optionIndex) in activeItem.options" :key="activeItem.optionIds[optionIndex] ?? optionIndex" class="review-option">
               <span>{{ String.fromCharCode(65 + optionIndex) }}</span>
               <RichTextEditor
                 :model-value="option"
@@ -3022,6 +1923,11 @@ async function reset() {
           </div>
           <div class="review-field">
             <label>答案</label>
+            <details v-if="activeItem.answerReviewRequired && activeItem.sourceOptionText" open>
+              <summary>{{ sourceKind === 'xlsx' ? '原表选项与答案（请核对列值、分行和标号）' : '原卷内容（请核对标号和答案）' }}</summary>
+              <pre style="white-space: pre-wrap; overflow-wrap: anywhere">{{ activeItem.sourceOptionText }}</pre>
+            </details>
+            <el-button v-if="activeItem.answerReviewRequired" type="warning" link @click="activeItem.answerReviewRequired = false; activeItem.excelAnswerColumnReviewRequired = false; markDuplicateCheckNeeded(activeItem)">已对照原题核对答案</el-button>
             <RichTextEditor
               :model-value="activeItem.answer"
               :min-height="70"
@@ -3033,10 +1939,11 @@ async function reset() {
           <div class="review-field">
             <label>解析</label>
             <RichTextEditor
-              v-model="activeItem.explanation"
+              :model-value="activeItem.explanation"
               :min-height="70"
               toolbar-mode="hidden"
               context-tools
+              @update:model-value="updateDuplicateRichField(activeItem, 'explanation', $event)"
             />
           </div>
           <div v-if="activeItem.duplicateKind !== 'none'" class="duplicate-row">
@@ -3064,6 +1971,10 @@ async function reset() {
           <div><strong>{{ result.success }}</strong><span>成功</span></div>
           <div><strong>{{ result.skipped }}</strong><span>主动跳过</span></div>
           <div><strong class="text-danger">{{ result.failed }}</strong><span>失败</span></div>
+        </div>
+        <div v-if="hasPersistedDraft && staleDraftCleanupError" class="warning-banner stale-draft-cleanup-notice" role="alert">
+          <span>{{ staleDraftCleanupError }}</span>
+          <el-button size="small" type="warning" plain :loading="draftAutosaving" @click="retryCleanupPersistedDraft">重试清理旧草稿</el-button>
         </div>
         <div class="result-actions">
           <el-button @click="reset">继续导入</el-button>
@@ -3156,19 +2067,32 @@ async function reset() {
 
   <el-dialog
     v-model="unknownTagDialogOpen"
-    title="发现尚未配置的标签"
+    :title="legacyTagChoices.length ? '确认旧表标签的含义' : '发现尚未配置的标签'"
     width="680px"
     :show-close="false"
     :close-on-click-modal="false"
     :close-on-press-escape="false"
   >
+      <div v-for="choice in legacyTagChoices" :key="choice.name" class="unknown-tags-table">
+        <p>原单元格“{{ choice.name }}”包含可合并的已有标签。</p>
+        <el-radio-group v-model="choice.split" :aria-label="choice.name">
+          <el-radio :value="false">沿用已有分组：{{ legacyTagGroups(choice.name, appStore.tags).join(" / ") }}</el-radio>
+          <el-radio :value="true">按顿号拆分为多个标签</el-radio>
+          <el-radio v-if="choice.cuts" value="custom">自选分隔位置</el-radio>
+        </el-radio-group>
+        <el-checkbox-group v-if="choice.split === 'custom'" v-model="choice.cuts" aria-label="标签分隔位置">
+          <el-checkbox v-for="(part, i) in choice.name.split('、').slice(0, -1)" :key="i" :value="i + 1">在“{{ part }}”后拆分</el-checkbox>
+        </el-checkbox-group>
+        <p v-if="choice.split === 'custom'">所选标签 {{ chosenLegacyTagNames(choice).join(' / ') }}</p>
+      </div>
       <el-alert
+        v-if="!legacyTagChoices.length"
         type="info"
         :closable="false"
         show-icon
         title="Excel 中的部分标签尚未存在于题库。勾选后将创建并关联；取消勾选则忽略该标签。"
       />
-      <div class="unknown-tags-table">
+      <div v-if="!legacyTagChoices.length" class="unknown-tags-table">
         <el-checkbox
           v-for="decision in unknownTagDecisions"
           :key="decision.name"
@@ -3180,7 +2104,7 @@ async function reset() {
       </div>
       <template #footer>
         <el-button type="primary" :loading="creatingUnknownTags" @click="confirmUnknownTags">
-          确认并进入题目审查
+          {{ legacyTagChoices.length ? '确认标签含义' : '确认并进入题目审查' }}
         </el-button>
       </template>
   </el-dialog>
@@ -3261,10 +2185,10 @@ async function reset() {
 }
 
 .unknown-types-table { display: grid; gap: 12px; margin-top: 16px; }
-.unknown-type-row { display: grid; grid-template-columns: minmax(130px, 1fr) auto 220px; align-items: center; gap: 14px; padding: 14px; border: 1px solid #dbe3ed; border-radius: 8px; }
+.unknown-type-row { display: grid; grid-template-columns: minmax(130px, 1fr) auto 220px; align-items: center; gap: 14px; padding: 14px; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-sm); }
 .unknown-type-row > div:first-child { display: grid; gap: 4px; }
 .unknown-type-defaults { grid-column: 3; }
-.unknown-type-row small { color: #64748b; }
+.unknown-type-row small { color: var(--tk-ink-muted); }
 .unknown-tags-table { margin-top: 16px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .unknown-tags-table :deep(.el-checkbox) { width: 100%; margin: 0; }
 
@@ -3274,9 +2198,9 @@ async function reset() {
   display: flex;
   align-items: center;
   gap: 16px;
-  border: 1px solid #e5eaf2;
-  border-radius: 9px;
-  background: #fff;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-surface);
 }
 
 .import-steps {
@@ -3299,18 +2223,18 @@ async function reset() {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  border: 2px dashed #cbd5e1;
+  border: 2px dashed var(--tk-border-strong);
   text-align: center;
 }
 
 .upload-zone.is-dragging {
-  border-color: #3b82f6;
-  background: #f5f9ff;
+  border-color: var(--tk-brand-500);
+  background: var(--tk-brand-50);
 }
 
 .upload-zone.is-browser-disabled {
-  border-color: #f3c969;
-  background: #fffbeb;
+  border-color: var(--tk-warning-border);
+  background: var(--tk-warning-soft);
 }
 
 .upload-icon,
@@ -3320,8 +2244,8 @@ async function reset() {
   display: grid;
   place-items: center;
   border-radius: 18px;
-  background: #eff6ff;
-  color: #2563eb;
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
   font-size: 30px;
 }
 
@@ -3329,6 +2253,7 @@ async function reset() {
 .recognition-card h2,
 .result-card h2 {
   margin: 18px 0 7px;
+  color: var(--tk-ink-primary);
   font-size: 18px;
 }
 
@@ -3336,18 +2261,24 @@ async function reset() {
 .recognition-card p,
 .result-card p {
   margin: 0 0 18px;
-  color: #64748b;
-  font-size: 12px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .file-button {
   padding: 9px 15px;
   border: 0;
-  border-radius: 6px;
-  background: #2563eb;
-  color: white;
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-brand-btn);
+  color: #ffffff;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
+  transition: background-color var(--tk-dur-fast) ease;
+}
+
+.file-button:hover:not(:disabled) {
+  background: var(--tk-brand-btn-hover);
 }
 
 .file-actions {
@@ -3358,7 +2289,11 @@ async function reset() {
 }
 
 .file-button--excel {
-  background: #15803d;
+  background: var(--tk-success-btn);
+}
+
+.file-button--excel:hover:not(:disabled) {
+  background: var(--tk-success-btn-hover);
 }
 
 .file-button:disabled {
@@ -3373,8 +2308,8 @@ async function reset() {
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 10px;
-  color: #475569;
-  font-size: 12px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
 }
 
 .sheet-selector :deep(.el-select) {
@@ -3396,15 +2331,16 @@ async function reset() {
 
 .import-guide h3 {
   margin: 0 0 16px;
-  font-size: 15px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-md);
 }
 
 .import-guide ol {
   margin: 0 0 18px;
   padding-left: 20px;
-  color: #475569;
-  font-size: 11px;
-  line-height: 2.2;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+  line-height: 2.1;
 }
 
 .recognition-card {
@@ -3423,10 +2359,11 @@ async function reset() {
   padding: 15px;
   display: grid;
   gap: 9px;
-  border-radius: 8px;
-  background: #f8fafc;
-  color: #64748b;
-  font-size: 11px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   text-align: left;
 }
 
@@ -3496,8 +2433,8 @@ async function reset() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid #edf1f5;
-  font-size: 11px;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  font-size: var(--tk-text-xs);
 }
 
 .review-list__title {
@@ -3506,7 +2443,7 @@ async function reset() {
 }
 
 .review-list__title > span {
-  color: #d97706;
+  color: var(--tk-warning);
 }
 
 .review-list__selection {
@@ -3517,14 +2454,14 @@ async function reset() {
 
 .review-list__selection :deep(.el-checkbox__label) {
   padding-left: 5px;
-  font-size: 11px;
+  font-size: var(--tk-text-xs);
 }
 
 .duplicate-scan-progress {
   padding: 0 14px 8px;
   display: grid;
   gap: 5px;
-  color: #d97706;
+  color: var(--tk-warning);
 }
 
 .duplicate-scan-progress small {
@@ -3537,22 +2474,22 @@ async function reset() {
   padding: 10px;
   display: grid;
   gap: 8px;
-  border: 1px solid #dbeafe;
-  border-radius: 8px;
-  background: #f8fbff;
+  border: 1px solid var(--tk-brand-200);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-brand-50);
 }
 
 .batch-classification__heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #334155;
-  font-size: 11px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-xs);
 }
 
 .batch-classification__heading span {
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: 11px;
 }
 
 .batch-classification__fields {
@@ -3573,8 +2510,8 @@ async function reset() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #334155;
-  font-size: 11px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-xs);
 }
 
 .batch-tags > :deep(.el-select) {
@@ -3600,40 +2537,42 @@ async function reset() {
 
 .review-item {
   width: calc(100% - 16px);
-  min-height: 72px;
+  min-height: 76px;
   margin: 6px 8px;
-  padding: 10px;
+  padding: 11px 12px;
   display: grid;
-  grid-template-columns: 22px 54px minmax(0, 1fr) 18px;
+  grid-template-columns: 22px 58px minmax(0, 1fr) 18px;
   align-items: start;
-  gap: 7px;
-  border: 1px solid #edf1f5;
-  border-radius: 7px;
-  background: #fff;
+  gap: 8px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-surface);
   text-align: left;
+  transition: border-color var(--tk-dur-fast) ease, background-color var(--tk-dur-fast) ease;
 }
 
 .review-item:hover,
 .review-item.is-active {
-  border-color: #93c5fd;
-  background: #f8fbff;
+  border-color: var(--tk-brand-300);
+  background: var(--tk-bg-selected);
 }
 
 .review-item.is-warning {
-  border-left: 3px solid #f59e0b;
+  border-left: 3px solid var(--tk-warning);
 }
 
 .review-item.is-error {
-  border-left: 3px solid #ef4444;
+  border-left: 3px solid var(--tk-danger);
 }
 
 .review-item__warning-icon {
-  color: #d97706;
+  color: var(--tk-warning);
 }
 
 .review-item__ordinal {
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .review-item__content {
@@ -3643,13 +2582,14 @@ async function reset() {
 }
 
 .review-item__content strong {
-  font-size: 11px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .review-item__preview {
   overflow: hidden;
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   line-height: 1.5;
   display: -webkit-box;
   max-height: 3em;
@@ -3668,14 +2608,14 @@ async function reset() {
 
 .review-item__empty {
   overflow: hidden;
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .review-editor {
-  padding: 16px;
+  padding: 18px;
 }
 
 .review-meta {
@@ -3694,14 +2634,14 @@ async function reset() {
 }
 
 .review-field {
-  margin-top: 12px;
+  margin-top: 14px;
 }
 
 .review-field label {
   margin-bottom: 7px;
   display: block;
-  color: #334155;
-  font-size: 11px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
   font-weight: 600;
 }
 
@@ -3717,47 +2657,48 @@ async function reset() {
 }
 
 .review-option {
-  margin-bottom: 7px;
+  margin-bottom: 8px;
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) 46px;
+  grid-template-columns: 28px minmax(0, 1fr) 46px;
   align-items: center;
   gap: 8px;
 }
 
 .review-option > span {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: #eff6ff;
-  color: #2563eb;
-  font-size: 10px;
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
   font-weight: 700;
 }
 
 .duplicate-row {
   margin-top: 12px;
-  padding: 10px 12px;
+  padding: 10px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-radius: 7px;
-  background: #fff7ed;
-  color: #9a3412;
-  font-size: 11px;
+  border: 1px solid var(--tk-warning-border);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-warning-soft);
+  color: var(--tk-warning);
+  font-size: var(--tk-text-xs);
 }
 
 .duplicate-warning {
-  padding: 11px 13px;
+  padding: 12px 14px;
   display: flex;
   align-items: center;
   gap: 8px;
-  border: 1px solid #fed7aa;
-  border-radius: 8px;
-  background: #fffaf0;
-  color: #9a5b13;
-  font-size: 12px;
+  border: 1px solid var(--tk-warning-border);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-warning-soft);
+  color: var(--tk-warning);
+  font-size: var(--tk-text-sm);
 }
 
 .duplicate-compare {
@@ -3770,9 +2711,9 @@ async function reset() {
 .duplicate-compare article {
   min-height: 150px;
   padding: 16px;
-  border: 1px solid #dfe6ef;
-  border-radius: 9px;
-  background: #fff;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-surface);
 }
 
 .duplicate-compare header {
@@ -3783,16 +2724,16 @@ async function reset() {
 }
 
 .duplicate-compare__stem {
-  margin: 18px 0;
-  color: #172033;
-  font-size: 13px;
-  font-weight: 650;
+  margin: 16px 0;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-base);
+  font-weight: 600;
   line-height: 1.7;
 }
 
 .duplicate-compare small {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   line-height: 1.7;
 }
 
@@ -3811,15 +2752,16 @@ async function reset() {
   left: 0;
   z-index: 3;
   min-height: 74px;
-  padding: 0 28px;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-top: 1px solid #e5eaf2;
-  background: #fff;
-  box-shadow: 0 -5px 18px rgb(15 23 42 / 5%);
-  color: #64748b;
-  font-size: 11px;
+  border-top: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-glass);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 -6px 20px rgb(15 23 42 / 6%);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
 }
 
 .review-footer > div:last-child {
@@ -3833,8 +2775,8 @@ async function reset() {
 }
 
 .review-footer__summary small {
-  color: #94a3b8;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .review-footer__execution {
@@ -3851,17 +2793,17 @@ async function reset() {
 
 .review-footer__execution small:last-child:not(:first-of-type) {
   grid-column: 1 / -1;
-  color: #b45309;
+  color: var(--tk-warning);
 }
 
 .review-footer__summary .browser-demo-note {
-  color: #b45309;
+  color: var(--tk-warning);
 }
 
 .result-card {
   width: min(760px, 90%);
   margin: 20px auto;
-  padding: 58px 70px;
+  padding: 52px 64px;
   text-align: center;
 }
 
@@ -3872,17 +2814,17 @@ async function reset() {
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: #dcfce7;
-  color: #16a34a;
-  font-size: 42px;
+  background: var(--tk-success-soft);
+  color: var(--tk-success);
+  font-size: 40px;
 }
 
 .result-metrics {
-  margin: 28px 0;
+  margin: 26px 0;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  border-radius: 8px;
-  background: #f8fafc;
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-subtle);
 }
 
 .result-metrics div {
@@ -3892,18 +2834,46 @@ async function reset() {
 }
 
 .result-metrics strong {
-  color: #2563eb;
-  font-size: 24px;
+  color: var(--tk-brand-600);
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-metrics strong.text-danger {
+  color: var(--tk-danger);
+}
+
+.result-metrics strong.text-success {
+  color: var(--tk-success);
+}
+
+.result-metrics strong.text-warning {
+  color: var(--tk-warning);
 }
 
 .result-metrics span {
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .result-actions {
   display: flex;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
+}
+
+.stale-draft-cleanup-notice {
+  margin: 0 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+
+.word-entry-mode {
+  margin-bottom: 14px;
+  display: flex;
+  justify-content: center;
 }
 </style>

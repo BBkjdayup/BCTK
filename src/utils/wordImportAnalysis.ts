@@ -34,33 +34,33 @@ export function buildWordAnalysisLines(
     formulasByParagraph.set(formula.paragraphIndex, entries)
   }
 
+  const emptyFields = new Set(analysis.emptyFieldParagraphs)
   const baseLines = new Map<number, WordAnalysisLine>(analysis.paragraphs
     .map((paragraph) => {
       const paragraphFormulas = formulasByParagraph.get(paragraph.index) ?? []
       const originalCharacters = [...paragraph.text]
       const injected = injectWordImportFormulaTokens(paragraph.text, paragraphFormulas)
-      const leadingTrim = [...injected].length - [...injected.trimStart()].length
-      const trimmed = injected.trim()
-      const trimmedCharacters = [...trimmed]
-      const paragraphImages = (imagesByParagraph.get(paragraph.index) ?? []).map((image) => {
+      const characters = [...injected]
+      const utf16Offset = (offset: number) => {
         const precedingFormulaLength = paragraphFormulas
-          .filter((formula) => formula.textCharOffset < image.textCharOffset)
+          .filter((formula) => formula.textCharOffset < offset)
           .reduce((total, formula) => {
             const tokenLength = [...`\uE000${formula.nodeId}\uE001`].length
             const replacedLength = originalCharacters[formula.textCharOffset] === '\uFFFC' ? 1 : 0
             return total + tokenLength - replacedLength
           }, 0)
-        const charOffset = Math.max(0, image.textCharOffset + precedingFormulaLength - leadingTrim)
-        return {
-          ...image,
-          // Option markers use RegExp indices (UTF-16 units), while the DOCX
-          // reader records Unicode character offsets.
-          textCharOffset: trimmedCharacters.slice(0, charOffset).join('').length,
-        }
-      })
+        const charOffset = Math.max(0, offset + precedingFormulaLength)
+        return characters.slice(0, charOffset).join('').length
+      }
+      const paragraphImages = (imagesByParagraph.get(paragraph.index) ?? []).map(image => ({
+        ...image, textCharOffset:utf16Offset(image.textCharOffset),
+      }))
       return [paragraph.index, {
         paragraphIndex: paragraph.index,
-        text: trimmed,
+        text: injected,
+        ...(analysis.markedExportFields ? { markedExport:true, generatedEmpty:emptyFields.has(paragraph.index) } : {}),
+        ...(paragraph.underlineRanges?.length ? {underlineRanges:paragraph.underlineRanges.map(([a,b],i): [number,number,string?] => [utf16Offset(a),utf16Offset(b),paragraph.underlineStyles?.[i]])} : {}),
+        ...(paragraph.emphasisRanges?.length ? {emphasisRanges:paragraph.emphasisRanges.map(([a,b],i): [number,number,string?] => [utf16Offset(a),utf16Offset(b),paragraph.emphasisStyles?.[i]])} : {}),
         images: paragraphImages,
         tables: [],
       }] as const
@@ -69,6 +69,7 @@ export function buildWordAnalysisLines(
   const tableParagraphIndices = new Set<number>()
   const tablesByFirstParagraph = new Map<number, WordAnalysisTable[]>()
   for (const table of tables) {
+    table.hiddenParagraphs?.forEach(index => tableParagraphIndices.add(index))
     const paragraphIndices = table.rows
       .flatMap((row) => row.flatMap((cell) => cell.paragraphIndices))
     const firstParagraphIndex = paragraphIndices[0]
@@ -79,6 +80,7 @@ export function buildWordAnalysisLines(
       ...(table.columnWidthsPx?.length ? { columnWidthsPx: table.columnWidthsPx } : {}),
       ...(table.rowMinHeightsPx?.some(Boolean) ? { rowMinHeightsPx: table.rowMinHeightsPx } : {}),
       rows: table.rows.map((row) => row.map((cell) => ({
+        gridColumn:cell.gridColumn, colSpan:cell.colSpan, rowSpan:cell.rowSpan,
         lines: cell.paragraphIndices
           .map((index) => baseLines.get(index))
           .filter((line): line is WordAnalysisLine => Boolean(line)),
@@ -105,5 +107,5 @@ export function buildWordAnalysisLines(
           }]
         : []
     })
-    .filter((line) => Boolean(line.text || line.images.length || line.tables?.length))
+
 }

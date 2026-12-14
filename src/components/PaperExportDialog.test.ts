@@ -130,13 +130,31 @@ beforeEach(() => {
 describe('PaperExportDialog', () => {
   it('passes export-only choices separately from the persisted paper snapshot', async () => {
     const content = { schemaVersion: 1 as const, html: '<p>内容</p>', plainText: '内容' }
-    const stored: Paper = { ...paper, status: 'saved', items: [{
-      id: 'item-1', sourceQuestionId: 'question-1', position: 0, snapshot: {
-        id: 'question-1', type: 'short_answer', stem: content, options: [], answer: content, explanation: content,
-        subjectId: 'subject-1', chapterId: 'chapter-1', subjectName: '学科', chapterName: '章节',
-        tags: [], contentVersion: 1, createdAt: 1, updatedAt: 1,
-      },
-    }] }
+    const stored: Paper = {
+      ...paper,
+      status: 'saved',
+      items: [{
+        id: 'item-1',
+        sourceQuestionId: 'question-1',
+        position: 0,
+        snapshot: {
+          id: 'question-1',
+          type: 'short_answer',
+          stem: content,
+          options: [],
+          answer: content,
+          explanation: content,
+          subjectId: 'subject-1',
+          chapterId: 'chapter-1',
+          subjectName: '学科',
+          chapterName: '章节',
+          tags: [],
+          contentVersion: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }],
+    }
     const before = JSON.stringify(stored)
     let finish!: (value: Paper) => void
     const preparePaper = vi.fn(() => new Promise<Paper>((resolve) => { finish = resolve }))
@@ -156,9 +174,12 @@ describe('PaperExportDialog', () => {
     finish(stored)
     await exporting
     expect(mocks.exportPaperDocx).toHaveBeenCalledWith({
-      paperId: stored.id, expectedPaperRowVersion: stored.rowVersion,
-      templateId: template.id, outputPath: 'C:\\isolated-test\\export.docx',
-      title: '本次导出标题', contentMode: 'paper_only',
+      paperId: stored.id,
+      expectedPaperRowVersion: stored.rowVersion,
+      templateId: template.id,
+      outputPath: 'C:\\isolated-test\\export.docx',
+      title: '本次导出标题',
+      contentMode: 'paper_only',
     })
     expect(JSON.stringify(stored)).toBe(before)
     wrapper.unmount()
@@ -186,6 +207,98 @@ describe('PaperExportDialog', () => {
     finishLoading([])
     await flushPromises()
     expect(wrapper.text()).toContain('还没有模板')
+    wrapper.unmount()
+  })
+
+  it('allows direct canvas layout export without any Word template when layout is present', async () => {
+    mocks.listTemplates.mockResolvedValueOnce([])
+    mocks.getSettings.mockResolvedValueOnce({ ...settings, defaultTemplateId: null })
+    const content = { schemaVersion: 1 as const, html: '<p>内容</p>', plainText: '内容' }
+    const paperWithLayout: Paper = {
+      ...paper,
+      status: 'saved',
+      preferredTemplateId: null,
+      layout: {
+        schemaVersion: 1,
+        editor: 'canvas-editor',
+        editorVersion: '0.9.137-zhitiku.10',
+        sourceSignature: 'sig-1',
+        data: { main: [{ value: '期末试卷' }] },
+        options: { width: 794, height: 1123 },
+      },
+      items: [{
+        id: 'item-1',
+        sourceQuestionId: 'question-1',
+        position: 0,
+        snapshot: {
+          id: 'question-1',
+          type: 'short_answer',
+          stem: content,
+          options: [],
+          answer: content,
+          explanation: content,
+          subjectId: 'subject-1',
+          chapterId: 'chapter-1',
+          subjectName: '学科',
+          chapterName: '章节',
+          tags: [],
+          contentVersion: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }],
+    }
+    const preparePaper = vi.fn().mockResolvedValue(paperWithLayout)
+    mocks.exportPaperDocx.mockResolvedValue({ exported: true, diagnostics: [] })
+
+    const wrapper = mountDialog({ paper: paperWithLayout, preparePaper })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('还没有模板')
+    expect(wrapper.text()).toContain('不使用模板（按当前排版直接导出）')
+    expect(wrapper.text()).toContain('本次将严格按照「试卷排版与打印」页面的排版与格式导出 Word')
+
+    const vm = wrapper.vm as any
+    expect(vm.selectedTemplateId).toBe('')
+    vm.outputPath = 'C:\\isolated-test\\canvas-direct.docx'
+    await nextTick()
+    await vm.exportPaper()
+
+    expect(mocks.exportPaperDocx).toHaveBeenCalledWith({
+      paperId: paperWithLayout.id,
+      expectedPaperRowVersion: paperWithLayout.rowVersion,
+      templateId: '',
+      outputPath: 'C:\\isolated-test\\canvas-direct.docx',
+      title: paperWithLayout.title,
+      contentMode: paperWithLayout.exportContentMode,
+    })
+    wrapper.unmount()
+  })
+
+  it('indicates canvas-strict export when matching template and switches hint when export options diverge', async () => {
+    const paperWithTemplateLayout: Paper = {
+      ...paper,
+      preferredTemplateId: template.id,
+      layout: {
+        schemaVersion: 1,
+        editor: 'canvas-editor',
+        editorVersion: '0.9.137-zhitiku.10',
+        sourceSignature: 'sig-2',
+        data: { main: [{ value: '期末试卷' }] },
+        options: {},
+      },
+    }
+    const wrapper = mountDialog({ paper: paperWithTemplateLayout })
+    await flushPromises()
+
+    const vm = wrapper.vm as any
+    expect(vm.selectedTemplateId).toBe(template.id)
+    expect(wrapper.text()).toContain('本次将严格按照「试卷排版与打印」页面的排版与格式导出 Word')
+
+    // 修改导出标题后应提示不再沿用画布局部编辑，而是按所选模板重新排版
+    vm.paperTitle = '临时改名试卷'
+    await nextTick()
+    expect(wrapper.text()).toContain('本次将按所选模板重新生成试卷')
     wrapper.unmount()
   })
 })

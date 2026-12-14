@@ -3,12 +3,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+use crate::infra::{is_symlink_or_reparse_point, lower_hex, now_millis_u64 as now_millis};
 
 use super::{
     BACKUP_FORMAT, BACKUP_FORMAT_VERSION, BackupCreation, BackupError, BackupFileRole,
@@ -76,6 +77,12 @@ struct RawCentralEntry {
     local_header_offset: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PreflightCentralDirectory {
+    central_directory_offset: u64,
+    entries: Vec<RawCentralEntry>,
+}
+
 pub fn create_backup(
     request: &CreateBackupRequest,
     limits: &BackupLimits,
@@ -102,7 +109,7 @@ pub fn create_backup(
             error,
         )
     })?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+    if is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.is_dir() {
         return Err(BackupError::invalid(format!(
             "backup output parent must be a real directory: {}",
             parent.display()
@@ -160,8 +167,14 @@ pub fn create_backup(
 }
 
 pub fn inspect_backup(path: &Path, limits: &BackupLimits) -> BackupResult<BackupInspection> {
-    let (mut archive, archive_size, archive_hash) = open_backup_archive(path, limits)?;
-    let validated = validate_archive(&mut archive, archive_size, archive_hash.clone(), limits)?;
+    let (mut archive, archive_size, archive_hash, preflight) = open_backup_archive(path, limits)?;
+    let validated = validate_archive(
+        &mut archive,
+        archive_size,
+        archive_hash.clone(),
+        &preflight,
+        limits,
+    )?;
     verify_archive_unchanged(archive.into_inner(), archive_size, &archive_hash, limits)?;
     Ok(validated.inspection)
 }
@@ -171,8 +184,15 @@ pub fn extract_backup(
     staging_dir: &Path,
     limits: &BackupLimits,
 ) -> BackupResult<ExtractedBackup> {
-    let (mut archive, archive_size, archive_hash) = open_backup_archive(archive_path, limits)?;
-    let validated = validate_archive(&mut archive, archive_size, archive_hash.clone(), limits)?;
+    let (mut archive, archive_size, archive_hash, preflight) =
+        open_backup_archive(archive_path, limits)?;
+    let validated = validate_archive(
+        &mut archive,
+        archive_size,
+        archive_hash.clone(),
+        &preflight,
+        limits,
+    )?;
     let staging_root = ensure_empty_staging(staging_dir)?;
 
     let extraction = extract_validated_archive(&mut archive, &validated, &staging_root, limits);
@@ -259,7 +279,7 @@ fn checked_regular_file(path: &Path, purpose: &str) -> BackupResult<PathBuf> {
             error,
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
         return Err(BackupError::invalid(format!(
             "{purpose} must be a real regular file: {}",
             path.display()
@@ -287,7 +307,7 @@ fn collect_directory(
             error,
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(BackupError::invalid(format!(
             "{prefix} source must be a real directory: {}",
             root.display()
@@ -350,7 +370,7 @@ fn collect_directory(
                     error,
                 )
             })?;
-            if metadata.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&metadata) {
                 return Err(BackupError::invalid(format!(
                     "backup sources cannot contain symbolic links: {}",
                     path.display()
@@ -413,6 +433,8 @@ fn should_skip_transient_source(prefix: &str, relative: &Path) -> bool {
     let lower = first.to_ascii_lowercase();
     (lower.starts_with(".zt-import-") && lower.ends_with(".partial"))
         || (lower.starts_with(".zt-delete-") && lower.ends_with(".tombstone"))
+        || (lower.starts_with('.')
+            && (lower.ends_with(".importing") || lower.ends_with(".configuring")))
 }
 
 fn create_archive_file(
@@ -454,7 +476,7 @@ fn create_archive_file(
                 error,
             )
         })?;
-        if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        if is_symlink_or_reparse_point(&source_metadata) || !source_metadata.is_file() {
             return Err(BackupError::invalid(format!(
                 "backup source changed into a non-file: {}",
                 source.source_path.display()
@@ -630,7 +652,7 @@ fn ensure_writer_size(writer: &ZipWriter<File>, limits: &BackupLimits) -> Backup
 fn open_backup_archive(
     path: &Path,
     limits: &BackupLimits,
-) -> BackupResult<(ZipArchive<File>, u64, String)> {
+) -> BackupResult<(ZipArchive<File>, u64, String, PreflightCentralDirectory)> {
     require_absolute(path, "backup archive")?;
     require_tqb_extension(path)?;
     let metadata = fs::symlink_metadata(path).map_err(|error| {
@@ -639,7 +661,7 @@ fn open_backup_archive(
             error,
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
         return Err(BackupError::invalid(format!(
             "backup archive must be a real regular file: {}",
             path.display()
@@ -669,25 +691,126 @@ fn open_backup_archive(
             "archive size changed while it was opened",
         ));
     }
-    preflight_standard_zip(&mut file, actual_size, limits)?;
+    let preflight = preflight_standard_zip(&mut file, actual_size, limits)?;
     file.seek(SeekFrom::Start(0)).map_err(|error| {
         BackupError::io(
             format!("cannot rewind backup archive {}", path.display()),
             error,
         )
     })?;
-    Ok((ZipArchive::new(file)?, actual_size, archive_hash))
+    let archive = crate::zip_guard::open_zip_archive_known_zero(file)?;
+    // 打开 ZipArchive 后立即纵深校验中央目录起点、前导偏移与条目总数，
+    // 防止任何异常 EOCD 扫描路径让 zip 内部索引与预检结果分裂。
+    if archive.offset() != 0 {
+        return Err(BackupError::rejected("data appears before the ZIP archive"));
+    }
+    if archive.central_directory_start() != preflight.central_directory_offset {
+        return Err(BackupError::rejected(
+            "ZIP archive central directory start disagrees with preflight inspection",
+        ));
+    }
+    if archive.len() != preflight.entries.len() {
+        return Err(BackupError::rejected(
+            "ZIP archive entry count disagrees with preflight central directory",
+        ));
+    }
+    Ok((archive, actual_size, archive_hash, preflight))
+}
+
+/// 校验 `.tqb` 中央目录条目的 `extra` 字节流：
+/// 1. 严格逐块核验 TLV 边界无截断、无溢出；
+/// 2. 显式拒绝 `0x0001`（ZIP64）、`0x7075`（Info-ZIP UnicodePath）、`0x6375`（Info-ZIP UnicodeComment）
+///    与 `0x9901`（AES 加密），杜绝 `zip` 库覆写元数据或触发异常回退；
+/// 3. 对 `0x000A`（NTFS）与 `0x5455`（ExtendedTimestamp）执行完整结构合法性校验，
+///    确保 `zip-8.6.0` 解析阶段不会因畸形 Extra 报错并触发回退扫描。
+fn validate_central_extra_fields(extra: &[u8]) -> BackupResult<()> {
+    const ZIP64_EXTRA_HEADER_ID: u16 = 0x0001;
+    const NTFS_EXTRA_HEADER_ID: u16 = 0x000a;
+    const EXTENDED_TIMESTAMP_EXTRA_HEADER_ID: u16 = 0x5455;
+    const UNICODE_COMMENT_EXTRA_HEADER_ID: u16 = 0x6375;
+    const UNICODE_PATH_EXTRA_HEADER_ID: u16 = 0x7075;
+    const AES_EXTRA_HEADER_ID: u16 = 0x9901;
+
+    let mut cursor = 0usize;
+    while cursor < extra.len() {
+        if extra.len() - cursor < 4 {
+            return Err(BackupError::rejected(
+                "ZIP central-directory extra field header is truncated",
+            ));
+        }
+        let header_id = le_u16(extra, cursor);
+        let data_size = usize::from(le_u16(extra, cursor + 2));
+        let block_start = cursor + 4;
+        let block_end = block_start.checked_add(data_size).ok_or_else(|| {
+            BackupError::rejected("ZIP central-directory extra field size overflows")
+        })?;
+        if block_end > extra.len() {
+            return Err(BackupError::rejected(
+                "ZIP central-directory extra field extends past declared length",
+            ));
+        }
+        match header_id {
+            ZIP64_EXTRA_HEADER_ID => {
+                return Err(BackupError::rejected(
+                    "ZIP64 extra field (0x0001) is not supported by the .tqb backup format",
+                ));
+            }
+            UNICODE_PATH_EXTRA_HEADER_ID => {
+                return Err(BackupError::rejected(
+                    "Info-ZIP UnicodePath extra field (0x7075) is not supported by the .tqb backup format",
+                ));
+            }
+            UNICODE_COMMENT_EXTRA_HEADER_ID => {
+                return Err(BackupError::rejected(
+                    "Info-ZIP UnicodeComment extra field (0x6375) is not supported by the .tqb backup format",
+                ));
+            }
+            AES_EXTRA_HEADER_ID => {
+                return Err(BackupError::rejected(
+                    "AES encryption extra field (0x9901) is not supported by the .tqb backup format",
+                ));
+            }
+            NTFS_EXTRA_HEADER_ID => {
+                if data_size != 32
+                    || le_u16(extra, block_start + 4) != 0x0001
+                    || le_u16(extra, block_start + 6) != 24
+                {
+                    return Err(BackupError::rejected(
+                        "NTFS extra field (0x000A) has invalid structure",
+                    ));
+                }
+            }
+            EXTENDED_TIMESTAMP_EXTRA_HEADER_ID => {
+                if data_size == 0 {
+                    return Err(BackupError::rejected(
+                        "ExtendedTimestamp extra field (0x5455) is empty",
+                    ));
+                }
+                let flags = extra[block_start];
+                let expected = 1usize + 4usize * (flags.count_ones() as usize);
+                if data_size != 5 && data_size != expected {
+                    return Err(BackupError::rejected(
+                        "ExtendedTimestamp extra field (0x5455) flags and length disagree",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        cursor = block_end;
+    }
+    Ok(())
 }
 
 /// Performs a bounded, ZIP32-only central-directory pass before `zip` is
 /// allowed to allocate its internal index. This catches duplicate raw names,
-/// ZIP64 sentinels and overlapping/local-header ranges that `ZipArchive` would
-/// otherwise normalize or inspect only after allocation.
+/// ZIP64 sentinels, forbidden extra fields (`0x0001` / `0x7075`) and
+/// overlapping/local-header ranges that `ZipArchive` would otherwise normalize
+/// or inspect only after allocation.
 fn preflight_standard_zip(
     file: &mut File,
     archive_size: u64,
     limits: &BackupLimits,
-) -> BackupResult<()> {
+) -> BackupResult<PreflightCentralDirectory> {
     const EOCD_SIGNATURE: u32 = 0x0605_4b50;
     const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
     const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
@@ -703,16 +826,40 @@ fn preflight_standard_zip(
         .map_err(|_| BackupError::rejected("ZIP tail length is not representable"))?;
     let tail_offset = archive_size - tail_len as u64;
     let tail = read_exact_at(file, tail_offset, tail_len, "ZIP end record")?;
-    let eocd_index = (0..=tail_len - EOCD_MIN)
-        .rev()
-        .find(|index| {
-            le_u32(&tail, *index) == EOCD_SIGNATURE
-                && (*index)
+    // `.tqb` 备份格式不允许携带 ZIP 归档注释或未声明尾随字节，因此唯一合法 EOCD 必位于文件最后 22 字节
+    // 且 `comment_len == 0`（其后零字节，上游 zip-8.6.0 逆向扫描第 0 步即命中此处）；
+    // 同时在 `0..eocd_index` 中拒绝恰好包裹至 EOF 的外层嵌套 EOCD（end == tail_len），
+    // 既杜绝外层注释嵌套伪装，又避免压缩 SQLite/图片流偶然出现 `PK\x05\x06` 时误杀合法 `.tqb` 备份。
+    let eocd_index = tail_len - EOCD_MIN;
+    if le_u32(&tail, eocd_index) != EOCD_SIGNATURE || le_u16(&tail, eocd_index + 20) != 0 {
+        let has_commented_eocd = (0..=tail_len - EOCD_MIN).rev().any(|index| {
+            le_u32(&tail, index) == EOCD_SIGNATURE
+                && le_u16(&tail, index + 20) != 0
+                && index
                     .checked_add(EOCD_MIN)
-                    .and_then(|value| value.checked_add(le_u16(&tail, *index + 20) as usize))
+                    .and_then(|value| value.checked_add(usize::from(le_u16(&tail, index + 20))))
                     == Some(tail_len)
-        })
-        .ok_or_else(|| BackupError::rejected("ZIP end-of-central-directory record is missing"))?;
+        });
+        if has_commented_eocd {
+            return Err(BackupError::rejected(
+                "ZIP archive comments are not supported by the .tqb backup format",
+            ));
+        }
+        return Err(BackupError::rejected(
+            "ZIP end-of-central-directory record is missing",
+        ));
+    }
+    if (0..eocd_index).any(|cand| {
+        le_u32(&tail, cand) == EOCD_SIGNATURE
+            && cand
+                .checked_add(EOCD_MIN)
+                .and_then(|value| value.checked_add(usize::from(le_u16(&tail, cand + 20))))
+                == Some(tail_len)
+    }) {
+        return Err(BackupError::rejected(
+            "ZIP archive contains ambiguous nested EOCD signature",
+        ));
+    }
     let eocd_offset = tail_offset + eocd_index as u64;
     let disk_number = le_u16(&tail, eocd_index + 4);
     let central_disk = le_u16(&tail, eocd_index + 6);
@@ -838,12 +985,17 @@ fn preflight_standard_zip(
             .map_err(|error| BackupError::io("cannot read ZIP entry filename", error))?;
         let name = decode_strict_zip_name(&name_bytes, flags)?;
         validate_archive_name(&name, limits)?;
-        if extra_len.saturating_add(comment_len) > 0 {
-            file.seek(SeekFrom::Current(
-                i64::try_from(extra_len.saturating_add(comment_len))
-                    .map_err(|_| BackupError::rejected("ZIP variable header is too large"))?,
-            ))
-            .map_err(|error| BackupError::io("cannot skip ZIP central metadata", error))?;
+        if extra_len > 0 {
+            let mut extra = vec![0u8; extra_len];
+            file.read_exact(&mut extra)
+                .map_err(|error| BackupError::io("cannot read ZIP central extra field", error))?;
+            validate_central_extra_fields(&extra)?;
+        }
+        if comment_len > 0 {
+            file.seek(SeekFrom::Current(i64::try_from(comment_len).map_err(
+                |_| BackupError::rejected("ZIP central comment is too large"),
+            )?))
+            .map_err(|error| BackupError::io("cannot skip ZIP central comment", error))?;
         }
         decoded_names.push(name.clone());
         raw_entries.push(RawCentralEntry {
@@ -866,7 +1018,7 @@ fn preflight_standard_zip(
     validate_no_path_collisions(decoded_names.iter().map(String::as_str))?;
 
     let mut local_spans = Vec::with_capacity(raw_entries.len());
-    for entry in raw_entries {
+    for entry in &raw_entries {
         let fixed = read_exact_at(file, entry.local_header_offset, 30, "ZIP local-file header")?;
         if le_u32(&fixed, 0) != LOCAL_SIGNATURE {
             return Err(BackupError::rejected(format!(
@@ -917,7 +1069,7 @@ fn preflight_standard_zip(
                 entry.name
             )));
         }
-        local_spans.push((entry.local_header_offset, data_end, entry.name));
+        local_spans.push((entry.local_header_offset, data_end, entry.name.as_str()));
     }
     local_spans.sort_by_key(|span| span.0);
     let mut expected_start = 0u64;
@@ -935,7 +1087,10 @@ fn preflight_standard_zip(
             "ZIP contains hidden data between local entries and the central directory",
         ));
     }
-    Ok(())
+    Ok(PreflightCentralDirectory {
+        central_directory_offset: central_offset,
+        entries: raw_entries,
+    })
 }
 
 fn decode_strict_zip_name(bytes: &[u8], flags: u16) -> BackupResult<String> {
@@ -1028,12 +1183,21 @@ fn le_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
+fn compression_method_matches_raw(method: zip::CompressionMethod, raw_code: u16) -> bool {
+    matches!(
+        (raw_code, method),
+        (0, zip::CompressionMethod::Stored) | (8, zip::CompressionMethod::Deflated)
+    )
+}
+
 fn validate_archive<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     archive_size: u64,
     archive_hash: String,
+    preflight: &PreflightCentralDirectory,
     limits: &BackupLimits,
 ) -> BackupResult<ValidatedArchive> {
+    let raw_entries = &preflight.entries;
     if archive.len() > limits.max_entries {
         return Err(BackupError::LimitExceeded {
             resource: "archive entries".to_owned(),
@@ -1044,12 +1208,37 @@ fn validate_archive<R: Read + Seek>(
     if archive.offset() != 0 {
         return Err(BackupError::rejected("data appears before the ZIP archive"));
     }
+    if archive.central_directory_start() != preflight.central_directory_offset {
+        return Err(BackupError::rejected(
+            "ZIP archive central directory start disagrees with preflight inspection",
+        ));
+    }
+    if archive.len() != raw_entries.len() {
+        return Err(BackupError::rejected(
+            "ZIP archive entry count disagrees with preflight central directory",
+        ));
+    }
     let mut entries = BTreeMap::new();
     let mut names = Vec::with_capacity(archive.len());
     let mut total_uncompressed = 0u64;
     let mut payload_uncompressed = 0u64;
-    for index in 0..archive.len() {
+    for (index, raw) in raw_entries.iter().enumerate() {
         let file = archive.by_index_raw(index)?;
+        // 核对 `zip` 解析出的每个条目元数据（含压缩方式）与 `preflight_standard_zip` 逐字节扫描结果完全一致，
+        // 彻底杜绝任何由 extra 字段、次级 EOCD 或其他特性引发的 Parser Differential / 重叠 / 隐藏数据绕过。
+        if file.name_raw() != raw.name_bytes.as_slice()
+            || file.name() != raw.name
+            || file.header_start() != raw.local_header_offset
+            || file.compressed_size() != raw.compressed_size
+            || file.size() != raw.uncompressed_size
+            || file.crc32() != raw.crc32
+            || !compression_method_matches_raw(file.compression(), raw.compression_method)
+        {
+            return Err(BackupError::rejected(format!(
+                "ZIP archive entry metadata disagrees with preflight central directory for {:?}",
+                raw.name
+            )));
+        }
         let name = file.name().to_owned();
         validate_archive_name(&name, limits)?;
         if file.is_dir() {
@@ -1424,7 +1613,7 @@ fn extract_entry<R: Read + Seek>(
         )
     })?;
     if !canonical_destination.starts_with(root)
-        || created_metadata.file_type().is_symlink()
+        || is_symlink_or_reparse_point(&created_metadata)
         || !created_metadata.is_file()
     {
         return Err(BackupError::rejected(format!(
@@ -1508,24 +1697,6 @@ fn path_exists(path: &Path) -> BackupResult<bool> {
             error,
         )),
     }
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
 }
 
 #[cfg(test)]
@@ -1759,5 +1930,498 @@ mod tests {
             bytes[offset..offset + replacement.len()].copy_from_slice(replacement);
         }
         fs::write(path, bytes).unwrap();
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn rewrite_tqb_central_directory<F>(bytes: &[u8], mut mutate_entry: F) -> Vec<u8>
+    where
+        F: FnMut(usize, &[u8], &mut [u8; 46], u64, u64, u64, &mut Vec<u8>),
+    {
+        let eocd_pos = (0..=bytes.len() - 22)
+            .rev()
+            .find(|&pos| {
+                le_u32(bytes, pos) == 0x0605_4b50
+                    && pos + 22 + usize::from(le_u16(bytes, pos + 20)) == bytes.len()
+            })
+            .expect("valid .tqb must contain EOCD");
+        let entry_count = usize::from(le_u16(bytes, eocd_pos + 10));
+        let orig_cd_size = usize::try_from(le_u32(bytes, eocd_pos + 12)).unwrap();
+        let orig_cd_offset = usize::try_from(le_u32(bytes, eocd_pos + 16)).unwrap();
+
+        let mut out = Vec::with_capacity(bytes.len() + 256);
+        out.extend_from_slice(&bytes[..orig_cd_offset]);
+
+        let new_cd_offset = out.len();
+        let mut cursor = orig_cd_offset;
+        for index in 0..entry_count {
+            assert_eq!(le_u32(bytes, cursor), 0x0201_4b50);
+            let mut fixed = [0u8; 46];
+            fixed.copy_from_slice(&bytes[cursor..cursor + 46]);
+            let comp = u64::from(le_u32(&fixed, 20));
+            let uncomp = u64::from(le_u32(&fixed, 24));
+            let name_len = usize::from(le_u16(&fixed, 28));
+            let extra_len = usize::from(le_u16(&fixed, 30));
+            let comment_len = usize::from(le_u16(&fixed, 32));
+            let local_offset = u64::from(le_u32(&fixed, 42));
+
+            let name_start = cursor + 46;
+            let extra_start = name_start + name_len;
+            let comment_start = extra_start + extra_len;
+            let next_cursor = comment_start + comment_len;
+
+            let name_bytes = &bytes[name_start..extra_start];
+            let mut extra = bytes[extra_start..comment_start].to_vec();
+            mutate_entry(
+                index,
+                name_bytes,
+                &mut fixed,
+                uncomp,
+                comp,
+                local_offset,
+                &mut extra,
+            );
+            fixed[30..32].copy_from_slice(&u16::try_from(extra.len()).unwrap().to_le_bytes());
+
+            out.extend_from_slice(&fixed);
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&extra);
+            out.extend_from_slice(&bytes[comment_start..next_cursor]);
+            cursor = next_cursor;
+        }
+        assert_eq!(cursor, orig_cd_offset + orig_cd_size);
+
+        let new_cd_size = out.len() - new_cd_offset;
+        let mut eocd = bytes[eocd_pos..].to_vec();
+        eocd[12..16].copy_from_slice(&u32::try_from(new_cd_size).unwrap().to_le_bytes());
+        eocd[16..20].copy_from_slice(&u32::try_from(new_cd_offset).unwrap().to_le_bytes());
+        out.extend_from_slice(&eocd);
+        out
+    }
+
+    #[test]
+    fn rejects_tqb_central_extra_parser_differentials_and_verifies_valid_backup() {
+        let workspace = TestWorkspace::new();
+        let request = request(&workspace);
+        create_backup(&request, &BackupLimits::default()).unwrap();
+        let valid_bytes = fs::read(&request.output_path).unwrap();
+
+        // 1. 合法 .tqb 正常通过 inspect_backup 与 extract_backup
+        let inspected = inspect_backup(&request.output_path, &BackupLimits::default())
+            .expect("合法 .tqb 必须通过 inspect_backup");
+        assert_eq!(inspected.payload_file_count, 3);
+        let valid_staging = workspace.path("valid-staging");
+        fs::create_dir(&valid_staging).unwrap();
+        let extracted = extract_backup(
+            &request.output_path,
+            &valid_staging,
+            &BackupLimits::default(),
+        )
+        .expect("合法 .tqb 必须通过 extract_backup");
+        assert_eq!(
+            fs::read(&extracted.database_path).unwrap(),
+            b"sqlite snapshot"
+        );
+
+        // 读取第 0 条目的真实偏移与压缩长度，用于构造 0x0001 重叠重定向样本
+        let (entry0_offset, entry0_comp, entry0_uncomp) = {
+            let mut archive = ZipArchive::new(Cursor::new(&valid_bytes)).unwrap();
+            let file = archive.by_index_raw(0).unwrap();
+            (file.header_start(), file.compressed_size(), file.size())
+        };
+
+        // 2. 中央目录附加 24B 0x0001（伪造 compressed_size / local_header_offset 重叠重定向）
+        //    -> inspect_backup 与 extract_backup 均必须明确拒收
+        let forged_zip64_bytes = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _uncomp, _comp, _offset, extra| {
+                if index == 1 {
+                    extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                    extra.extend_from_slice(&24u16.to_le_bytes());
+                    extra.extend_from_slice(&entry0_uncomp.to_le_bytes());
+                    extra.extend_from_slice(&entry0_comp.to_le_bytes());
+                    extra.extend_from_slice(&entry0_offset.to_le_bytes());
+                }
+            },
+        );
+        // 实证该样本在 zip-8.6.0 下确实触发了重叠重定向 Parser Differential
+        {
+            let mut archive = ZipArchive::new(Cursor::new(&forged_zip64_bytes)).unwrap();
+            let redirected = archive.by_index_raw(1).unwrap();
+            assert_eq!(
+                redirected.header_start(),
+                entry0_offset,
+                "zip-8.6.0 会采信 24B 0x0001 将条目 1 重定向到条目 0 的本地头"
+            );
+            assert_eq!(redirected.compressed_size(), entry0_comp);
+        }
+        let forged_zip64_path = workspace.path("forged-zip64-extra.tqb");
+        fs::write(&forged_zip64_path, &forged_zip64_bytes).unwrap();
+        let err = inspect_backup(&forged_zip64_path, &BackupLimits::default())
+            .expect_err("带 0x0001 子块的 .tqb 必须被 inspect_backup 拒收");
+        assert!(
+            matches!(&err, BackupError::Rejected(reason) if reason.contains("0x0001")),
+            "期望 Rejected(0x0001)，实际：{err:?}"
+        );
+        let zip64_staging = workspace.path("zip64-staging");
+        fs::create_dir(&zip64_staging).unwrap();
+        let err = extract_backup(&forged_zip64_path, &zip64_staging, &BackupLimits::default())
+            .expect_err("带 0x0001 子块的 .tqb 必须被 extract_backup 拒收");
+        assert!(
+            matches!(&err, BackupError::Rejected(reason) if reason.contains("0x0001")),
+            "期望 Rejected(0x0001)，实际：{err:?}"
+        );
+
+        // 3. 中央目录附加 0x7075（Info-ZIP UnicodePath 覆写文件名）
+        //    -> inspect_backup 与 extract_backup 均必须明确拒收
+        let overridden_name = b"resources/images/overridden.png";
+        let forged_unicode_bytes = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, name_bytes, _fixed, _uncomp, _comp, _offset, extra| {
+                if index == 1 {
+                    let crc = crc32_ieee(name_bytes);
+                    let block_len = u16::try_from(1 + 4 + overridden_name.len()).unwrap();
+                    extra.extend_from_slice(&0x7075u16.to_le_bytes());
+                    extra.extend_from_slice(&block_len.to_le_bytes());
+                    extra.push(1u8); // Info-ZIP UnicodePath version
+                    extra.extend_from_slice(&crc.to_le_bytes());
+                    extra.extend_from_slice(overridden_name);
+                }
+            },
+        );
+        // 实证该样本在 zip-8.6.0 下确实用 0x7075 覆写了文件名
+        {
+            let mut archive = ZipArchive::new(Cursor::new(&forged_unicode_bytes)).unwrap();
+            let file = archive.by_index_raw(1).unwrap();
+            assert_eq!(
+                file.name(),
+                "resources/images/overridden.png",
+                "zip-8.6.0 会采信合法 CRC32 的 0x7075 覆写文件名"
+            );
+        }
+        let forged_unicode_path = workspace.path("forged-unicode-path.tqb");
+        fs::write(&forged_unicode_path, &forged_unicode_bytes).unwrap();
+        let err = inspect_backup(&forged_unicode_path, &BackupLimits::default())
+            .expect_err("带 0x7075 子块的 .tqb 必须被 inspect_backup 拒收");
+        assert!(
+            matches!(&err, BackupError::Rejected(reason) if reason.contains("0x7075")),
+            "期望 Rejected(0x7075)，实际：{err:?}"
+        );
+        let unicode_staging = workspace.path("unicode-staging");
+        fs::create_dir(&unicode_staging).unwrap();
+        let err = extract_backup(
+            &forged_unicode_path,
+            &unicode_staging,
+            &BackupLimits::default(),
+        )
+        .expect_err("带 0x7075 子块的 .tqb 必须被 extract_backup 拒收");
+        assert!(
+            matches!(&err, BackupError::Rejected(reason) if reason.contains("0x7075")),
+            "期望 Rejected(0x7075)，实际：{err:?}"
+        );
+
+        // 4. 截断或越界的中央目录 extra TLV 子块也必须被明确拒收
+        let truncated_extra_bytes = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _uncomp, _comp, _offset, extra| {
+                if index == 0 {
+                    // 声明 data_size = 16 但实际只写入 2 字节，触发边界越界校验
+                    extra.extend_from_slice(&0x5555u16.to_le_bytes());
+                    extra.extend_from_slice(&16u16.to_le_bytes());
+                    extra.extend_from_slice(&[0xaa, 0xbb]);
+                }
+            },
+        );
+        let truncated_extra_path = workspace.path("truncated-extra.tqb");
+        fs::write(&truncated_extra_path, &truncated_extra_bytes).unwrap();
+        assert!(matches!(
+            inspect_backup(&truncated_extra_path, &BackupLimits::default()),
+            Err(BackupError::Rejected { .. })
+        ));
+
+        // 5. 纵深防御：验证 validate_archive 对 preflight（含中央目录偏移与压缩方式）的严格核对
+        let (mut archive, archive_size, archive_hash, preflight) =
+            open_backup_archive(&request.output_path, &BackupLimits::default()).unwrap();
+        let mut tampered_cd_offset = preflight.clone();
+        tampered_cd_offset.central_directory_offset += 1;
+        assert!(matches!(
+            validate_archive(
+                &mut archive,
+                archive_size,
+                archive_hash.clone(),
+                &tampered_cd_offset,
+                &BackupLimits::default(),
+            ),
+            Err(BackupError::Rejected { .. })
+        ));
+        let mut tampered_method = preflight.clone();
+        tampered_method.entries[0].compression_method = 0; // 实际为 Deflated(8)
+        assert!(matches!(
+            validate_archive(
+                &mut archive,
+                archive_size,
+                archive_hash.clone(),
+                &tampered_method,
+                &BackupLimits::default(),
+            ),
+            Err(BackupError::Rejected { .. })
+        ));
+        let mut tampered_entries = preflight.clone();
+        tampered_entries.entries[0].local_header_offset += 1;
+        assert!(matches!(
+            validate_archive(
+                &mut archive,
+                archive_size,
+                archive_hash.clone(),
+                &tampered_entries,
+                &BackupLimits::default(),
+            ),
+            Err(BackupError::Rejected { .. })
+        ));
+        let mut tampered_name_entries = preflight.clone();
+        tampered_name_entries.entries[0].name_bytes = b"tampered/path".to_vec();
+        assert!(matches!(
+            validate_archive(
+                &mut archive,
+                archive_size,
+                archive_hash.clone(),
+                &tampered_name_entries,
+                &BackupLimits::default(),
+            ),
+            Err(BackupError::Rejected { .. })
+        ));
+        let mut truncated_entries = preflight;
+        truncated_entries.entries.pop();
+        assert!(matches!(
+            validate_archive(
+                &mut archive,
+                archive_size,
+                archive_hash,
+                &truncated_entries,
+                &BackupLimits::default(),
+            ),
+            Err(BackupError::Rejected { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_tqb_archive_comment_and_nested_secondary_eocd_with_padding() {
+        let workspace = TestWorkspace::new();
+        let request = request(&workspace);
+        create_backup(&request, &BackupLimits::default()).unwrap();
+        let valid_bytes = fs::read(&request.output_path).unwrap();
+
+        // 1. 携带非空注释的 .tqb 必须被明确拒收
+        let mut commented = valid_bytes.clone();
+        let eocd_pos = commented.len() - 22;
+        let comment = b"unexpected comment";
+        commented[eocd_pos + 20..eocd_pos + 22]
+            .copy_from_slice(&u16::try_from(comment.len()).unwrap().to_le_bytes());
+        commented.extend_from_slice(comment);
+        let commented_path = workspace.path("commented.tqb");
+        fs::write(&commented_path, &commented).unwrap();
+        let err = inspect_backup(&commented_path, &BackupLimits::default())
+            .expect_err("带归档注释的 .tqb 必须被拒收");
+        assert!(
+            matches!(&err, BackupError::Rejected(reason) if reason.contains("comments are not supported")),
+            "{err:?}"
+        );
+
+        // 2. 真 EOCD 注释内嵌次级 EOCD_fake（comment_len = 0）+ 1 字节 0x00 填充：
+        //    实证 zip-8.6.0 宽松逆向扫描会率先命中 EOCD_fake（把备份看成 0 条目），
+        //    而 inspect_backup 与 extract_backup 必须在进入 ZipArchive::new 前直接拒收。
+        let mut nested_padded = valid_bytes.clone();
+        let real_eocd_pos = nested_padded.len() - 22;
+        let mut fake_eocd = [0u8; 22];
+        fake_eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        nested_padded[real_eocd_pos + 20..real_eocd_pos + 22].copy_from_slice(&23u16.to_le_bytes());
+        nested_padded.extend_from_slice(&fake_eocd);
+        nested_padded.push(0x00);
+        {
+            let archive = ZipArchive::new(Cursor::new(&nested_padded)).unwrap();
+            assert_eq!(
+                archive.len(),
+                0,
+                "实证 zip-8.6.0 会优先命中注释内带 1B 填充的 EOCD_fake"
+            );
+        }
+        let nested_path = workspace.path("nested-eocd.tqb");
+        fs::write(&nested_path, &nested_padded).unwrap();
+        assert!(matches!(
+            inspect_backup(&nested_path, &BackupLimits::default()),
+            Err(BackupError::Rejected { .. })
+        ));
+        let staging = workspace.path("nested-staging");
+        fs::create_dir(&staging).unwrap();
+        assert!(matches!(
+            extract_backup(&nested_path, &staging, &BackupLimits::default()),
+            Err(BackupError::Rejected { .. })
+        ));
+
+        // 3. 尾窗内真 EOCD 之前存在恰好包裹至 EOF 的外层嵌套 EOCD（cand + 22 + cand_comment == tail_len）
+        //    -> 必须被 preflight_standard_zip 直接拒收。
+        let outer_wrapping = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _uncomp, _comp, _offset, extra| {
+                if index == 0 {
+                    let mut inner_eocd = [0u8; 22];
+                    inner_eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+                    extra.extend_from_slice(&0x5555u16.to_le_bytes());
+                    extra.extend_from_slice(&22u16.to_le_bytes());
+                    extra.extend_from_slice(&inner_eocd);
+                }
+            },
+        );
+        let mut outer_wrapping = outer_wrapping;
+        let inner_sig_pos = outer_wrapping
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x05, 0x06])
+            .expect("should find embedded EOCD signature");
+        let wrapping_comment_len =
+            u16::try_from(outer_wrapping.len() - inner_sig_pos - 22).unwrap();
+        outer_wrapping[inner_sig_pos + 20..inner_sig_pos + 22]
+            .copy_from_slice(&wrapping_comment_len.to_le_bytes());
+        let inner_path = workspace.path("outer-wrapping-eocd.tqb");
+        fs::write(&inner_path, &outer_wrapping).unwrap();
+        let inner_err = inspect_backup(&inner_path, &BackupLimits::default())
+            .expect_err("尾窗内含外层嵌套包裹 EOCD 的 .tqb 必须被拒收");
+        assert!(
+            matches!(&inner_err, BackupError::Rejected(reason) if reason.contains("nested EOCD")),
+            "{inner_err:?}"
+        );
+
+        // 4. 备份尾窗内（真 EOCD 之前）偶然包含未包裹至 EOF 的字面量 PK\x05\x06 时，
+        //    zip-8.6.0 逆向扫描第 0 步即命中末尾真 EOCD，inspect_backup 必须正常放行不得误杀合法 `.tqb` 备份。
+        let benign_with_sig = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _uncomp, _comp, _offset, extra| {
+                if index == 0 {
+                    let mut inner_sig = [0u8; 22];
+                    inner_sig[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+                    extra.extend_from_slice(&0x5555u16.to_le_bytes());
+                    extra.extend_from_slice(&22u16.to_le_bytes());
+                    extra.extend_from_slice(&inner_sig);
+                }
+            },
+        );
+        let benign_sig_path = workspace.path("benign-inner-sig.tqb");
+        fs::write(&benign_sig_path, &benign_with_sig).unwrap();
+        assert!(
+            inspect_backup(&benign_sig_path, &BackupLimits::default()).is_ok(),
+            "真 EOCD 之前偶然含非包裹字面量 PK\\x05\\x06 时不得误杀合法备份"
+        );
+    }
+
+    #[test]
+    fn validates_non_core_central_extra_fields_in_tqb_backups() {
+        let workspace = TestWorkspace::new();
+        let request = request(&workspace);
+        create_backup(&request, &BackupLimits::default()).unwrap();
+        let valid_bytes = fs::read(&request.output_path).unwrap();
+
+        // 1. 拒绝 0x6375 (UnicodeComment) 与 0x9901 (AES)
+        let mut unicode_comment_extra = Vec::new();
+        unicode_comment_extra.extend_from_slice(&0x6375u16.to_le_bytes());
+        unicode_comment_extra.extend_from_slice(&5u16.to_le_bytes());
+        unicode_comment_extra.extend_from_slice(&[1, 0, 0, 0, 0]);
+        let bad_uc = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _u, _c, _o, extra| {
+                if index == 0 {
+                    extra.extend_from_slice(&unicode_comment_extra);
+                }
+            },
+        );
+        let bad_uc_path = workspace.path("bad-uc.tqb");
+        fs::write(&bad_uc_path, &bad_uc).unwrap();
+        let err = inspect_backup(&bad_uc_path, &BackupLimits::default())
+            .expect_err("携带 0x6375 的 .tqb 必须被拒收");
+        assert!(matches!(&err, BackupError::Rejected(msg) if msg.contains("0x6375")));
+
+        let mut aes_extra = Vec::new();
+        aes_extra.extend_from_slice(&0x9901u16.to_le_bytes());
+        aes_extra.extend_from_slice(&7u16.to_le_bytes());
+        aes_extra.extend_from_slice(&[2, 0, b'A', b'E', 3, 8, 0]);
+        let bad_aes = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _u, _c, _o, extra| {
+                if index == 0 {
+                    extra.extend_from_slice(&aes_extra);
+                }
+            },
+        );
+        let bad_aes_path = workspace.path("bad-aes.tqb");
+        fs::write(&bad_aes_path, &bad_aes).unwrap();
+        let err = inspect_backup(&bad_aes_path, &BackupLimits::default())
+            .expect_err("携带 0x9901 的 .tqb 必须被拒收");
+        assert!(matches!(&err, BackupError::Rejected(msg) if msg.contains("0x9901")));
+
+        // 2. 拒绝畸形 0x000A (NTFS) 与 0x5455 (ExtendedTimestamp)
+        let bad_ntfs = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _u, _c, _o, extra| {
+                if index == 0 {
+                    extra.extend_from_slice(&0x000au16.to_le_bytes());
+                    extra.extend_from_slice(&4u16.to_le_bytes());
+                    extra.extend_from_slice(&[0; 4]);
+                }
+            },
+        );
+        let bad_ntfs_path = workspace.path("bad-ntfs.tqb");
+        fs::write(&bad_ntfs_path, &bad_ntfs).unwrap();
+        assert!(matches!(
+            inspect_backup(&bad_ntfs_path, &BackupLimits::default()),
+            Err(BackupError::Rejected(msg)) if msg.contains("0x000A")
+        ));
+
+        let bad_ts = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _u, _c, _o, extra| {
+                if index == 0 {
+                    extra.extend_from_slice(&0x5455u16.to_le_bytes());
+                    extra.extend_from_slice(&2u16.to_le_bytes());
+                    extra.extend_from_slice(&[0x01, 0x00]);
+                }
+            },
+        );
+        let bad_ts_path = workspace.path("bad-ts.tqb");
+        fs::write(&bad_ts_path, &bad_ts).unwrap();
+        assert!(matches!(
+            inspect_backup(&bad_ts_path, &BackupLimits::default()),
+            Err(BackupError::Rejected(msg)) if msg.contains("0x5455")
+        ));
+
+        // 3. 合法 0x5455 与 0x000A 必须正常放行
+        let good_extra = rewrite_tqb_central_directory(
+            &valid_bytes,
+            |index, _name, _fixed, _u, _c, _o, extra| {
+                if index == 0 {
+                    extra.extend_from_slice(&0x5455u16.to_le_bytes());
+                    extra.extend_from_slice(&5u16.to_le_bytes());
+                    extra.push(0x01);
+                    extra.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+                    extra.extend_from_slice(&0x000au16.to_le_bytes());
+                    extra.extend_from_slice(&32u16.to_le_bytes());
+                    extra.extend_from_slice(&0u32.to_le_bytes());
+                    extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                    extra.extend_from_slice(&24u16.to_le_bytes());
+                    extra.extend_from_slice(&[0u8; 24]);
+                }
+            },
+        );
+        let good_extra_path = workspace.path("good-extra.tqb");
+        fs::write(&good_extra_path, &good_extra).unwrap();
+        inspect_backup(&good_extra_path, &BackupLimits::default())
+            .expect("携带合法 0x5455 与 0x000A 的 .tqb 必须正常放行");
     }
 }

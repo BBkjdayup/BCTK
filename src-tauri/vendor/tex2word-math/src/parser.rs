@@ -66,20 +66,44 @@ pub enum Node {
     /// A binomial coefficient (`\binom{n}{k}`): parentheses over a bar-less
     /// fraction.
     Binom(Box<Node>, Box<Node>),
+    /// An over/under grouping character (`\overbrace`/`\underbrace` -> `m:groupChr`).
+    GroupChr {
+        chr: char,
+        pos: &'static str,
+        base: Box<Node>,
+    },
+    /// Upper or lower limit (`\overset`/`\underset` -> `m:limUpp`/`m:limLow`).
+    Limit {
+        upper: bool,
+        base: Box<Node>,
+        limit: Box<Node>,
+    },
+    /// A boxed expression (`\boxed` -> `m:box`).
+    Boxed(Box<Node>),
 }
 
 /// Maximum nesting depth the parser will descend before bailing out. Deeply
 /// nested input (e.g. thousands of nested `\frac`/`{`/`\left`) would otherwise
 /// overflow the stack; past this depth the remaining content is dropped.
 const MAX_DEPTH: usize = 64;
+/// 单矩阵最大行数上限，防止稀疏矩阵在 OMML 渲染时触发矩形填充放大。
+const MAX_MATRIX_ROWS: usize = 64;
+/// 单矩阵最大列数上限（对齐 Word OMML 单矩阵最大 63 列的限制）。
+const MAX_MATRIX_COLS: usize = 63;
+/// 单矩阵矩形填充后允许的最大单元格总数。
+const MAX_MATRIX_CELLS: usize = 1_024;
+/// 整个公式（含嵌套矩阵）累计矩形填充单元格总数上限。
+const MAX_TOTAL_MATRIX_CELLS: usize = 2_048;
 
 /// Parse a LaTeX math string into a [`Node::Row`].
 pub fn parse(latex: &str) -> Node {
-    parse_with_depth(latex, 0).0
+    let mut matrix_cells = 0usize;
+    parse_with_depth(latex, 0, &mut matrix_cells).0
 }
 
 pub fn parse_checked(latex: &str) -> Result<Node, String> {
-    let (node, error) = parse_with_depth(latex, 0);
+    let mut matrix_cells = 0usize;
+    let (node, error) = parse_with_depth(latex, 0, &mut matrix_cells);
     match error {
         Some(error) => Err(error),
         None => Ok(node),
@@ -89,11 +113,12 @@ pub fn parse_checked(latex: &str) -> Result<Node, String> {
 /// Parse a sub-string seeded with the caller's current nesting depth, so that
 /// recursion crossing a fresh sub-parser (`\left…\right`, matrix cells) still
 /// counts toward [`MAX_DEPTH`] and cannot overflow the stack.
-fn parse_with_depth(latex: &str, depth: usize) -> (Node, Option<String>) {
+fn parse_with_depth(latex: &str, depth: usize, matrix_cells: &mut usize) -> (Node, Option<String>) {
     let mut p = Parser {
         s: latex.chars().collect(),
         i: 0,
         depth,
+        matrix_cells,
         error: None,
     };
     let node = p.parse_row();
@@ -103,14 +128,15 @@ fn parse_with_depth(latex: &str, depth: usize) -> (Node, Option<String>) {
     (node, p.error)
 }
 
-struct Parser {
+struct Parser<'a> {
     s: Vec<char>,
     i: usize,
     depth: usize,
+    matrix_cells: &'a mut usize,
     error: Option<String>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn fail(&mut self, message: impl Into<String>) {
         if self.error.is_none() {
             self.error = Some(message.into());
@@ -118,7 +144,7 @@ impl Parser {
     }
 
     fn fragment(&mut self, source: &str) -> Node {
-        let (node, error) = parse_with_depth(source, self.depth);
+        let (node, error) = parse_with_depth(source, self.depth, self.matrix_cells);
         if let Some(error) = error {
             self.fail(error);
         }
@@ -205,6 +231,14 @@ impl Parser {
         let mut sup: Option<Box<Node>> = None;
         loop {
             self.skip_space();
+            if self.at_command("limits") {
+                self.i += 7;
+                continue;
+            }
+            if self.at_command("nolimits") {
+                self.i += 9;
+                continue;
+            }
             match self.peek() {
                 Some('^') => {
                     if sup.is_some() {
@@ -306,6 +340,7 @@ impl Parser {
             ]),
             "bmod" => Node::Upright("mod".into()),
             "left" => self.parse_delim(),
+            "middle" => Node::Run(self.read_delim()),
             "right" => {
                 self.fail(r"\right 缺少对应的 \left");
                 Node::Run(String::new())
@@ -324,6 +359,36 @@ impl Parser {
                 top: false,
                 base: Box::new(self.parse_atom()),
             },
+            "overbrace" => Node::GroupChr {
+                chr: '⏞',
+                pos: "top",
+                base: Box::new(self.parse_atom()),
+            },
+            "underbrace" => Node::GroupChr {
+                chr: '⏟',
+                pos: "bot",
+                base: Box::new(self.parse_atom()),
+            },
+            "overset" => {
+                let limit = Box::new(self.parse_atom());
+                let base = Box::new(self.parse_atom());
+                Node::Limit {
+                    upper: true,
+                    base,
+                    limit,
+                }
+            }
+            "underset" => {
+                let limit = Box::new(self.parse_atom());
+                let base = Box::new(self.parse_atom());
+                Node::Limit {
+                    upper: false,
+                    base,
+                    limit,
+                }
+            }
+            "boxed" => Node::Boxed(Box::new(self.parse_atom())),
+            "limits" | "nolimits" => Node::Run(String::new()),
             _ => {
                 if let Some(chr) = math_accent(&name) {
                     Node::Accent {
@@ -436,6 +501,14 @@ impl Parser {
         let mut sup = None;
         loop {
             self.skip_space();
+            if self.at_command("limits") {
+                self.i += 7;
+                continue;
+            }
+            if self.at_command("nolimits") {
+                self.i += 9;
+                continue;
+            }
             match self.peek() {
                 Some('_') => {
                     if sub.is_some() {
@@ -493,6 +566,11 @@ impl Parser {
         let start = self.i;
         let mut depth = 1;
         while self.i < self.s.len() {
+            if self.s[self.i] == '\\' && self.s.get(self.i + 1) == Some(&'\\') {
+                // `\\` 是换行命令，整体跳过两个反斜杠，避免 `\\right` 的第二个反斜杠误匹配 `\right`。
+                self.i += 2;
+                continue;
+            }
             if self.at_command("left") {
                 depth += 1;
                 self.i += 5; // "\left"
@@ -602,7 +680,38 @@ impl Parser {
             }
         }
         let body = self.read_env_body(raw.trim());
-        let rows = split_matrix(&body)
+        let raw_rows = split_matrix(&body);
+        if body.trim().is_empty() || raw_rows.is_empty() {
+            self.fail("矩阵内容不能为空");
+            return Node::Matrix {
+                rows: Vec::new(),
+                delim: matrix_delim(&env),
+            };
+        }
+        let nrows = raw_rows.len();
+        let ncols = raw_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let rect_cells = nrows.saturating_mul(ncols);
+        if nrows > MAX_MATRIX_ROWS || ncols > MAX_MATRIX_COLS || rect_cells > MAX_MATRIX_CELLS {
+            self.fail(format!(
+                "矩阵规模（{nrows} 行 × {ncols} 列）超过安全上限（最多 {MAX_MATRIX_ROWS} 行、{MAX_MATRIX_COLS} 列且总格数不超过 {MAX_MATRIX_CELLS}）"
+            ));
+            return Node::Matrix {
+                rows: Vec::new(),
+                delim: matrix_delim(&env),
+            };
+        }
+        let next_total_cells = self.matrix_cells.saturating_add(rect_cells);
+        if next_total_cells > MAX_TOTAL_MATRIX_CELLS {
+            self.fail(format!(
+                "公式中矩阵累计单元格总数超过安全上限（{MAX_TOTAL_MATRIX_CELLS}）"
+            ));
+            return Node::Matrix {
+                rows: Vec::new(),
+                delim: matrix_delim(&env),
+            };
+        }
+        *self.matrix_cells = next_total_cells;
+        let rows: Vec<Vec<Node>> = raw_rows
             .into_iter()
             .map(|row| {
                 row.into_iter()
@@ -623,6 +732,11 @@ impl Parser {
         let start = self.i;
         let mut depth = 1;
         while self.i < self.s.len() {
+            if self.s[self.i] == '\\' && self.s.get(self.i + 1) == Some(&'\\') {
+                // `\\` 是换行命令，整体跳过两个反斜杠，避免 `\\end{env}` / `\\begin{env}` 误匹配环境边界。
+                self.i += 2;
+                continue;
+            }
             if self.matches(&bpat) {
                 depth += 1;
                 self.i += bpat.len();
@@ -678,19 +792,32 @@ impl Parser {
         }
     }
 
-    /// Read a `[ … ]` optional group and parse its content as math.
+    /// Read a `[ … ]` optional group and parse its content as math (nesting-aware).
     fn read_bracket(&mut self) -> Node {
         self.i += 1; // consume '['
         let start = self.i;
-        while self.peek().is_some() && self.peek() != Some(']') {
+        let mut depth = 1usize;
+        while self.i < self.s.len() {
+            match self.s[self.i] {
+                '\\' => {
+                    self.i = (self.i + 2).min(self.s.len());
+                    continue;
+                }
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner: String = self.s[start..self.i].iter().collect();
+                        self.i += 1;
+                        return self.fragment(&inner);
+                    }
+                }
+                _ => {}
+            }
             self.i += 1;
         }
-        let inner: String = self.s[start..self.i].iter().collect();
-        if self.peek() == Some(']') {
-            self.i += 1;
-        } else {
-            self.fail("根式的方括号未闭合");
-        }
+        let inner: String = self.s[start..].iter().collect();
+        self.fail("根式的方括号未闭合");
         self.fragment(&inner)
     }
 }
@@ -718,6 +845,131 @@ fn flatten_text(node: &Node) -> Option<String> {
     }
 }
 
+/// 判定 `\\` 后的 `[...]` 内部切片是否为合法的 TeX 间距长度参数
+/// （如 `6pt`、`-2mm`、`0.5em`、`1.5\baselineskip`、`\jot`、`6pt plus 2pt minus 1pt`）。
+fn is_tex_spacing_arg(chars: &[char]) -> bool {
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < chars.len() && matches!(chars[*p], ' ' | '\n' | '\t' | '\r') {
+            *p += 1;
+        }
+    };
+    let consume_dimen = |p: &mut usize| -> bool {
+        skip_ws(p);
+        while *p < chars.len() && matches!(chars[*p], '+' | '-') {
+            *p += 1;
+            skip_ws(p);
+        }
+        let mut digits = 0usize;
+        let mut dots = 0usize;
+        while *p < chars.len() {
+            match chars[*p] {
+                '0'..='9' => {
+                    digits += 1;
+                    *p += 1;
+                }
+                '.' if dots == 0 => {
+                    dots += 1;
+                    *p += 1;
+                }
+                _ => break,
+            }
+        }
+        skip_ws(p);
+        if *p >= chars.len() {
+            return false;
+        }
+        // 分支 1：TeX 长度宏（如 `\baselineskip`、`\jot`、`\medskipamount`）
+        if chars[*p] == '\\' {
+            *p += 1;
+            let cmd_start = *p;
+            while *p < chars.len() && chars[*p].is_ascii_alphabetic() {
+                *p += 1;
+            }
+            if *p == cmd_start {
+                return false;
+            }
+            let cmd: String = chars[cmd_start..*p].iter().collect();
+            return matches!(
+                cmd.as_str(),
+                "jot"
+                    | "baselineskip"
+                    | "normalbaselineskip"
+                    | "lineskip"
+                    | "parskip"
+                    | "smallskipamount"
+                    | "medskipamount"
+                    | "bigskipamount"
+                    | "arraycolsep"
+                    | "tabcolsep"
+                    | "doublerulesep"
+                    | "fboxsep"
+                    | "quad"
+                    | "qquad"
+            );
+        }
+        // 分支 2：数字系数 + 常见 TeX 长度单位（兼容可选 `true` 前缀）
+        if digits == 0 {
+            return false;
+        }
+        let unit_start = *p;
+        while *p < chars.len() && chars[*p].is_ascii_alphabetic() {
+            *p += 1;
+        }
+        let unit: String = chars[unit_start..*p].iter().collect();
+        let unit_lower = if unit.eq_ignore_ascii_case("true") {
+            skip_ws(p);
+            let real_start = *p;
+            while *p < chars.len() && chars[*p].is_ascii_alphabetic() {
+                *p += 1;
+            }
+            chars[real_start..*p]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase()
+        } else {
+            let lower = unit.to_ascii_lowercase();
+            lower.strip_prefix("true").unwrap_or(&lower).to_owned()
+        };
+        matches!(
+            unit_lower.as_str(),
+            "pt" | "em"
+                | "ex"
+                | "mm"
+                | "cm"
+                | "in"
+                | "mu"
+                | "bp"
+                | "dd"
+                | "cc"
+                | "sp"
+                | "pc"
+                | "px"
+        )
+    };
+
+    if !consume_dimen(&mut pos) {
+        return false;
+    }
+    loop {
+        skip_ws(&mut pos);
+        if pos == chars.len() {
+            return true;
+        }
+        let kw_start = pos;
+        while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        let kw: String = chars[kw_start..pos].iter().collect();
+        if !matches!(kw.as_str(), "plus" | "minus") {
+            return false;
+        }
+        if !consume_dimen(&mut pos) {
+            return false;
+        }
+    }
+}
+
 /// Split a matrix/aligned body into rows (top-level `\\`) of cells (top-level
 /// `&`), parsing each cell as math. Trailing empty rows (from a final `\\`) drop.
 fn split_matrix(body: &str) -> Vec<Vec<String>> {
@@ -731,17 +983,34 @@ fn split_matrix(body: &str) -> Vec<Vec<String>> {
         let c = s[i];
         if c == '\\' {
             if i + 1 < n && s[i + 1] == '\\' && depth == 0 && environment_depth == 0 {
-                // row break; skip an optional [spacing] argument
+                // 行分隔符 `\\`：仅当后续 `[...]` 为合法闭合的 TeX 间距参数时才消耗该方括号；
+                // 遇未闭合或数学区间 `[0, 1)`、`[0, 1]` 时回退至 `i + 2`，完整保留下一行正文。
                 let mut j = i + 2;
                 while j < n && matches!(s[j], ' ' | '\n' | '\t' | '\r') {
                     j += 1;
                 }
                 if j < n && s[j] == '[' {
-                    while j < n && s[j] != ']' {
-                        j += 1;
+                    let bracket_start = j;
+                    let mut k = bracket_start + 1;
+                    let mut close_idx = None;
+                    while k < n {
+                        match s[k] {
+                            ']' => {
+                                close_idx = Some(k);
+                                break;
+                            }
+                            '&' | '[' | '{' | '}' | '(' | ')' => break,
+                            '\\' if k + 1 < n && s[k + 1] == '\\' => break,
+                            _ => k += 1,
+                        }
                     }
-                    if j < n {
-                        j += 1;
+                    match close_idx {
+                        Some(end) if is_tex_spacing_arg(&s[bracket_start + 1..end]) => {
+                            j = end + 1;
+                        }
+                        _ => {
+                            j = i + 2;
+                        }
                     }
                 }
                 rows.push(vec![String::new()]);
@@ -820,6 +1089,8 @@ fn math_accent(name: &str) -> Option<char> {
         "tilde" | "widetilde" => '\u{0303}',
         "bar" => '\u{0304}',
         "vec" | "overrightarrow" => '\u{20D7}',
+        "overleftarrow" => '\u{20D6}',
+        "overleftrightarrow" => '\u{20E1}',
         "dot" => '\u{0307}',
         "ddot" => '\u{0308}',
         "dddot" => '\u{20DB}',
@@ -907,5 +1178,78 @@ mod tests {
         let _ = parse(&r"\frac{1}{".repeat(50_000));
         let _ = parse(&"{".repeat(100_000));
         let _ = parse(&r"\left(".repeat(50_000));
+    }
+
+    #[test]
+    fn matrix_dimension_limits_and_escaped_end_are_handled() {
+        // 超过 64 行或 63 列或矩形填充超过 1024 格必须明确返回 Err
+        let too_many_rows = format!(r"\begin{{matrix}}{}\end{{matrix}}", ["1"; 65].join(r"\\"));
+        assert!(parse_checked(&too_many_rows).is_err());
+
+        let too_many_cols = format!(r"\begin{{matrix}}{}\end{{matrix}}", ["1"; 64].join("&"));
+        assert!(parse_checked(&too_many_cols).is_err());
+
+        // 33 行 × 32 列 = 1056 > 1024，稀疏首行 32 列 + 32 行各 1 列同样必须拦截
+        let sparse_over_1024 = format!(
+            r"\begin{{matrix}}{}\\{}\end{{matrix}}",
+            ["1"; 32].join("&"),
+            ["1"; 32].join(r"\\")
+        );
+        assert!(parse_checked(&sparse_over_1024).is_err());
+
+        // `\\end{matrix}` 不应提前闭合环境
+        let parsed = parse_checked(r"\begin{matrix}a\\end{matrix}\end{matrix}")
+            .expect("带转义换行 \\\\end{matrix} 的矩阵应正常解析");
+        match parsed {
+            Node::Row(items) => match items.first() {
+                Some(Node::Matrix { rows, .. }) => assert_eq!(rows.len(), 2),
+                other => panic!("expected Matrix, got {other:?}"),
+            },
+            other => panic!("expected Row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_matrix_preserves_intervals_after_linebreak_and_consumes_valid_spacing() {
+        // 1. `\\` 后接半开区间 `[0, 1)` 或闭区间 `[0, 1]` 时不得吞弃后续公式
+        let half_open = split_matrix(r"a \\ [0, 1) & b \\ [2, 3]");
+        assert_eq!(half_open.len(), 3);
+        assert_eq!(half_open[0], vec!["a "]);
+        assert_eq!(
+            half_open[1].iter().map(|c| c.trim()).collect::<Vec<_>>(),
+            vec!["[0, 1)", "b"]
+        );
+        assert_eq!(
+            half_open[2].iter().map(|c| c.trim()).collect::<Vec<_>>(),
+            vec!["[2, 3]"]
+        );
+
+        let parsed = parse_checked(r"\begin{aligned} x \\ [0, 1) \end{aligned}")
+            .expect("含半开区间 [0, 1) 的多行公式应正常解析");
+        match parsed {
+            Node::Row(items) => match items.first() {
+                Some(Node::Matrix { rows, .. }) => {
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(
+                        flatten_text(&rows[1][0]).as_deref(),
+                        Some("[0,1)"),
+                        "第二行区间 [0, 1) 必须完整保留"
+                    );
+                }
+                other => panic!("expected Matrix, got {other:?}"),
+            },
+            other => panic!("expected Row, got {other:?}"),
+        }
+
+        // 2. 合法 TeX 行距参数（[6pt]、[-2mm]、[0.5em]、[1.5\baselineskip]）正常消耗
+        let spaced = split_matrix(r"a \\[6pt] b \\[-2mm] c \\[0.5em] d \\[1.5\baselineskip] e");
+        let trimmed_rows: Vec<Vec<&str>> = spaced
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.trim()).collect())
+            .collect();
+        assert_eq!(
+            trimmed_rows,
+            vec![vec!["a"], vec!["b"], vec!["c"], vec!["d"], vec!["e"]]
+        );
     }
 }

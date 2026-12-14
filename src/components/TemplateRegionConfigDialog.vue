@@ -57,6 +57,7 @@ const styleParagraphOptions = computed(() => {
   ))
 })
 
+// 与后端锚点语义保持一致：同一段落不能同时作为试卷标题与题目内容锚点（包含 replace_paragraph 与 after_paragraph 任意组合）
 const placementConflict = computed(() => (
   configureTitle.value
   && titleParagraphIndex.value !== null
@@ -66,7 +67,7 @@ const placementConflict = computed(() => (
         && questionsEndParagraphIndex.value !== null
         && titleParagraphIndex.value >= questionsParagraphIndex.value
         && titleParagraphIndex.value <= questionsEndParagraphIndex.value
-      : questionsMode.value === titleMode.value
+      : questionsMode.value !== 'document_end'
         && questionsParagraphIndex.value !== null
         && questionsParagraphIndex.value === titleParagraphIndex.value
   )
@@ -107,10 +108,16 @@ const canSave = computed(() => {
   return !placementConflict.value
 })
 
+let loadSequence = 0
+
 watch(
-  () => props.modelValue,
-  (open) => {
+  () => [props.modelValue, props.template?.id] as const,
+  ([open]) => {
     if (open) void loadPreview()
+    else {
+      loadSequence += 1
+      loading.value = false
+    }
   },
 )
 
@@ -134,19 +141,36 @@ function resetForm() {
   titleParagraphIndex.value = null
 }
 
+/** 判断指定段落索引是否已被当前推荐或选定的题目区域占用 */
+function isParagraphOccupiedByQuestions(index: number): boolean {
+  if (questionsMode.value === 'document_end') return false
+  if (questionsMode.value === 'replace_range') {
+    return questionsParagraphIndex.value !== null
+      && questionsEndParagraphIndex.value !== null
+      && index >= questionsParagraphIndex.value
+      && index <= questionsEndParagraphIndex.value
+  }
+  return questionsParagraphIndex.value !== null && index === questionsParagraphIndex.value
+}
+
 async function loadPreview() {
   const template = props.template
   if (!template) return
+  const sequence = ++loadSequence
+  const templateId = template.id
   loading.value = true
   loadError.value = ''
   preview.value = null
   resetForm()
   try {
-    const result = await backend.getTemplateConfigurationPreview(template.id)
+    const result = await backend.getTemplateConfigurationPreview(templateId)
+    if (sequence !== loadSequence || !props.modelValue || props.template?.id !== templateId) return
     preview.value = result
-    const suggestion = suggestTemplateRegion(result.paragraphs)
-    const firstNonEmpty = result.paragraphs.find((paragraph) => paragraph.text.trim())
-      ?? result.paragraphs[0]
+    const suggestion = suggestTemplateRegion(result.paragraphs, {
+      hasTitleAnchor: result.hasTitleAnchor,
+      hasQuestionsAnchor: result.hasQuestionsAnchor,
+    })
+    questionsMode.value = suggestion.mode ?? 'replace_range'
     questionsParagraphIndex.value = suggestion.startParagraphIndex
     questionsEndParagraphIndex.value = suggestion.endParagraphIndex
     sectionHeadingParagraphIndex.value = suggestion.styleSamples.sectionHeadingParagraphIndex ?? null
@@ -154,11 +178,21 @@ async function loadPreview() {
     optionParagraphIndex.value = suggestion.styleSamples.optionParagraphIndex ?? null
     answerParagraphIndex.value = suggestion.styleSamples.answerParagraphIndex ?? null
     explanationParagraphIndex.value = suggestion.styleSamples.explanationParagraphIndex ?? null
-    titleParagraphIndex.value = firstNonEmpty?.index ?? null
+    const firstNonEmpty = result.paragraphs.find((paragraph) => paragraph.text.trim())
+      ?? result.paragraphs[0]
+    // 若默认首段已被题目区域占用，优先选择其他未被题目占用的段落；
+    // 若整个文档仅有唯一可见段落无法避开，则保持 configureTitle = false，手动勾选时由 placementConflict 即时拦截提示
+    const defaultTitleCandidate = firstNonEmpty && !isParagraphOccupiedByQuestions(firstNonEmpty.index)
+      ? firstNonEmpty
+      : result.paragraphs.find((paragraph) => paragraph.text.trim() && !isParagraphOccupiedByQuestions(paragraph.index))
+        ?? result.paragraphs.find((paragraph) => !isParagraphOccupiedByQuestions(paragraph.index))
+        ?? firstNonEmpty
+    titleParagraphIndex.value = defaultTitleCandidate?.index ?? null
   } catch (reason) {
+    if (sequence !== loadSequence || !props.modelValue || props.template?.id !== templateId) return
     loadError.value = errorMessage(reason, '无法读取模板段落，请关闭后重试。')
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
@@ -250,7 +284,7 @@ async function saveConfiguration() {
             </el-radio>
             <el-radio value="document_end">
               <span>放在文档末尾</span>
-              <small>保留现有内容，在末尾插入试题。不提取原题格式，仅用于没有样卷的简单模板。</small>
+              <small>保留模板原有卷头、正文内容与已有样式配置，在文档末尾插入试题。</small>
             </el-radio>
             <el-radio value="replace_paragraph">
               <span>替换所选段落</span>
@@ -258,9 +292,18 @@ async function saveConfiguration() {
             </el-radio>
             <el-radio value="after_paragraph">
               <span>插入到所选段落之后</span>
-              <small>保留所选段落，在它的下一行开始放置全部试题。</small>
+              <small>保留模板原有卷头、所选段落与已有样式配置，在它的下一行开始放置全部试题。</small>
             </el-radio>
           </el-radio-group>
+
+          <el-alert
+            v-if="questionsMode === 'after_paragraph' || questionsMode === 'document_end'"
+            type="info"
+            :closable="false"
+            show-icon
+          >
+            选择「插入到所选段落之后 / 放在文档末尾」会完整保留模板原有卷头内容与已有样式配置，仅调整试题插入位置。
+          </el-alert>
 
           <div v-if="questionsMode === 'replace_range'" class="range-selects">
             <label>
@@ -431,7 +474,7 @@ async function saveConfiguration() {
               />
             </el-select>
             <div v-if="placementConflict" class="placement-error">
-              标题区域和题目区域不能使用完全相同的插入位置，请调整其中一个。
+              标题区域和题目区域不能共用同一段落位置，请调整其中一个。
             </div>
           </template>
         </section>
@@ -458,26 +501,26 @@ async function saveConfiguration() {
 
 <style scoped>
 .region-config-dialog { min-height: 210px; display: grid; gap: 14px; }
-.region-section { padding: 15px; display: grid; gap: 13px; border: 1px solid #dbe3ee; border-radius: 9px; background: #fbfdff; }
+.region-section { padding: 15px; display: grid; gap: 13px; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-md); background: var(--tk-bg-sidebar); }
 .region-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
-.region-heading h3 { margin: 0 0 5px; display: flex; align-items: center; gap: 7px; color: #172033; font-size: 14px; }
-.region-heading p { margin: 0; color: #64748b; font-size: 11px; line-height: 1.6; }
+.region-heading h3 { margin: 0 0 5px; display: flex; align-items: center; gap: 7px; color: var(--tk-ink-primary); font-size: var(--tk-text-base); }
+.region-heading p { margin: 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.6; }
 .placement-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .placement-options.is-compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.placement-options :deep(.el-radio) { height: auto; margin: 0; padding: 11px; align-items: flex-start; border: 1px solid #dbe3ee; border-radius: 7px; background: #fff; white-space: normal; }
-.placement-options :deep(.el-radio.is-checked) { border-color: #60a5fa; background: #eff6ff; }
+.placement-options :deep(.el-radio) { height: auto; margin: 0; padding: 11px; align-items: flex-start; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-sm); background: var(--tk-bg-surface); white-space: normal; }
+.placement-options :deep(.el-radio.is-checked) { border-color: var(--tk-brand-400); background: var(--tk-bg-selected); }
 .placement-options :deep(.el-radio__label) { min-width: 0; display: grid; gap: 5px; white-space: normal; }
-.placement-options span { color: #1f2937; font-size: 11px; font-weight: 600; }
-.placement-options small { color: #64748b; font-size: 10px; line-height: 1.55; }
+.placement-options span { color: var(--tk-ink-primary); font-size: var(--tk-text-xs); font-weight: 600; }
+.placement-options small { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.55; }
 .paragraph-select { width: 100%; }
 .range-selects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .range-selects label,
-.style-sample-grid label { min-width: 0; display: grid; gap: 5px; color: #334155; font-size: 11px; font-weight: 600; }
+.style-sample-grid label { min-width: 0; display: grid; gap: 5px; color: var(--tk-ink-secondary); font-size: var(--tk-text-xs); font-weight: 600; }
 .style-sample-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.style-sample-grid small { color: #64748b; font-size: 9px; font-weight: 400; }
-.style-sample-grid em { color: #dc2626; font-size: 9px; font-style: normal; }
-.placement-error { color: #dc2626; font-size: 11px; }
-.configuration-note { color: #64748b; font-size: 10px; line-height: 1.6; }
+.style-sample-grid small { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); font-weight: 400; }
+.style-sample-grid em { color: var(--tk-danger); font-size: var(--tk-text-xs); font-style: normal; }
+.placement-error { color: var(--tk-danger); font-size: var(--tk-text-xs); }
+.configuration-note { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.6; }
 @media (max-width: 700px) {
   .placement-options { grid-template-columns: 1fr; }
   .placement-options.is-compact { grid-template-columns: 1fr; }

@@ -363,6 +363,14 @@ export interface QuestionDuplicateScanResult {
 }
 
 export interface WordImportDraftItem {
+  sourceOptionText?: string
+  legacyTagText?: string
+  fieldColumnReview?: string
+  tagColumnReview?: string
+  tagSources?: ExcelTagSource[]
+  unresolvedExcelType?: string
+  pendingTagNames?: string[]
+  excelAnswerColumnReviewRequired?: boolean
   id: string
   ordinal: number
   selected: boolean
@@ -382,6 +390,8 @@ export interface WordImportDraftPayload {
   sourceFileName: string
   sourceFileSize: number
   parserVersion: string
+  choiceAnswerReviewVersion?: number
+  excelAnswerReviewVersion?: number
   importSessionId?: string | null
   sourceItemCount?: number | null
   omittedItemCount?: number
@@ -420,10 +430,14 @@ export interface DocxFormulaOccurrence {
 }
 
 export interface DocxTableCell {
+  gridColumn?: number
+  colSpan?: number
+  rowSpan?: number
   paragraphIndices: number[]
 }
 
 export interface DocxTableOccurrence {
+  hiddenParagraphs?: number[]
   tableIndex: number
   rows: DocxTableCell[][]
   widthPx?: number | null
@@ -447,7 +461,22 @@ export interface ExcelWorkbookInspection {
   defaultSheetName: string
 }
 
+export interface ExcelTagSource {
+  label: string
+  raw: string
+  names: string[]
+  legacyExport: boolean
+}
+
 export interface ExcelImportRow {
+  typeColumnConflict?: { names: string[]; note: string }
+  sourceOptionText?: string
+  legacyTagText?: string
+  fieldColumnReview?: string
+  tagColumnReview?: string
+  tagSources?: ExcelTagSource[]
+  optionReviewRequired?: boolean
+  answerReviewRequired?: boolean
   rowNumber: number
   questionType: string
   subjectName: string
@@ -611,6 +640,12 @@ export interface PageResult<T> {
   pageSize: number
 }
 
+export interface RecoveryCapabilities {
+  canRetry: boolean
+  canOpenDataDir: boolean
+  canRescueRestore: boolean
+}
+
 export interface BootstrapData {
   initialized: boolean
   dataRoot: string
@@ -620,6 +655,10 @@ export interface BootstrapData {
   pendingDraftCount: number
   databaseHealthy: boolean
   databaseError?: string | null
+  databaseErrorCode?: string | null
+  databaseErrorSummary?: string | null
+  startupLogPath?: string | null
+  recoveryCapabilities?: RecoveryCapabilities
   appVersion: string
 }
 
@@ -649,6 +688,13 @@ export interface TemplateAnchor {
 
 export type TemplateAnalysisStatus = 'ready' | 'needs_configuration' | 'warning' | 'failed'
 
+export interface TemplateLayoutSummary {
+  paperLabel: string
+  orientation: 'portrait' | 'landscape' | string
+  columnCount: number
+  hasSideSeal: boolean
+}
+
 export interface WordTemplate {
   id: string
   name: string
@@ -668,6 +714,13 @@ export interface WordTemplate {
   packageKind: DocxPackageKind
   anchors: TemplateAnchor[]
   diagnostics: DocxDiagnostic[]
+  builtinKey?: string | null
+  layoutSummary?: TemplateLayoutSummary | null
+}
+
+export interface RestoreBuiltinTemplatesResult {
+  addedCount: number
+  templates: WordTemplate[]
 }
 
 export interface TemplateImportResult {
@@ -938,12 +991,18 @@ export interface DataMoveResult {
 }
 
 export interface DocxParagraph {
+  emphasisStyles?: string[]
+  emphasisRanges?: [number, number][]
+  underlineStyles?: string[]
+  underlineRanges?: [number, number][]
   index: number
   text: string
   formulaCount: number
 }
 
 export interface DocxAnalysis {
+  markedExportFields?: boolean
+  emptyFieldParagraphs?: number[]
   sourcePath: string
   archiveBytes: number
   packageKind: DocxPackageKind

@@ -9,7 +9,11 @@ use quick_xml::{
     events::{BytesStart, Event},
     reader::NsReader,
 };
-use zip::{ZipArchive, ZipWriter};
+#[cfg(test)]
+use zip::ZipArchive;
+use zip::ZipWriter;
+
+use crate::zip_guard::open_zip_archive_known_zero;
 
 use super::{
     DiagnosticSeverity, DocxError, DocxLimits, DocxResult, inspect_docx,
@@ -50,7 +54,7 @@ pub(crate) fn prepare_template_source(
 
     // Reaching here means container limits, member CRCs and all other parts
     // have passed. Still use bounded reads for both XML parts being changed.
-    let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+    let mut archive = open_zip_archive_known_zero(Cursor::new(&bytes))?;
     let relationships = read_part_limited(&mut archive, SETTINGS_RELS, limits.max_xml_part_bytes)?;
     let mut ids = BTreeSet::new();
     let mut detached_ids = BTreeSet::new();

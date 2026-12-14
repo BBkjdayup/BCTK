@@ -19,8 +19,8 @@ defineProps<{
 
 <style scoped>
 .page-header {
-  min-height: 55px;
-  margin-bottom: 18px;
+  min-height: 52px;
+  margin-bottom: 16px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -29,16 +29,16 @@ defineProps<{
 
 h1 {
   margin: 0;
-  color: #111827;
-  font-size: 22px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-lg);
   font-weight: 750;
   letter-spacing: -0.02em;
 }
 
 p {
-  margin: 7px 0 0;
-  color: #64748b;
-  font-size: 12px;
+  margin: 6px 0 0;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
 }
 
 .page-header__actions {

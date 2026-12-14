@@ -62,9 +62,21 @@ export function plainTextLinesRichContent(lines: readonly string[]): RichContent
   }
 }
 
+export function normalizeEditorMedia(node: JSONContent): JSONContent {
+  let attrs = node.attrs
+  if (node.type === 'image' && attrs) {
+    attrs = { ...attrs }
+    for (const [field, alias] of [['resourceId', 'data-resource-id'], ['nodeId', 'data-node-id']] as const) {
+      if (attrs[field] == null && attrs[alias] != null) attrs[field] = attrs[alias]
+      delete attrs[alias]
+    }
+  }
+  return { ...node, ...(attrs && { attrs }), ...(node.content && { content: node.content.map(normalizeEditorMedia) }) }
+}
+
 export function richContentToTiptapDocument(content: RichContent): JSONContent | string {
   if (content.schemaVersion === 2 && content.editor === 'tiptap' && content.document) {
-    return content.document as JSONContent
+    return normalizeEditorMedia(content.document as JSONContent)
   }
   if (content.html.trim()) return content.html
   if (!content.plainText) return structuredClone(EMPTY_TIPTAP_DOCUMENT)
@@ -78,6 +90,19 @@ export function richContentToTiptapDocument(content: RichContent): JSONContent |
 }
 
 /** Search text includes the actual LaTeX, never a synthetic nonempty marker. */
+export function htmlVisibleText(root: Element): string {
+  function read(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? ''
+    if (!(node instanceof Element)) return ''
+    if (node.hasAttribute('data-latex')) return node.getAttribute('data-latex')?.trim() ?? ''
+    if (node.tagName === 'IMG') return node.getAttribute('alt') ?? ''
+    if (node.tagName === 'BR') return '\n'
+    const text = Array.from(node.childNodes, read).join('')
+    return /^(?:P|H[1-6]|DIV|LI|TD|TH)$/u.test(node.tagName) ? text + '\n' : text
+  }
+  return read(root).trim()
+}
+
 const legacyTextCache = new WeakMap<RichContent, { html: string; text: string }>()
 
 export function richContentSearchText(content: RichContent): string {
@@ -96,12 +121,7 @@ export function richContentSearchText(content: RichContent): string {
   const cached = legacyTextCache.get(content)
   if (cached?.html === content.html) return cached.text
   const doc = new DOMParser().parseFromString(content.html, 'text/html')
-  doc.querySelectorAll('[data-latex]').forEach((node) => {
-    node.replaceWith(doc.createTextNode(node.getAttribute('data-latex')?.trim() ?? ''))
-  })
-  doc.querySelectorAll('img').forEach((node) => node.replaceWith(doc.createTextNode(node.alt)))
-  doc.querySelectorAll('br').forEach((node) => node.replaceWith(doc.createTextNode('\n')))
-  const text = (doc.body.textContent ?? '').trim()
+  const text = htmlVisibleText(doc.body)
   legacyTextCache.set(content, { html: content.html, text })
   return text
 }

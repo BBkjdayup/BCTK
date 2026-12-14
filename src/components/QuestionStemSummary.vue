@@ -90,10 +90,10 @@ onMounted(() => { void renderFormulas() })
   padding: 1px 5px;
   display: inline-flex;
   align-items: center;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--tk-border-base);
   border-radius: 4px;
-  background: #f8fafc;
-  color: #64748b;
+  background: var(--tk-bg-subtle);
+  color: var(--tk-ink-muted);
   font-size: 0.82em;
   line-height: 1.35;
   vertical-align: 0.08em;

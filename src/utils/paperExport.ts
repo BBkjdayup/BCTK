@@ -21,9 +21,8 @@ export const EXPORT_CONTENT_MODE_HELP: Record<ExportContentMode, string> = {
 }
 
 export function requiredTemplateAnchors(_mode: ExportContentMode): string[] {
-  // The first W1 exporter writes every selected section into one managed body
-  // region. Optional dedicated answer/explanation anchors can be added later
-  // without making today's compatible templates unusable.
+  // 当前导出器会将所选内容区统一写入单个受管正文区域；
+  // 后续若新增专用答案/解析锚点，也不影响现有兼容模板。
   return ['ZT_QUESTIONS']
 }
 
@@ -144,47 +143,95 @@ export interface PaperExportContentRisk {
   hasUnsupportedContent: boolean
 }
 
-function countMatches(value: string, pattern: RegExp) {
-  return value.match(pattern)?.length ?? 0
+const UNSUPPORTED_HTML_TAGS = 'script, style, math, svg, canvas, video, audio, iframe, object, embed'
+const INLINE_TABLE_ANCESTORS = new Set([
+  'span', 'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'a', 'code', 'del', 'strike',
+])
+
+function hasInvalidNestedTable(root: ParentNode): boolean {
+  for (const table of root.querySelectorAll('table')) {
+    let parent = table.parentElement
+    while (parent && parent !== root) {
+      const tag = parent.tagName.toLowerCase()
+      if (INLINE_TABLE_ANCESTORS.has(tag)) return true
+      if (tag === 'td' || tag === 'th') break
+      if (tag === 'table' || tag === 'thead' || tag === 'tbody' || tag === 'tfoot' || tag === 'tr') {
+        return true
+      }
+      parent = parent.parentElement
+    }
+  }
+  return false
 }
 
-const UNSUPPORTED_HTML_NEEDLES = [
-  '<math',
-  '<svg',
-  '<canvas',
-  '<video',
-  '<audio',
-  '<iframe',
-  '<object',
-  '<embed',
-  'src="data:',
-  "src='data:",
-  'katex',
-  'mathquill',
-] as const
+function classTokens(raw: string | null | undefined): string[] {
+  return (raw ?? '').trim().toLowerCase().split(/\s+/u).filter(Boolean)
+}
+
+function hasLegacyMathClass(raw: string | null | undefined): boolean {
+  return classTokens(raw).some((token) => (
+    token === 'katex'
+    || token.startsWith('katex-')
+    || token === 'mathquill'
+    || token.startsWith('mathquill-')
+  ))
+}
 
 function inspectHtml(content: RichContent) {
   const html = content.html ?? ''
-  const lower = html.toLowerCase()
-  const imageTags = html.match(/<img\b[^>]*>/gi) ?? []
-  const mathTags = html.match(/<(?:span|div)\b[^>]*(?:class\s*=\s*["'][^"']*\bmath-node\b|data-latex\s*=)[^>]*>/gi) ?? []
-  const unresolvedImageNodeCount = imageTags
-    .filter((tag) => !/\bdata-resource-id\s*=\s*["'][^"']+["']/i.test(tag))
+  if (!html.trim()) {
+    return {
+      inlineImageCount: 0,
+      tableCount: 0,
+      mathNodeCount: 0,
+      unresolvedImageNodeCount: 0,
+      malformedMathNodeCount: 0,
+      hasUnsupportedHtml: false,
+    }
+  }
+  if (typeof DOMParser === 'undefined') {
+    throw new Error('当前运行环境缺少 DOMParser，无法执行导出内容安全检查')
+  }
+  // 直接解析原 HTML 并同时扫描 head 与 body：避免外包 div 被游离 </div> 截断，同时检出前导 <style>/<script>
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  const roots = [parsed.head, parsed.body].filter((node): node is HTMLElement => Boolean(node))
+  const queryAll = (selector: string) => roots.flatMap((root) => [...root.querySelectorAll(selector)])
+  const images = queryAll('img')
+  const mathNodes = queryAll('.math-node, [data-latex]')
+  const unresolvedImageNodeCount = images
+    .filter((img) => !img.getAttribute('data-resource-id')?.trim())
     .length
-  const malformedMathNodeCount = mathTags
-    .filter((tag) => !/\bdata-latex\s*=\s*["'][^"']+?["']/i.test(tag))
+  const hasInlineDataImage = queryAll('[src]')
+    .some((el) => {
+      if (el.tagName === 'IMG' && Boolean(el.getAttribute('data-resource-id')?.trim())) {
+        return false
+      }
+      return /^data:/i.test((el.getAttribute('src') ?? '').trim())
+    })
+  const malformedMathNodeCount = mathNodes
+    .filter((node) => !node.getAttribute('data-latex')?.trim())
     .length
-  const unsupportedTableMerge = /<(?:td|th)\b[^>]*\browspan\s*=\s*["']?(?:[2-9]|[1-9]\d+)/i.test(html)
+  const unsupportedTableMerge = queryAll('td[rowspan], th[rowspan]')
+    .some((cell) => {
+      const span = Number.parseInt(cell.getAttribute('rowspan') ?? '1', 10)
+      return Number.isFinite(span) && span > 1
+    })
+  const hasForbiddenTag = queryAll(UNSUPPORTED_HTML_TAGS).length > 0
+    || roots.some((root) => hasInvalidNestedTable(root))
+  const hasLegacyMathMarkup = queryAll('[class]')
+    .some((el) => hasLegacyMathClass(el.getAttribute('class')))
   return {
-    inlineImageCount: imageTags.length,
-    tableCount: countMatches(html, /<table\b/gi),
-    mathNodeCount: mathTags.length,
+    inlineImageCount: images.length,
+    tableCount: queryAll('table').length,
+    mathNodeCount: mathNodes.length,
     unresolvedImageNodeCount,
     malformedMathNodeCount,
     hasUnsupportedHtml: unresolvedImageNodeCount > 0
+      || hasInlineDataImage
       || malformedMathNodeCount > 0
       || unsupportedTableMerge
-      || UNSUPPORTED_HTML_NEEDLES.some((needle) => lower.includes(needle)),
+      || hasForbiddenTag
+      || hasLegacyMathMarkup,
   }
 }
 

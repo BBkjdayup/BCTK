@@ -146,6 +146,48 @@ pub(super) fn prepare_word_import_with_task(
         &mut formulas,
         &mut images,
     )?;
+    let mut numbering_warnings = Vec::new();
+    let labels =
+        crate::docx::paragraph_labels(&mut package, &document.paragraphs, &mut numbering_warnings)
+            .map_err(import_analysis_error)?;
+    analysis
+        .diagnostics
+        .extend(numbering_warnings.iter().map(DocxDiagnosticApi::from));
+    if labels.iter().any(|label| !label.is_empty()) {
+        let widths: Vec<_> = labels.iter().map(|s| s.chars().count()).collect();
+        for (p, label) in analysis.paragraphs.iter_mut().zip(labels) {
+            if let Some(&width) = widths.get(p.index as usize) {
+                for range in p.underline_ranges.iter_mut().chain(&mut p.emphasis_ranges) {
+                    for offset in range {
+                        *offset += width;
+                    }
+                }
+            }
+            p.text.insert_str(0, &label);
+        }
+        for image in &mut images {
+            if let Some(&width) = widths.get(image.paragraph_index) {
+                image.text_char_offset += width;
+            }
+        }
+        for formula in &mut formulas {
+            if let Some(&width) = widths.get(formula.paragraph_index) {
+                formula.text_char_offset += width;
+            }
+        }
+        analysis.visible_text = analysis
+            .paragraphs
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if analysis.visible_text.len() > MAX_ANALYSIS_VISIBLE_BYTES {
+            return Err(CommandError::new(
+                "DOCX_VISIBLE_CONTENT_TOO_LARGE",
+                "含自动编号的文档超过可见文字上限。",
+            ));
+        }
+    }
     task.checkpoint(
         "文件识别完成",
         analysis.paragraphs.len(),
@@ -229,12 +271,15 @@ fn normalize_formula_occurrences(
                 .filter(|candidate| candidate.paragraph_index == occurrence.paragraph_index)
                 .collect::<Vec<_>>();
             paragraph_mathtype.sort_by_key(|candidate| candidate.text_char_offset);
+            // 第 earlier_count 个 MathType 在合并前文本中的插入位置为
+            // `candidate.text_char_offset - earlier_count`；当 MathType 紧邻 OMML 之前时，
+            // 二者在合并前坐标系下偏移相等，必须使用 `<=` 才能将后续 OMML 准确后移。
             let preceding_mathtype = paragraph_mathtype
                 .iter()
                 .enumerate()
                 .filter(|(earlier_count, candidate)| {
                     candidate.text_char_offset.saturating_sub(*earlier_count)
-                        < occurrence.text_char_offset
+                        <= occurrence.text_char_offset
                 })
                 .count();
             occurrence.text_char_offset = occurrence
@@ -327,20 +372,46 @@ fn preceding_script_base_start(characters: &[char], start: usize, minimum: usize
 fn offset_after_script_replacements(
     original: usize,
     replacements: &[WordScriptReplacement],
+    removed_prefix: &[usize],
 ) -> CommandResult<usize> {
-    let mut result = original;
-    for replacement in replacements {
-        if original > replacement.start && original < replacement.end {
-            return Err(CommandError::new(
-                "DOCX_SCRIPT_RESOURCE_OVERLAP",
-                "Word 上下标与图片或公式的位置重叠，无法保证题目正确，已停止导入。",
-            ));
-        }
-        if original >= replacement.end {
-            result = result.saturating_sub(replacement.end - replacement.start - 1);
-        }
+    let index = replacements.partition_point(|replacement| replacement.start < original);
+    if index == 0 {
+        return Ok(original);
     }
-    Ok(result)
+    let candidate = &replacements[index - 1];
+    if original < candidate.end {
+        return Err(CommandError::new(
+            "DOCX_SCRIPT_RESOURCE_OVERLAP",
+            "Word 上下标与图片或公式的位置重叠，无法保证题目正确，已停止导入。",
+        ));
+    }
+    Ok(original.saturating_sub(removed_prefix[index]))
+}
+
+/// 将下划线/强调格式区间端点映射到上下标合并后的字符偏移（基于有序不重叠区间与前缀和执行 `O(log R)` 二分查找）。
+/// 当端点落在被合并为单个公式占位符的 `[start, end)` 内部时，起点对齐占位符开头、终点对齐占位符末尾，
+/// 避免因底数或上标单独带下划线/加粗而误判重叠并中止导入。
+fn range_endpoint_after_script_replacements(
+    original: usize,
+    replacements: &[WordScriptReplacement],
+    removed_prefix: &[usize],
+    is_start: bool,
+) -> usize {
+    let index = replacements.partition_point(|replacement| replacement.start < original);
+    if index == 0 {
+        return original;
+    }
+    let candidate = &replacements[index - 1];
+    if original >= candidate.end {
+        original.saturating_sub(removed_prefix[index])
+    } else if is_start {
+        candidate.start.saturating_sub(removed_prefix[index - 1])
+    } else {
+        candidate
+            .start
+            .saturating_add(1)
+            .saturating_sub(removed_prefix[index - 1])
+    }
 }
 
 fn merge_word_script_runs(
@@ -362,16 +433,15 @@ fn merge_word_script_runs(
     for positions in mathtype_by_paragraph.values_mut() {
         positions.sort_unstable();
     }
-    for image in images.iter_mut() {
-        if let Some(insertions) = mathtype_by_paragraph.get(&image.paragraph_index) {
-            image.text_char_offset =
-                offset_after_mathtype_insertions(image.text_char_offset, insertions, true);
-        }
-    }
+    // 图片提取阶段（`docx::images::parse_image_markers`）已与 `docx::mathtype` 同步计入每个可见
+    // MathType 占位符，因此 `images` 坐标已对齐合并后的段落文本，无需在此事后补偿。
 
     let mut added_formulas = Vec::new();
     for source in source_paragraphs {
-        if source.script_runs.is_empty() {
+        if source.script_runs.is_empty()
+            && source.underline_ranges.is_empty()
+            && source.emphasis_ranges.is_empty()
+        {
             continue;
         }
         let paragraph = analysis.paragraphs.get_mut(source.index).ok_or_else(|| {
@@ -414,9 +484,10 @@ fn merge_word_script_runs(
             }
         }
 
-        let mut characters = paragraph.text.chars().collect::<Vec<_>>();
-        let mut replacements = Vec::<WordScriptReplacement>::new();
-        for (index, run) in merged.iter().enumerate().rev() {
+        let characters = paragraph.text.chars().collect::<Vec<_>>();
+        let mut replacements = Vec::<WordScriptReplacement>::with_capacity(merged.len());
+        let mut previous_end = 0usize;
+        for run in &merged {
             let start = run.start_char_offset;
             let end = run.end_char_offset;
             if start >= end || end > characters.len() {
@@ -425,12 +496,13 @@ fn merge_word_script_runs(
                     "Word 上下标在段落中的位置无效，已停止导入。",
                 ));
             }
-            let minimum = index
-                .checked_sub(1)
-                .and_then(|previous| merged.get(previous))
-                .map(|previous| previous.end_char_offset)
-                .unwrap_or(0);
-            let base_start = preceding_script_base_start(&characters, start, minimum);
+            if start < previous_end {
+                return Err(CommandError::new(
+                    "DOCX_SCRIPT_RESOURCE_OVERLAP",
+                    "Word 上下标与其他公式重叠，无法保证题目正确，已停止导入。",
+                ));
+            }
+            let base_start = preceding_script_base_start(&characters, start, previous_end);
             let base = characters[base_start..start].iter().collect::<String>();
             let script = characters[start..end].iter().collect::<String>();
             if script.contains(FORMULA_PLACEHOLDER) || base.contains(FORMULA_PLACEHOLDER) {
@@ -441,51 +513,91 @@ fn merge_word_script_runs(
             }
             let base_latex = unicode_math_text_to_latex(&base);
             let base_latex = if base_latex.is_empty() {
-                "{}"
+                "{}".to_owned()
+            } else if base_latex.contains('^') || base_latex.contains('_') {
+                format!("{{{base_latex}}}")
             } else {
-                &base_latex
+                base_latex
             };
             let script_latex = unicode_math_text_to_latex(&script);
             let latex = match run.kind {
                 ScriptKind::Superscript => format!("{base_latex}^{{{script_latex}}}"),
                 ScriptKind::Subscript => format!("{base_latex}_{{{script_latex}}}"),
             };
-            characters.splice(base_start..end, [FORMULA_PLACEHOLDER]);
             replacements.push(WordScriptReplacement {
                 start: base_start,
                 end,
                 latex,
             });
+            previous_end = end;
         }
-        replacements.sort_by_key(|replacement| replacement.start);
-        for formula in formulas
+        // `replacements` 天然按 `start` 严格升序且无重叠，预计算扣减前缀和供所有偏移映射 O(log R) 复用。
+        let mut removed_prefix = Vec::with_capacity(replacements.len() + 1);
+        removed_prefix.push(0usize);
+        let mut removed_acc = 0usize;
+        for replacement in &replacements {
+            removed_acc += replacement.end - replacement.start - 1;
+            removed_prefix.push(removed_acc);
+        }
+        for [start, end] in paragraph
+            .underline_ranges
             .iter_mut()
-            .filter(|formula| formula.paragraph_index == source.index)
+            .chain(&mut paragraph.emphasis_ranges)
         {
-            formula.text_char_offset =
-                offset_after_script_replacements(formula.text_char_offset, &replacements)?;
+            *start = range_endpoint_after_script_replacements(
+                offset_after_mathtype_insertions(*start, insertions, true),
+                &replacements,
+                &removed_prefix,
+                true,
+            );
+            *end = range_endpoint_after_script_replacements(
+                offset_after_mathtype_insertions(*end, insertions, false),
+                &replacements,
+                &removed_prefix,
+                false,
+            );
         }
-        for image in images
-            .iter_mut()
-            .filter(|image| image.paragraph_index == source.index)
-        {
-            image.text_char_offset =
-                offset_after_script_replacements(image.text_char_offset, &replacements)?;
+        if !replacements.is_empty() {
+            for formula in formulas
+                .iter_mut()
+                .filter(|formula| formula.paragraph_index == source.index)
+            {
+                formula.text_char_offset = offset_after_script_replacements(
+                    formula.text_char_offset,
+                    &replacements,
+                    &removed_prefix,
+                )?;
+            }
+            for image in images
+                .iter_mut()
+                .filter(|image| image.paragraph_index == source.index)
+            {
+                image.text_char_offset = offset_after_script_replacements(
+                    image.text_char_offset,
+                    &replacements,
+                    &removed_prefix,
+                )?;
+            }
+            // 单趟线性重建段落文本，彻底消除倒序 Vec::splice 带来的 O(N^2) 搬移开销。
+            let mut new_text = String::with_capacity(paragraph.text.len());
+            let mut cursor = 0usize;
+            for (index, replacement) in replacements.into_iter().enumerate() {
+                new_text.extend(&characters[cursor..replacement.start]);
+                new_text.push(FORMULA_PLACEHOLDER);
+                cursor = replacement.end;
+                added_formulas.push(ExtractedEditableFormulaOccurrence {
+                    paragraph_index: source.index,
+                    text_char_offset: replacement.start - removed_prefix[index],
+                    latex: replacement.latex,
+                    source_kind: "word_run_script".to_owned(),
+                    product_version: 0,
+                    product_subversion: 0,
+                });
+                paragraph.formula_count = paragraph.formula_count.saturating_add(1);
+            }
+            new_text.extend(&characters[cursor..]);
+            paragraph.text = new_text;
         }
-        let mut removed_before = 0usize;
-        for replacement in replacements {
-            added_formulas.push(ExtractedEditableFormulaOccurrence {
-                paragraph_index: source.index,
-                text_char_offset: replacement.start - removed_before,
-                latex: replacement.latex,
-                source_kind: "word_run_script".to_owned(),
-                product_version: 0,
-                product_subversion: 0,
-            });
-            removed_before += replacement.end - replacement.start - 1;
-            paragraph.formula_count = paragraph.formula_count.saturating_add(1);
-        }
-        paragraph.text = characters.into_iter().collect();
     }
     analysis.formula_count = analysis
         .formula_count
@@ -546,6 +658,10 @@ fn analyze_document(
         .map(|paragraph| DocxParagraphApi {
             index: saturating_u32(paragraph.index),
             text: paragraph.logical_text.clone(),
+            underline_ranges: paragraph.underline_ranges.clone(),
+            underline_styles: paragraph.underline_styles.clone(),
+            emphasis_ranges: paragraph.emphasis_ranges.clone(),
+            emphasis_styles: paragraph.emphasis_styles.clone(),
             formula_count: saturating_u32(paragraph.math_fragment_indices.len()),
         })
         .collect::<Vec<_>>();
@@ -557,6 +673,8 @@ fn analyze_document(
         .join("\n");
 
     Ok(DocxAnalysisApi {
+        marked_export_fields: parsed.marked_export_fields,
+        empty_field_paragraphs: parsed.empty_field_paragraphs.clone(),
         source_path: source.display.clone(),
         archive_bytes,
         package_kind: package_kind_name(inspection.package_kind).to_owned(),
@@ -986,6 +1104,8 @@ fn empty_analysis(
     diagnostics: Vec<DocxDiagnosticApi>,
 ) -> DocxAnalysisApi {
     DocxAnalysisApi {
+        marked_export_fields: false,
+        empty_field_paragraphs: Vec::new(),
         source_path: source_path.to_owned(),
         archive_bytes,
         package_kind: package_kind.to_owned(),
@@ -1324,6 +1444,162 @@ fn saturating_u32(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_word_numbering_uses_separate_instances_for_each_questions_options() {
+        for (name, expected) in [
+            (
+                "auto-questions.docx",
+                [
+                    "1. 哪个数更大？",
+                    "A. 一",
+                    "B. 二",
+                    "2. 哪个数更小？",
+                    "A. 三",
+                    "B. 四",
+                ],
+            ),
+            (
+                "auto-options.docx",
+                [
+                    "1. 哪个数更大？",
+                    "A. 一",
+                    "B. 二",
+                    "2. 哪个数更小？",
+                    "A. 三",
+                    "B. 四",
+                ],
+            ),
+        ] {
+            let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let prepared = prepare_word_import(AnalyzeDocxRequestApi {
+                input_path: file.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+            let paragraphs: Vec<_> = prepared
+                .analysis
+                .paragraphs
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect();
+            let numbered: Vec<_> = paragraphs
+                .iter()
+                .copied()
+                .filter(|p| p.starts_with(['1', '2', 'A', 'B']))
+                .collect();
+            assert_eq!(numbered, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn word_layout_matches_printed_numbering_marks_and_header_grid() {
+        let load = |name: &str| {
+            prepare_word_import(AnalyzeDocxRequestApi {
+                input_path: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+            .unwrap()
+        };
+        let numbered = load("review25-numbering-restart.docx").analysis;
+        assert_eq!(
+            numbered
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "DOCX_NUMBERING_RESTART_AMBIGUOUS")
+                .count(),
+            1
+        );
+        assert!(
+            numbered
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DOCX_NUMBERING_RESTART_AMBIGUOUS"
+                    && d.message.contains("第 7 段"))
+        );
+        let unsupported = load("unsupported-word-numbering.docx").analysis;
+        assert!(
+            unsupported
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DOCX_NUMBERING_REVIEW" && d.message.contains("第 1 段"))
+        );
+        assert!(unsupported.paragraphs.iter().any(|p| p.text == "B. 洞庭湖"));
+        for (name, expected) in [("bold", "bold"), ("strike", "strike")] {
+            let rows = load(&format!("review25-{name}.docx")).analysis.paragraphs;
+            assert!(rows[2].emphasis_ranges.is_empty());
+            assert_eq!(rows[3].emphasis_styles, [expected]);
+        }
+        for (name, first, second) in [
+            ("blank-line-kind", "blank solid", "blank double"),
+            ("heavy-line", "dotted", "dotted-heavy"),
+        ] {
+            let rows = load(&format!("review25-{name}.docx")).analysis.paragraphs;
+            assert_eq!(rows[2].underline_styles, [first]);
+            assert_eq!(rows[3].underline_styles, [second]);
+        }
+        let styled = load("review25-paragraph-style.docx").analysis.paragraphs;
+        assert!(styled[2].underline_ranges.is_empty());
+        assert!(styled[3].underline_styles.iter().any(|s| s == "solid"));
+        let hidden = load("review25-img-hmerge-content.docx");
+        let hidden_index = hidden
+            .analysis
+            .paragraphs
+            .iter()
+            .find(|p| p.text.contains("旧值"))
+            .unwrap()
+            .index as usize;
+        assert!(hidden.tables[0].hidden_paragraphs.contains(&hidden_index));
+        assert!(
+            hidden.tables[0]
+                .rows
+                .iter()
+                .flatten()
+                .all(|cell| !cell.paragraph_indices.contains(&hidden_index))
+        );
+        let style = load("review24-audit-underline-style.docx")
+            .analysis
+            .paragraphs;
+        assert!(style[2].underline_ranges.is_empty());
+        assert_eq!(style[3].underline_styles, ["solid"]);
+        let kind = load("review24-audit-underline-kind.docx")
+            .analysis
+            .paragraphs;
+        assert_eq!(kind[2].underline_styles, ["solid"]);
+        assert_eq!(kind[3].underline_styles, ["double"]);
+        let grid = load("review24-img-audit-grid-before.docx").tables.remove(0);
+        assert_eq!(grid.rows[1].len(), 3);
+        assert_eq!(grid.rows[1][2].grid_column, 2);
+        let horizontal = load("review24-img-audit-hmerge.docx").tables.remove(0);
+        assert_eq!(horizontal.rows[0].len(), 2);
+        assert_eq!(horizontal.rows[0][0].col_span, 2);
+        let chinese = load("review24-audit-chinese-99.docx").analysis.paragraphs;
+        assert!(chinese.iter().any(|p| p.text == "一百〇一、 丙"));
+        let underlines = load("underline-choices.docx").analysis.paragraphs;
+        assert_eq!(underlines[2].underline_ranges, [[3, 4]]);
+        assert_eq!(underlines[3].underline_ranges, [[4, 5]]);
+        let table = load("img-merged-table.docx").tables.remove(0);
+        assert_eq!(table.rows[0][0].col_span, 2);
+        assert_eq!(table.rows[0][1].grid_column, 2);
+        assert_eq!(table.rows[2][2].grid_column, 2);
+        for (name, expected) in [
+            ("chinese-section.docx", vec!["一、 单选题"]),
+            ("legal-steps.docx", vec!["I. 目录", "1.1. 要求"]),
+            ("omitted-start.docx", vec!["0. 甲", "1. 乙", "2. 丙"]),
+        ] {
+            let analysis = load(name).analysis;
+            for text in expected {
+                assert!(
+                    analysis.paragraphs.iter().any(|p| p.text == text),
+                    "{name}: {text}: {}",
+                    analysis.visible_text
+                );
+            }
+        }
+    }
 
     #[test]
     fn recognizes_only_non_macro_word_extensions() {
@@ -1380,6 +1656,8 @@ mod tests {
         </w:p></w:body></w:document>"#;
         let parsed = crate::docx::parse_document_xml(xml, &DocxLimits::default()).unwrap();
         let mut analysis = DocxAnalysisApi {
+            marked_export_fields: false,
+            empty_field_paragraphs: Vec::new(),
             source_path: "sample.docx".to_owned(),
             archive_bytes: 0,
             package_kind: "document".to_owned(),
@@ -1392,6 +1670,10 @@ mod tests {
             paragraphs: vec![DocxParagraphApi {
                 index: 0,
                 text: "x2 A1".to_owned(),
+                underline_ranges: vec![],
+                underline_styles: vec![],
+                emphasis_ranges: vec![],
+                emphasis_styles: vec![],
                 formula_count: 0,
             }],
             diagnostics: Vec::new(),
@@ -1434,6 +1716,85 @@ mod tests {
             vec![0, 2]
         );
         assert_eq!(images[0].text_char_offset, 3);
+    }
+
+    #[test]
+    fn merges_thousands_of_script_runs_and_emphasis_ranges_in_linear_log_time() {
+        use std::time::Instant;
+
+        // 单段落包含 4,000 个带下划线的上下标项（例如 `x² ` 重复 4,000 次），
+        // 验证 O(N + R log R) 线性重建与二分偏移映射在毫秒/亚秒级完成且偏移精确。
+        let count = 4_000usize;
+        let mut xml = String::with_capacity(count * 128 + 256);
+        xml.push_str(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+        );
+        for _ in 0..count {
+            xml.push_str(
+                r#"<w:r><w:t>x</w:t></w:r><w:r><w:rPr><w:u w:val="single"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>"#,
+            );
+        }
+        xml.push_str("</w:p></w:body></w:document>");
+
+        let started = Instant::now();
+        let parsed =
+            crate::docx::parse_document_xml(xml.as_bytes(), &DocxLimits::default()).unwrap();
+        let mut analysis = DocxAnalysisApi {
+            marked_export_fields: false,
+            empty_field_paragraphs: Vec::new(),
+            source_path: "many-scripts.docx".to_owned(),
+            archive_bytes: 0,
+            package_kind: "document".to_owned(),
+            is_valid: true,
+            visible_text: parsed.paragraphs[0].logical_text.clone(),
+            paragraph_count: 1,
+            formula_count: 0,
+            part_count: 1,
+            total_uncompressed_bytes: 0,
+            paragraphs: vec![DocxParagraphApi {
+                index: 0,
+                text: parsed.paragraphs[0].logical_text.clone(),
+                underline_ranges: parsed.paragraphs[0].underline_ranges.clone(),
+                underline_styles: parsed.paragraphs[0].underline_styles.clone(),
+                emphasis_ranges: parsed.paragraphs[0].emphasis_ranges.clone(),
+                emphasis_styles: parsed.paragraphs[0].emphasis_styles.clone(),
+                formula_count: 0,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let mut formulas = Vec::new();
+        let mut images = vec![ExtractedImageOccurrence {
+            paragraph_index: 0,
+            text_char_offset: count * 3,
+            relationship_id: "rIdTail".to_owned(),
+            original_filename: Some("tail.png".to_owned()),
+            mime_type: "image/png".to_owned(),
+            byte_size: 1,
+            width_px: 1,
+            height_px: 1,
+            bytes: vec![0],
+        }];
+        merge_word_script_runs(
+            &mut analysis,
+            &parsed.paragraphs,
+            &mut formulas,
+            &mut images,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "海量上下标 run 合并耗时过长：{:?}",
+            started.elapsed()
+        );
+        assert_eq!(formulas.len(), count);
+        assert_eq!(formulas[0].text_char_offset, 0);
+        assert_eq!(formulas[count - 1].text_char_offset, (count - 1) * 2);
+        assert_eq!(images[0].text_char_offset, count * 2);
+        assert_eq!(analysis.paragraphs[0].underline_ranges[0], [0, 1]);
+        assert_eq!(
+            analysis.paragraphs[0].underline_ranges[count - 1],
+            [(count - 1) * 2, (count - 1) * 2 + 1]
+        );
     }
 
     /// Opt-in harness for locally supplied compatibility documents. Keeping
@@ -1681,5 +2042,283 @@ mod tests {
             )
             .expect("prepared Word fixture should be written");
         }
+    }
+
+    #[test]
+    fn normalize_formula_occurrences_handles_adjacent_mathtype_and_omml() {
+        let make_analysis = |paragraphs: Vec<&str>| DocxAnalysisApi {
+            marked_export_fields: false,
+            empty_field_paragraphs: Vec::new(),
+            source_path: "test.docx".to_owned(),
+            archive_bytes: 0,
+            package_kind: "document".to_owned(),
+            is_valid: true,
+            visible_text: paragraphs.join("\n"),
+            paragraph_count: u32::try_from(paragraphs.len()).unwrap(),
+            formula_count: u32::try_from(
+                paragraphs
+                    .iter()
+                    .map(|p| p.chars().filter(|&c| c == FORMULA_PLACEHOLDER).count())
+                    .sum::<usize>(),
+            )
+            .unwrap(),
+            part_count: 1,
+            total_uncompressed_bytes: 0,
+            paragraphs: paragraphs
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| DocxParagraphApi {
+                    underline_ranges: Vec::new(),
+                    underline_styles: Vec::new(),
+                    emphasis_ranges: Vec::new(),
+                    emphasis_styles: Vec::new(),
+                    index: u32::try_from(index).unwrap(),
+                    formula_count: u32::try_from(
+                        text.chars().filter(|&c| c == FORMULA_PLACEHOLDER).count(),
+                    )
+                    .unwrap(),
+                    text: text.to_owned(),
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        };
+        let omml = |paragraph_index: usize, text_char_offset: usize, latex: &str| {
+            ExtractedEditableFormulaOccurrence {
+                paragraph_index,
+                text_char_offset,
+                latex: latex.to_owned(),
+                source_kind: "word_omml".to_owned(),
+                product_version: 0,
+                product_subversion: 0,
+            }
+        };
+        let mt = |paragraph_index: usize, text_char_offset: usize, latex: &str| {
+            ExtractedMathTypeOccurrence {
+                paragraph_index,
+                text_char_offset,
+                relationship_id: format!("r{paragraph_index}_{text_char_offset}"),
+                latex: latex.to_owned(),
+                product_version: 5,
+                product_subversion: 0,
+            }
+        };
+
+        // 段落 0: [MT1][OMML]（紧邻开头，合并前仅含 OMML 占位符）
+        // 段落 1: [MT1][MT2][OMML]（两个连续 MathType 紧邻 OMML）
+        // 段落 2: "已知"[MT1][OMML1][MT2][OMML2]"则"（交错紧邻）
+        // 段落 3: [OMML][MT1]（OMML 在前、MathType 在后，不得误移 OMML）
+        let p0 = FORMULA_PLACEHOLDER.to_string();
+        let p1 = FORMULA_PLACEHOLDER.to_string();
+        let p2 = format!("已知{FORMULA_PLACEHOLDER}{FORMULA_PLACEHOLDER}则");
+        let p3 = FORMULA_PLACEHOLDER.to_string();
+        let mut analysis = make_analysis(vec![&p0, &p1, &p2, &p3]);
+
+        let native_formulas = vec![
+            omml(0, 0, "O0"),
+            omml(1, 0, "O1"),
+            omml(2, 2, "O2a"),
+            omml(2, 3, "O2b"),
+            omml(3, 0, "O3"),
+        ];
+        let mathtype_formulas = vec![
+            mt(0, 0, "M0"),
+            mt(1, 0, "M1a"),
+            mt(1, 1, "M1b"),
+            mt(2, 2, "M2a"),
+            mt(2, 4, "M2b"),
+            mt(3, 1, "M3"),
+        ];
+
+        let final_offsets = merge_mathtype_occurrences(&mut analysis, &mathtype_formulas).unwrap();
+        let normalized =
+            normalize_formula_occurrences(native_formulas, mathtype_formulas, &final_offsets);
+
+        let summary = normalized
+            .iter()
+            .map(|f| (f.paragraph_index, f.text_char_offset, f.latex.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                (0, 0, "M0"),
+                (0, 1, "O0"),
+                (1, 0, "M1a"),
+                (1, 1, "M1b"),
+                (1, 2, "O1"),
+                (2, 2, "M2a"),
+                (2, 3, "O2a"),
+                (2, 4, "M2b"),
+                (2, 5, "O2b"),
+                (3, 0, "O3"),
+                (3, 1, "M3"),
+            ]
+        );
+
+        // 核验每段合并后文本中的所有 `\u{FFFC}` 占位符位置与公式偏移一一对应，无残留、无冲突
+        for paragraph in &analysis.paragraphs {
+            let p_idx = paragraph.index as usize;
+            let placeholder_offsets = paragraph
+                .text
+                .chars()
+                .enumerate()
+                .filter_map(|(offset, ch)| (ch == FORMULA_PLACEHOLDER).then_some(offset))
+                .collect::<Vec<_>>();
+            let formula_offsets = normalized
+                .iter()
+                .filter(|f| f.paragraph_index == p_idx)
+                .map(|f| f.text_char_offset)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                placeholder_offsets, formula_offsets,
+                "第 {p_idx} 段占位符偏移必须与规范化公式偏移精确一一对应"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_exact_image_and_mathtype_relative_order_before_and_after_formulas() {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        // 段落 0: "甲" [图1] [MT1]          -> 必须保持 [图1] 在 [MT1] 之前（offset 均为 1）
+        // 段落 1: "乙" [MT2] [图2]          -> 必须保持 [MT2] 在 [图2] 之前（MT2=1, 图2=2）
+        // 段落 2: x² [图3] [MT3] [图4]      -> 合并 Word 上下标后仍保持 x²(0), 图3(1), MT3(1), 图4(2)
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:r><w:t>甲</w:t></w:r>
+      <w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r>
+      <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt1"/></w:object></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>乙</w:t></w:r>
+      <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt2"/></w:object></w:r>
+      <w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>x</w:t></w:r>
+      <w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>
+      <w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r>
+      <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt3"/></w:object></w:r>
+      <w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pixel.png"/>
+  <Relationship Id="rMt1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+  <Relationship Id="rMt2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+  <Relationship Id="rMt3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255, 255, 255])
+                .unwrap();
+        }
+        let mut ole_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut ole_cursor).unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; 28];
+            payload[0] = 28;
+            payload
+                .extend_from_slice(&[5, 1, 0, 7, 0, b'T', 0, 1, 1, 0, 2, 0, 0x81, b'y', 0, 0, 0]);
+            stream.write_all(&payload).unwrap();
+        }
+        let ole_bytes = ole_cursor.into_inner();
+
+        let dir = tempfile::tempdir().unwrap();
+        let docx_path = dir.path().join("image-mathtype-order.docx");
+        {
+            let file = File::create(&docx_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            for (name, bytes) in [
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("word/document.xml", doc_xml.as_bytes()),
+                ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+                ("word/media/pixel.png", png_bytes.as_slice()),
+                ("word/embeddings/oleObject1.bin", ole_bytes.as_slice()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let prepared = prepare_word_import(AnalyzeDocxRequestApi {
+            input_path: docx_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            prepared.analysis.paragraphs[0].text,
+            format!("甲{FORMULA_PLACEHOLDER}")
+        );
+        assert_eq!(
+            prepared.analysis.paragraphs[1].text,
+            format!("乙{FORMULA_PLACEHOLDER}")
+        );
+        assert_eq!(
+            prepared.analysis.paragraphs[2].text,
+            format!("{FORMULA_PLACEHOLDER}{FORMULA_PLACEHOLDER}")
+        );
+
+        let image_positions: Vec<(usize, usize)> = prepared
+            .images
+            .iter()
+            .map(|img| (img.paragraph_index, img.text_char_offset))
+            .collect();
+        let formula_positions: Vec<(usize, usize, &str)> = prepared
+            .formulas
+            .iter()
+            .map(|f| {
+                (
+                    f.paragraph_index,
+                    f.text_char_offset,
+                    f.source_kind.as_str(),
+                )
+            })
+            .collect();
+
+        // 段落 0: 图1(1) 在 MT1(1) 之前；段落 1: 图2(2) 在 MT2(1) 之后；
+        // 段落 2: x²(0), 图3(1) 在 MT3(1) 之前，图4(2) 在 MT3(1) 之后。
+        assert_eq!(image_positions, vec![(0, 1), (1, 2), (2, 1), (2, 2)]);
+        assert_eq!(
+            formula_positions,
+            vec![
+                (0, 1, "mathtype_mtef5"),
+                (1, 1, "mathtype_mtef5"),
+                (2, 0, "word_run_script"),
+                (2, 1, "mathtype_mtef5"),
+            ]
+        );
     }
 }

@@ -2,18 +2,28 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Grid, Operation, Picture } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { mergeAttributes, Node } from '@tiptap/core'
-import Image from '@tiptap/extension-image'
+import { EditorImage, EditorMath } from '../utils/editorMediaNodes'
 import Placeholder from '@tiptap/extension-placeholder'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
 import { TableKit } from '@tiptap/extension-table'
-import StarterKit from '@tiptap/starter-kit'
+import {
+  EditorStarterKit,
+  ListMarkerAttributes,
+  UnderlineAttributes,
+  tiptapDocumentHasStructuralContent,
+} from '../utils/tiptapSchema'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
 import AppContextMenu from './AppContextMenu.vue'
 import { backend } from '../services/backend'
 import { errorMessage } from '../services/errors'
-import type { ManagedImagePayload, RichContent } from '../types/domain'
+import {
+  getCachedManagedImage,
+  loadManagedImage,
+  primeManagedImageCache,
+  type CachedManagedImage,
+} from '../services/managedImageCache'
+import type { RichContent } from '../types/domain'
 import type { ContextMenuItem } from '../types/contextMenu'
 import {
   richContentToTiptapDocument,
@@ -21,6 +31,7 @@ import {
   TIPTAP_CONTENT_EDITOR_VERSION,
 } from '../utils/richContent'
 import { renderMathInto } from '../utils/mathRendering'
+import { isImageOnlyWrapperHtml } from '../utils/clipboardHtml'
 import { embedWpsClipboardImages, wpsClipboardImagePaths } from '../utils/wpsClipboard'
 import { createEditorImageNodeView, type EditorImageSource } from '../utils/editorImageNodeView'
 import { EditorTable, EditorTableRow } from '../utils/editorTable'
@@ -77,110 +88,32 @@ const contextToolsOpen = ref(false)
 const contextToolsX = ref(0)
 const contextToolsY = ref(0)
 let updatingFromModel = false
+let modelSyncGeneration = 0
 let contextSelection: EditorSelectionRange | null = null
 let pendingImageSelection: EditorSelectionRange | null = null
 let pendingTableSelection: EditorSelectionRange | null = null
 let pendingFormulaSelection: EditorSelectionRange | null = null
-const managedImageCache = new Map<string, EditorImageSource>()
-const managedImageRequests = new Map<string, Promise<EditorImageSource>>()
-
-function cacheManagedImage(payload: ManagedImagePayload): EditorImageSource {
-  const source = {
-    src: `data:${payload.mimeType};base64,${payload.dataBase64}`,
-    width: payload.widthPx,
-    height: payload.heightPx,
+function toEditorImageSource(entry: CachedManagedImage): EditorImageSource {
+  return {
+    src: entry.src,
+    width: entry.widthPx,
+    height: entry.heightPx,
   }
-  managedImageCache.set(payload.resourceId, source)
-  return source
 }
 
-function loadManagedImage(resourceId: string, retry: boolean) {
-  if (retry) managedImageCache.delete(resourceId)
-  const pending = managedImageRequests.get(resourceId)
-  if (pending) return pending
-  const request = backend.getManagedImage(resourceId).then(cacheManagedImage).finally(() => {
-    managedImageRequests.delete(resourceId)
-  })
-  managedImageRequests.set(resourceId, request)
-  return request
-}
-
-const ManagedImage = Image.extend({
-  addAttributes() {
-    return {
-      ...this.parent?.(),
-      src: { default: null },
-      resourceId: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('data-resource-id'),
-        renderHTML: (attributes) => attributes.resourceId
-          ? { 'data-resource-id': attributes.resourceId }
-          : {},
-      },
-      nodeId: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('data-node-id'),
-        renderHTML: (attributes) => attributes.nodeId
-          ? { 'data-node-id': attributes.nodeId }
-          : {},
-      },
-      width: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('width'),
-        renderHTML: (attributes) => attributes.width ? { width: attributes.width } : {},
-      },
-      height: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('height'),
-        renderHTML: (attributes) => attributes.height ? { height: attributes.height } : {},
-      },
-    }
-  },
-  parseHTML() {
-    return [{ tag: 'img[src]' }, { tag: 'img[data-resource-id]' }]
-  },
-  renderHTML({ HTMLAttributes }) {
-    const attributes = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)
-    if (!attributes.src) delete attributes.src
-    if (!attributes['data-resource-id']) delete attributes['data-resource-id']
-    if (!attributes['data-node-id']) delete attributes['data-node-id']
-    return ['img', attributes]
-  },
+const ManagedImage = EditorImage.extend({
   addNodeView() {
     return createEditorImageNodeView({
-      cached: (resourceId) => managedImageCache.get(resourceId),
-      load: loadManagedImage,
+      cached: (resourceId) => {
+        const entry = getCachedManagedImage(resourceId)
+        return entry ? toEditorImageSource(entry) : undefined
+      },
+      load: (resourceId, retry) => loadManagedImage(resourceId, { retry }).then(toEditorImageSource),
     })
   },
-}).configure({ allowBase64: true, inline: true })
+})
 
-const MathNode = Node.create({
-  name: 'mathNode',
-  group: 'inline',
-  inline: true,
-  atom: true,
-  selectable: true,
-  addAttributes() {
-    return {
-      latex: {
-        default: '',
-        parseHTML: (element) => element.getAttribute('data-latex') ?? '',
-      },
-    }
-  },
-  parseHTML() {
-    return [{ tag: 'span.math-node[data-latex]' }]
-  },
-  renderHTML({ node }) {
-    return ['span', {
-      class: 'math-node',
-      'data-latex': node.attrs.latex,
-      title: node.attrs.latex,
-    }, node.attrs.latex]
-  },
-  renderText({ node }) {
-    return String(node.attrs.latex ?? '').trim()
-  },
+const MathNode = EditorMath.extend({
   addNodeView() {
     return ({ node }) => {
       const dom = document.createElement('span')
@@ -287,7 +220,9 @@ function syncModel() {
   const instance = tiptap.value
   if (!instance || updatingFromModel) return
   const document = instance.getJSON()
-  const html = instance.isEmpty ? '' : instance.getHTML()
+  const html = instance.isEmpty && !tiptapDocumentHasStructuralContent(document)
+    ? ''
+    : instance.getHTML()
   model.value = {
     ...model.value,
     schemaVersion: 2,
@@ -302,15 +237,17 @@ function syncModel() {
 const tiptap = useEditor({
   content: richContentToTiptapDocument(model.value),
   extensions: [
-    StarterKit,
+    EditorStarterKit,
+    ListMarkerAttributes,
+    UnderlineAttributes,
     ManagedImage,
     MathNode,
     TableKit.configure({ table: false, tableRow: false }),
     EditorTable,
     EditorTableRow,
     Placeholder.configure({ placeholder: () => props.placeholder }),
-    Superscript,
     Subscript,
+    Superscript,
   ],
   editorProps: {
     attributes: {
@@ -458,41 +395,64 @@ function fileDataBase64(file: File) {
   })
 }
 
+function isStaleEditorSession(
+  instance: NonNullable<typeof tiptap.value>,
+  syncGeneration: number,
+): boolean {
+  return instance.isDestroyed || tiptap.value !== instance || syncGeneration !== modelSyncGeneration
+}
+
 function insertManagedImage(
+  instance: NonNullable<typeof tiptap.value>,
   payload: Awaited<ReturnType<typeof backend.storeManagedImages>>[number],
   alt: string,
   selection?: EditorSelectionRange | null,
+  expectedGeneration?: number,
 ) {
-  cacheManagedImage(payload)
+  if (
+    instance.isDestroyed
+    || tiptap.value !== instance
+    || (expectedGeneration !== undefined && expectedGeneration !== modelSyncGeneration)
+  ) return
+  primeManagedImageCache(payload)
   const nodeId = crypto.randomUUID()
+  const clampedSelection = selection ? clampSelectionRange(instance, selection) : null
   run(() => {
-    const instance = tiptap.value
-    return instance
-      ? focusedChain(instance, selection).insertContent({
-          type: 'image',
-          attrs: {
-            src: null,
-            alt,
-            resourceId: payload.resourceId,
-            nodeId,
-            width: payload.widthPx ?? null,
-            height: payload.heightPx ?? null,
-          },
-        }).run()
-      : false
+    if (
+      instance.isDestroyed
+      || tiptap.value !== instance
+      || (expectedGeneration !== undefined && expectedGeneration !== modelSyncGeneration)
+    ) return false
+    return focusedChain(instance, clampedSelection).insertContent({
+      type: 'image',
+      attrs: {
+        src: null,
+        alt,
+        resourceId: payload.resourceId,
+        nodeId,
+        width: payload.widthPx ?? null,
+        height: payload.heightPx ?? null,
+      },
+    }).run()
   })
 }
 
 async function insertImageFile(file: File, selection?: EditorSelectionRange | null) {
+  const instance = tiptap.value
+  if (!instance || instance.isDestroyed || tiptap.value !== instance) return
+  const syncGeneration = modelSyncGeneration
   try {
     const dataBase64 = await fileDataBase64(file)
+    if (isStaleEditorSession(instance, syncGeneration)) return
     const [payload] = await backend.storeManagedImages([{
       dataBase64,
       originalFilename: file.name || null,
     }])
+    if (isStaleEditorSession(instance, syncGeneration)) return
     if (!payload) throw new Error('图片保存后没有返回资源信息')
-    insertManagedImage(payload, file.name || '插入图片', selection)
+    insertManagedImage(instance, payload, file.name || '插入图片', selection, syncGeneration)
   } catch (reason) {
+    if (isStaleEditorSession(instance, syncGeneration)) return
     ElMessage.error(errorMessage(reason, '图片保存失败，请确认图片为有效的 PNG 或 JPEG。'))
   }
 }
@@ -506,12 +466,36 @@ function onImageSelected(event: Event) {
   input.value = ''
 }
 
+function clampSelectionRange(
+  instance: NonNullable<typeof tiptap.value>,
+  range: EditorSelectionRange,
+): EditorSelectionRange {
+  const maxPos = instance.state.doc.content.size
+  const from = Math.max(0, Math.min(range.from, maxPos))
+  const to = Math.max(from, Math.min(range.to, maxPos))
+  return { from, to }
+}
+
+/** 将纯文本拆分为 ProseMirror 内联节点数组（行间插入 hardBreak），彻底绕过 HTML 字符串解析以保留 `<`/`>` 数学不等式 */
+function plainTextToInlineNodes(
+  text: string,
+): Array<{ type: 'text'; text: string } | { type: 'hardBreak' }> {
+  const lines = text.split(/\r\n|\r|\n/u)
+  const nodes: Array<{ type: 'text'; text: string } | { type: 'hardBreak' }> = []
+  lines.forEach((line, index) => {
+    if (index > 0) nodes.push({ type: 'hardBreak' })
+    if (line) nodes.push({ type: 'text', text: line })
+  })
+  return nodes
+}
+
 async function onPaste(event: ClipboardEvent) {
   const html = event.clipboardData?.getData('text/html') ?? ''
   const wpsPaths = html ? wpsClipboardImagePaths(html) : []
   if (wpsPaths.length) {
     const instance = tiptap.value
-    if (!instance) return
+    if (!instance || instance.isDestroyed) return
+    const syncGeneration = modelSyncGeneration
     event.preventDefault()
     const range = {
       from: instance.state.selection.from,
@@ -520,22 +504,36 @@ async function onPaste(event: ClipboardEvent) {
     const plainText = event.clipboardData?.getData('text/plain') ?? ''
     try {
       const payloads = await backend.readWpsClipboardImages(wpsPaths)
+      if (isStaleEditorSession(instance, syncGeneration)) return
       const stored = await backend.storeManagedImages(payloads.map((payload) => ({
         dataBase64: payload.dataBase64,
         originalFilename: payload.path.split(/[\\/]/u).at(-1) ?? null,
       })))
+      if (isStaleEditorSession(instance, syncGeneration)) return
       const managedPayloads = stored.map((payload, index) => ({
         ...payload,
         path: payloads[index]!.path,
       }))
       for (const payload of managedPayloads) {
-        cacheManagedImage(payload)
+        primeManagedImageCache(payload)
       }
       const embeddedHtml = embedWpsClipboardImages(html, managedPayloads)
-      run(() => instance.chain().focus().insertContentAt(range, embeddedHtml).run())
+      const clamped = clampSelectionRange(instance, range)
+      run(() => {
+        if (isStaleEditorSession(instance, syncGeneration)) return false
+        return instance.chain().focus().insertContentAt(clamped, embeddedHtml).run()
+      })
     } catch (reason) {
+      if (isStaleEditorSession(instance, syncGeneration)) return
       if (plainText) {
-        run(() => instance.chain().focus().insertContentAt(range, plainText).run())
+        const clamped = clampSelectionRange(instance, range)
+        const nodes = plainTextToInlineNodes(plainText)
+        if (nodes.length) {
+          run(() => {
+            if (isStaleEditorSession(instance, syncGeneration)) return false
+            return instance.chain().focus().insertContentAt(clamped, nodes).run()
+          })
+        }
       }
       ElMessage.error(errorMessage(
         reason,
@@ -548,10 +546,12 @@ async function onPaste(event: ClipboardEvent) {
     .find((item) => item.kind === 'file' && item.type.startsWith('image/'))
   const imageFile = imageItem?.getAsFile()
   if (!imageFile) return
+  // 仅当无 HTML 或 HTML 仅为单图包装时才拦截并优先插图；含实质富文本正文时交由 Tiptap 正常粘贴，防止误吞文字
+  if (html && !isImageOnlyWrapperHtml(html)) return
+  const instance = tiptap.value
+  if (!instance || instance.isDestroyed) return
   event.preventDefault()
-  const range = tiptap.value
-    ? { from: tiptap.value.state.selection.from, to: tiptap.value.state.selection.to }
-    : null
+  const range = { from: instance.state.selection.from, to: instance.state.selection.to }
   void insertImageFile(imageFile, range)
 }
 
@@ -572,6 +572,8 @@ watch(
     const desired = richContentToTiptapDocument(content)
     const desiredDocument = typeof desired === 'string' ? null : JSON.stringify(desired)
     if (desiredDocument && desiredDocument === JSON.stringify(instance.getJSON())) return
+    // 外部切换 model 时递增代数，令此前挂起的异步插图与 WPS 粘贴回调静默失效
+    modelSyncGeneration += 1
     updatingFromModel = true
     instance.commands.setContent(desired, { emitUpdate: false })
     updatingFromModel = false
@@ -743,10 +745,14 @@ defineExpose({
 .rich-editor {
   position: relative;
   overflow: hidden;
-  border: 1px solid #dbe3ee;
-  border-radius: 8px;
-  background: #fff;
-  transition: border-color .2s, box-shadow .2s;
+  border: 1px solid var(--tk-editor-border);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-editor-bg);
+  transition: border-color var(--tk-dur-fast) ease, box-shadow var(--tk-dur-fast) ease, background-color var(--tk-dur-fast) ease;
+}
+
+.rich-editor:hover {
+  border-color: var(--tk-editor-border-hover);
 }
 
 .rich-editor.has-context-tools .rich-editor__content {
@@ -762,11 +768,11 @@ defineExpose({
   height: 28px;
   display: grid;
   place-items: center;
-  border: 1px solid #dbe3ee;
-  border-radius: 6px;
-  background: rgb(255 255 255 / 96%);
-  box-shadow: 0 2px 7px rgb(15 23 42 / 8%);
-  color: #64748b;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-bg-glass);
+  box-shadow: var(--tk-shadow-xs);
+  color: var(--tk-ink-muted);
   cursor: pointer;
   font-size: 18px;
   line-height: 1;
@@ -785,15 +791,15 @@ defineExpose({
 .rich-editor__more:hover,
 .rich-editor__more:focus-visible,
 .rich-editor__more.is-open {
-  border-color: #93c5fd;
+  border-color: var(--tk-brand-300);
   outline: none;
-  background: #eff6ff;
-  color: #2563eb;
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
 }
 
 .rich-editor:focus-within {
-  border-color: #60a5fa;
-  box-shadow: 0 0 0 2px rgb(59 130 246 / 10%);
+  border-color: var(--tk-brand-600);
+  box-shadow: 0 0 0 3px var(--tk-brand-glow);
 }
 
 .rich-editor__toolbar {
@@ -802,8 +808,8 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 2px;
-  border-bottom: 1px solid #edf1f5;
-  background: #fbfcfe;
+  border-bottom: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-sidebar);
 }
 
 .rich-editor__toolbar.is-compact { min-height: 36px; }
@@ -814,27 +820,27 @@ defineExpose({
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--tk-radius-xs);
   background: transparent;
-  color: #64748b;
+  color: var(--tk-ink-muted);
   cursor: pointer;
 }
 
 .rich-editor__toolbar button:hover,
-.rich-editor__toolbar button.is-active { background: #e8f1ff; color: #2563eb; }
-.rich-editor__toolbar button.is-active { box-shadow: inset 0 0 0 1px #bfdbfe; }
-.rich-editor__divider { width: 1px; height: 18px; margin: 0 5px; background: #e2e8f0; }
+.rich-editor__toolbar button.is-active { background: var(--tk-brand-50); color: var(--tk-brand-600); }
+.rich-editor__toolbar button.is-active { box-shadow: inset 0 0 0 1px var(--tk-brand-200); }
+.rich-editor__divider { width: 1px; height: 18px; margin: 0 5px; background: var(--tk-border-solid); }
 .rich-editor__file { display: none; }
 
 .bullet-list-icon { width: 17px; display: grid; gap: 3px; }
 .bullet-list-icon i { position: relative; height: 2px; margin-left: 6px; border-radius: 2px; background: currentColor; }
 .bullet-list-icon i::before { position: absolute; top: 0; left: -6px; width: 2px; height: 2px; border-radius: 50%; background: currentColor; content: ''; }
 
-.rich-editor__content { padding: 12px 14px; color: #1f2937; font-size: 13px; line-height: 1.75; }
+.rich-editor__content { padding: 12px 14px; color: var(--tk-ink-primary); font-size: var(--tk-text-base); line-height: 1.75; }
 .rich-editor__content :deep(.tiptap) { min-height: inherit; outline: 0; }
 .rich-editor__content :deep(.tiptap p) { margin: 0 0 8px; }
 .rich-editor__content :deep(.tiptap p:last-child) { margin-bottom: 0; }
-.rich-editor__content :deep(.tiptap p.is-editor-empty:first-child::before) { float: left; height: 0; color: #a8b1be; content: attr(data-placeholder); pointer-events: none; }
+.rich-editor__content :deep(.tiptap p.is-editor-empty:first-child::before) { float: left; height: 0; color: var(--tk-ink-subtle); content: attr(data-placeholder); pointer-events: none; }
 .rich-editor__content :deep(.tiptap img) { max-width: 100%; height: auto; }
 .rich-editor__content :deep(.rich-editor-image-node) {
   position: relative;
@@ -860,25 +866,25 @@ defineExpose({
   gap: 8px;
   box-sizing: border-box;
   padding: 8px;
-  border: 1px dashed #f59e0b;
+  border: 1px dashed var(--tk-warning);
   border-radius: 4px;
-  background: #fffbeb;
-  color: #92400e;
-  font-size: 12px;
+  background: var(--tk-warning-soft);
+  color: var(--tk-warning);
+  font-size: var(--tk-text-xs);
   line-height: 1.4;
 }
 .rich-editor__content :deep(.rich-editor-image-node__status[hidden]) { display: none; }
 .rich-editor__content :deep(.rich-editor-image-node__status button) {
   padding: 3px 8px;
-  border: 1px solid #fbbf24;
+  border: 1px solid var(--tk-warning-border);
   border-radius: 4px;
-  background: #fff;
-  color: #92400e;
+  background: var(--tk-bg-surface);
+  color: var(--tk-warning);
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--tk-text-xs);
 }
 .rich-editor__content :deep(.rich-editor-image-node.is-selected) {
-  outline: 2px solid #3b82f6;
+  outline: 2px solid var(--tk-brand-600);
   outline-offset: 2px;
 }
 .rich-editor__content :deep(.rich-editor-image-node__handle) {
@@ -891,8 +897,8 @@ defineExpose({
   box-sizing: border-box;
   border: 2px solid #fff;
   border-radius: 3px;
-  background: #2563eb;
-  box-shadow: 0 0 0 1px #2563eb;
+  background: var(--tk-brand-600);
+  box-shadow: 0 0 0 1px var(--tk-brand-600);
   cursor: nwse-resize;
   touch-action: none;
   user-select: none;
@@ -902,11 +908,11 @@ defineExpose({
   right: 0;
   bottom: 10px;
   display: none;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border-radius: 4px;
-  background: rgb(15 23 42 / 82%);
+  background: rgb(15 23 42 / 84%);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
   white-space: nowrap;
 }
@@ -919,22 +925,22 @@ defineExpose({
 .rich-editor__content :deep(.tiptap table) { max-width: 100%; border-collapse: collapse; table-layout: fixed; }
 .rich-editor__content :deep(.rich-editor-table-node) { position: relative; max-width: 100%; margin: 22px 0 14px; }
 .rich-editor__content :deep(.rich-editor-table-node.is-selected > table),
-.rich-editor__content :deep(.rich-editor-table-node.is-resizing > table) { outline: 2px solid #93c5fd; outline-offset: 1px; }
-.rich-editor__content :deep(.rich-editor-table-node__controls) { display: none; font-size: 12px; line-height: 1.4; }
+.rich-editor__content :deep(.rich-editor-table-node.is-resizing > table) { outline: 2px solid var(--tk-brand-300); outline-offset: 1px; }
+.rich-editor__content :deep(.rich-editor-table-node__controls) { display: none; font-size: var(--tk-text-xs); line-height: 1.4; }
 .rich-editor__content :deep(.rich-editor-table-node.is-selected > .rich-editor-table-node__controls),
 .rich-editor__content :deep(.rich-editor-table-node.is-resizing > .rich-editor-table-node__controls),
 .rich-editor__content :deep(.rich-editor-table-node:focus-within > .rich-editor-table-node__controls) { display: block; }
 .rich-editor__content :deep(.rich-editor-table-node__controls button) { touch-action: none; user-select: none; }
-.rich-editor__content :deep(.rich-editor-table-node__handle) { position: absolute; z-index: 5; width: 11px; height: 11px; padding: 0; border: 2px solid #fff; border-radius: 2px; background: #2563eb; box-shadow: 0 0 0 1px #2563eb; cursor: nwse-resize; }
+.rich-editor__content :deep(.rich-editor-table-node__handle) { position: absolute; z-index: 5; width: 11px; height: 11px; padding: 0; border: 2px solid #fff; border-radius: 2px; background: var(--tk-brand-600); box-shadow: 0 0 0 1px var(--tk-brand-600); cursor: nwse-resize; }
 .rich-editor__content :deep(.rich-editor-table-node__column-handle) { position: absolute; top: 0; z-index: 2; width: 7px; padding: 0; border: 0; transform: translateX(-3px); background: transparent; cursor: col-resize; }
 .rich-editor__content :deep(.rich-editor-table-node__row-handle) { position: absolute; left: 0; z-index: 3; height: 7px; padding: 0; border: 0; transform: translateY(-3px); background: transparent; cursor: row-resize; }
 .rich-editor__content :deep(.rich-editor-table-node__column-handle:hover),
-.rich-editor__content :deep(.rich-editor-table-node__row-handle:hover) { background: rgb(59 130 246 / 25%); }
-.rich-editor__content :deep(.rich-editor-table-node__toolbar) { position: absolute; left: 0; top: -25px; display: flex; gap: 5px; }
-.rich-editor__content :deep(.rich-editor-table-node__toolbar button) { border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: #475569; padding: 2px 6px; cursor: pointer; font-size: 11px; }
-.rich-editor__content :deep(.rich-editor-table-node__size) { position: absolute; right: 0; bottom: -17px; color: #64748b; font-size: 10px; white-space: nowrap; }
+.rich-editor__content :deep(.rich-editor-table-node__row-handle:hover) { background: var(--tk-brand-glow); }
+.rich-editor__content :deep(.rich-editor-table-node__toolbar) { position: absolute; left: 0; top: -26px; display: flex; gap: 5px; }
+.rich-editor__content :deep(.rich-editor-table-node__toolbar button) { border: 1px solid var(--tk-border-base); border-radius: 5px; background: var(--tk-bg-surface); color: var(--tk-ink-secondary); padding: 2px 7px; cursor: pointer; font-size: var(--tk-text-xs); }
+.rich-editor__content :deep(.rich-editor-table-node__size) { position: absolute; right: 0; bottom: -18px; color: var(--tk-ink-muted); font-size: 11px; white-space: nowrap; }
 .rich-editor__content :deep(.tiptap td),
-.rich-editor__content :deep(.tiptap th) { padding: 5px 7px; border: 1px solid #cbd5e1; vertical-align: top; overflow-wrap: anywhere; }
+.rich-editor__content :deep(.tiptap th) { padding: 5px 8px; border: 1px solid var(--tk-border-strong); vertical-align: top; overflow-wrap: anywhere; }
 .rich-editor__content :deep(.tiptap td p:last-child),
 .rich-editor__content :deep(.tiptap th p:last-child) { margin-bottom: 0; }
 .rich-editor__content :deep(.math-node) {
@@ -947,18 +953,18 @@ defineExpose({
   vertical-align: -0.12em;
 }
 .rich-editor__content :deep(.math-node.is-selected) {
-  background: #eff6ff;
-  outline: 1px solid #93c5fd;
+  background: var(--tk-brand-50);
+  outline: 1px solid var(--tk-brand-300);
 }
 
 .table-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.table-settings label { display: grid; gap: 8px; color: #475569; font-size: 13px; }
-.dialog-hint { margin: 16px 0 0; color: #7c8797; font-size: 12px; line-height: 1.6; }
+.table-settings label { display: grid; gap: 8px; color: var(--tk-ink-secondary); font-size: var(--tk-text-sm); }
+.dialog-hint { margin: 16px 0 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.6; }
 .formula-dialog { display: grid; gap: 12px; }
-.formula-dialog > label { color: #475569; font-size: 13px; font-weight: 600; }
+.formula-dialog > label { color: var(--tk-ink-secondary); font-size: var(--tk-text-sm); font-weight: 600; }
 .formula-templates { display: flex; flex-wrap: wrap; gap: 6px; }
-.formula-preview { min-height: 64px; padding: 10px 14px; display: grid; gap: 6px; border: 1px solid #dbeafe; border-radius: 8px; background: #f8fbff; }
-.formula-preview span { color: #64748b; font-size: 12px; }
-.formula-preview strong { color: #1e3a8a; font-family: Cambria Math, STIX Two Math, serif; font-size: 20px; font-weight: 500; }
-.formula-preview em { color: #94a3b8; font-size: 13px; font-style: normal; }
+.formula-preview { min-height: 64px; padding: 12px 14px; display: grid; gap: 6px; border: 1px solid var(--tk-brand-200); border-radius: var(--tk-radius-sm); background: var(--tk-brand-50); }
+.formula-preview span { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); }
+.formula-preview strong { color: var(--tk-brand-700); font-family: Cambria Math, STIX Two Math, serif; font-size: 20px; font-weight: 500; }
+.formula-preview em { color: var(--tk-ink-subtle); font-size: var(--tk-text-sm); font-style: normal; }
 </style>

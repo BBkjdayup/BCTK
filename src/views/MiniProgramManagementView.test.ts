@@ -1,13 +1,17 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ElMessage } from 'element-plus'
 import MiniProgramManagementView from './MiniProgramManagementView.vue'
 import { useMiniProgramCloudStore } from '../stores/miniProgramCloud'
+import { useMiniProgramStore } from '../stores/miniProgram'
 
-const mocks = vi.hoisted(() => ({ request: vi.fn(), login: vi.fn(), logout: vi.fn(), listPapers: vi.fn(), getPaper: vi.fn(), confirm: vi.fn() }))
+const mocks = vi.hoisted(() => ({ desktop: true, request: vi.fn(), login: vi.fn(), logout: vi.fn(), listPapers: vi.fn(), getPaper: vi.fn(), confirm: vi.fn() }))
+const appStore = reactive({ questionTypes: [] as unknown[], databaseHealthy: true })
 vi.mock('../services/miniProgramCloud', () => ({ miniCloud: mocks }))
-vi.mock('../services/backend', () => ({ backend: mocks, isDesktopRuntime: () => true }))
-vi.mock('../stores/app', () => ({ useAppStore: () => ({ questionTypes: [] }) }))
+vi.mock('../services/backend', () => ({ backend: mocks, isDesktopRuntime: () => mocks.desktop }))
+vi.mock('../stores/app', () => ({ useAppStore: () => appStore }))
 vi.mock('element-plus', async original => ({
   ...await original<typeof import('element-plus')>(),
   ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
@@ -23,6 +27,8 @@ const state = () => ({ title: '我的题库', settings: { quota: 10, usedQuota: 
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.desktop = true
+  appStore.databaseHealthy = true
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   setActivePinia(createPinia())
   active = [publication()]; history = [{ ...publication('old'), title: '旧的撤回记录', published: false }]
@@ -121,4 +127,114 @@ it('keeps expired authorized members out of pending review and lets the owner re
   expect(mocks.confirm).toHaveBeenCalled()
   expect(mocks.request).toHaveBeenCalledWith('DELETE', '/members/expired-member')
   expect(view.text()).not.toContain('过期学员')
+})
+
+it('catches invalid demo member submission and warns instead of throwing unhandled error (L5)', async () => {
+  mocks.desktop = false
+  const demoStore = useMiniProgramStore()
+  const invite = demoStore.createInvite({ label: '测试邀请码', validDays: 7 })
+  wrapper = mount(MiniProgramManagementView, { global: { stubs: { QuestionStemSummary: true } } })
+  await flushPromises()
+
+  const state = (wrapper.vm as unknown as {
+    $: {
+      setupState: {
+        memberForm: { name: string; account: string; inviteId: string }
+        memberDialogOpen: boolean
+        saveMember: () => void
+      }
+    }
+  }).$.setupState
+
+  state.memberDialogOpen = true
+  state.memberForm.inviteId = invite.id
+  state.memberForm.name = '   '
+  state.memberForm.account = ''
+
+  expect(() => state.saveMember()).not.toThrow()
+  expect(ElMessage.warning).toHaveBeenCalledWith('请填写学员姓名和账号。')
+  expect(ElMessage.success).not.toHaveBeenCalled()
+  expect(state.memberDialogOpen).toBe(true)
+})
+
+it('aborts destructive withdraw after unmount even if confirmation resolves late (P2-6)', async () => {
+  let resolveConfirm!: () => void
+  mocks.confirm.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveConfirm = resolve }))
+  const view = await render()
+  const withdrawBtn = view.findAll('button').find((button) => button.text() === '取消公开')!
+  const pending = withdrawBtn.trigger('click')
+  await flushPromises()
+  expect(mocks.confirm).toHaveBeenCalledTimes(1)
+
+  view.unmount()
+  wrapper = undefined
+  resolveConfirm()
+  await pending
+  await flushPromises()
+  expect(mocks.request.mock.calls.some((call) => call[0] === 'DELETE')).toBe(false)
+})
+
+it('skips local paper reads silently when database is unhealthy and reloads once healthy again', async () => {
+  appStore.databaseHealthy = false
+  mocks.listPapers.mockResolvedValue({ items: [{ id: 'local-1', title: '本机恢复后的试卷', questionCount: 3, rowVersion: 1, updatedAt: Date.now(), status: 'saved' }], total: 1, page: 1, pageSize: 500 })
+
+  const view = await render()
+  expect(mocks.listPapers).not.toHaveBeenCalled()
+  expect(ElMessage.error).not.toHaveBeenCalled()
+  expect(view.text()).toContain('另一台电脑发布的试卷')
+
+  // 数据库恢复健康后自动拉取本机试卷
+  appStore.databaseHealthy = true
+  await flushPromises()
+  expect(mocks.listPapers).toHaveBeenCalledTimes(1)
+  expect(view.text()).toContain('本机恢复后的试卷')
+})
+
+it('queues a follow-up reload when databaseHealthy flips to true while initial refreshCloud is still in flight (A-09)', async () => {
+  appStore.databaseHealthy = false
+  mocks.listPapers.mockResolvedValue({
+    items: [{
+      id: 'local-after-inflight',
+      title: '云刷新在途恢复的本机试卷',
+      questionCount: 4,
+      rowVersion: 1,
+      updatedAt: Date.now(),
+      status: 'saved',
+    }],
+    total: 1,
+    page: 1,
+    pageSize: 500,
+  })
+
+  await useMiniProgramCloudStore().login('teacher', 'synthetic-only')
+  let resolveSlowCloudRefresh!: () => void
+  let getCount = 0
+  mocks.request.mockImplementation(async (method: string) => {
+    if (method === 'GET') {
+      getCount += 1
+      if (getCount === 1) {
+        await new Promise<void>((resolve) => {
+          resolveSlowCloudRefresh = resolve
+        })
+      }
+      return state()
+    }
+    throw new Error('Unexpected request')
+  })
+
+  wrapper = mount(MiniProgramManagementView, { global: { stubs: { QuestionStemSummary: true } } })
+  await Promise.resolve()
+  // 首次挂载时 databaseHealthy 为 false 且 refreshCloud 仍在途（papersLoading === true）
+  expect(mocks.listPapers).not.toHaveBeenCalled()
+
+  // 在 refreshCloud 完成前，数据库通过重新加载恢复健康
+  appStore.databaseHealthy = true
+  await Promise.resolve()
+  expect(mocks.listPapers).not.toHaveBeenCalled()
+
+  // 首个在途批次完成后，pendingPapersReload 自动补偿再跑一次加载本机试卷
+  resolveSlowCloudRefresh()
+  await flushPromises()
+  expect(mocks.listPapers).toHaveBeenCalledTimes(1)
+  expect(wrapper.text()).toContain('云刷新在途恢复的本机试卷')
 })

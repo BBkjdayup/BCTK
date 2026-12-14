@@ -1,3 +1,4 @@
+import { underlineAttributes } from './underline'
 import type {
   DocxFormulaOccurrence,
   DocxImageOccurrence,
@@ -6,11 +7,8 @@ import type {
 } from '../types/domain'
 import type { WordAnalysisLine, WordAnalysisTable } from './wordImportRecognition'
 import { splitWordImportFormulaSegments, wordImportFormulaPlainText } from './wordImportFormula'
+import { escapeHtml } from './formatters'
 import { fitTableColumns, tablePixelSize } from './tableGeometry'
-
-const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (character) => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-}[character] ?? character))
 
 function managedImageHtml(image: DocxImageOccurrence) {
   const alt = escapeHtml(image.originalFilename?.trim() || 'Word 图片')
@@ -25,11 +23,14 @@ function managedFormulaHtml(formula: DocxFormulaOccurrence) {
 function formulaRichHtml(
   text: string,
   formulasByNodeId: ReadonlyMap<string, DocxFormulaOccurrence>,
+  replaceBlankUnderscores = false,
 ) {
   return splitWordImportFormulaSegments(text, formulasByNodeId)
-    .map((segment) => segment.kind === 'formula'
-      ? managedFormulaHtml(segment.formula)
-      : escapeHtml(segment.text))
+    .map((segment) => {
+      if (segment.kind === 'formula') return managedFormulaHtml(segment.formula)
+      const escaped = escapeHtml(segment.text)
+      return replaceBlankUnderscores ? escaped.replace(/_/gu, '&nbsp;') : escaped
+    })
     .join('')
 }
 
@@ -47,8 +48,12 @@ function analysisTableHtml(
       const content = cell.lines
         .map((line) => analysisLineHtml(line, formulasByNodeId))
         .join('')
-      const columnWidth = widths[columnIndex]
-      return `<td${columnWidth ? ` colwidth="${columnWidth}"` : ''}>${content || '<p><br></p>'}</td>`
+      const column = cell.gridColumn ?? columnIndex
+      const span = cell.colSpan ?? 1
+      const columnWidth = widths.slice(column, column + span).join(',')
+      const colAttr = span > 1 ? ' colspan="' + span + '"' : ''
+      const rowAttr = (cell.rowSpan ?? 1) > 1 ? ' rowspan="' + cell.rowSpan + '"' : ''
+      return `<td${colAttr}${rowAttr}${columnWidth ? ` colwidth="${columnWidth}"` : ''}>${content || '<p><br></p>'}</td>`
     }).join('')
     const height = tablePixelSize(table.rowMinHeightsPx?.[rowIndex])
     return `<tr${height ? ` data-row-min-height="${height}" style="height: ${height}px"` : ''}>${cells}</tr>`
@@ -60,13 +65,54 @@ function analysisTableHtml(
   return `<table${dimensions}>${columns}<tbody>${rows}</tbody></table>`
 }
 
+function interleaveImages(line: WordAnalysisLine, text: (value: string, offset: number) => string,
+  image: (occurrence: DocxImageOccurrence) => string) {
+  let start = 0
+  let result = ''
+  for (const occurrence of [...line.images].sort((a, b) => a.textCharOffset - b.textCharOffset)) {
+    const end = Math.max(start, Math.min(line.text.length, occurrence.textCharOffset))
+    result += text(line.text.slice(start, end), start) + image(occurrence)
+    start = end
+  }
+  return result + text(line.text.slice(start), start)
+}
+
 function analysisLineHtml(
   line: WordAnalysisLine,
   formulasByNodeId: ReadonlyMap<string, DocxFormulaOccurrence>,
 ): string {
-  const textHtml = formulaRichHtml(line.text, formulasByNodeId)
-  const imageHtml = line.images.map(managedImageHtml).join('')
-  const paragraphHtml = textHtml || imageHtml ? `<p>${textHtml}${imageHtml}</p>` : ''
+  const content = interleaveImages(line, (value, offset) => {
+    const underlines = line.underlineRanges ?? []
+    const emphasis = line.emphasisRanges ?? []
+    const end = offset + value.length
+    const boundaries = new Set([offset, end])
+    for (const [from, to] of [...underlines, ...emphasis]) {
+      if (from > offset && from < end) boundaries.add(from)
+      if (to > offset && to < end) boundaries.add(to)
+    }
+    const positions = [...boundaries].sort((a, b) => a - b)
+    let html = '', underlineIndex = 0, emphasisIndex = 0
+    for (let i = 1; i < positions.length; i++) {
+      const from = positions[i - 1]!, to = positions[i]!
+      while (underlines[underlineIndex] && underlines[underlineIndex]![1] <= from) underlineIndex++
+      while (emphasis[emphasisIndex] && emphasis[emphasisIndex]![1] <= from) emphasisIndex++
+      const underline = underlines[underlineIndex], mark = emphasis[emphasisIndex]
+      const isBlankUnderline = Boolean(underline && underline[0] <= from && (underline[2] ?? 'solid').startsWith('blank '))
+      let part = formulaRichHtml(value.slice(from - offset, to - offset), formulasByNodeId, isBlankUnderline)
+      if (underline && underline[0] <= from) {
+        const lineStyle = underline[2] ?? 'solid'
+        part = '<u' + underlineAttributes(lineStyle.replace(/^blank /u, '')) + '>' + part + '</u>'
+      }
+      if (mark && mark[0] <= from) {
+        if (mark[2]?.includes('italic')) part = '<em>' + part + '</em>'
+        if (mark[2]?.includes('strike')) part = '<s>' + part + '</s>'
+        if (mark[2]?.includes('bold')) part = '<strong>' + part + '</strong>'
+      }
+      html += part
+    }
+    return html
+  }, managedImageHtml)
+  const paragraphHtml = content ? '<p>' + content + '</p>' : line.tables?.length ? '' : '<p><br></p>'
   const tableHtml = (line.tables ?? [])
     .map((table) => analysisTableHtml(table, formulasByNodeId))
     .join('')
@@ -86,8 +132,7 @@ function analysisLinePlainText(
   line: WordAnalysisLine,
   formulasByNodeId: ReadonlyMap<string, DocxFormulaOccurrence>,
 ): string {
-  const text = wordImportFormulaPlainText(line.text, formulasByNodeId)
-  const imageText = line.images.map(() => '[图片]').join(' ')
+  const text = interleaveImages(line, value => wordImportFormulaPlainText(value, formulasByNodeId), () => '[图片]')
   const tableText = (line.tables ?? []).map((table) => {
     const cells = table.rows.map((row) => row.map((cell) => cell.lines
       .map((cellLine) => analysisLinePlainText(cellLine, formulasByNodeId))
@@ -95,7 +140,7 @@ function analysisLinePlainText(
       .join(' ')).join(' | ')).join('\n')
     return `[表格]\n${cells}`
   }).join('\n')
-  return [text, imageText, tableText].filter(Boolean).join(' ')
+  return [text, tableText].filter(Boolean).join(' ')
 }
 
 export function buildWordImportRichContent(
@@ -120,6 +165,5 @@ export function buildWordImportRichContent(
   const plainText = lines
     .map((line) => analysisLinePlainText(line, formulasByNodeId))
     .join('\n')
-    .trim()
   return { schemaVersion: 1, html, plainText }
 }

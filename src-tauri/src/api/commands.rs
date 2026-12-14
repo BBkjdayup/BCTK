@@ -1,54 +1,40 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    thread,
-    time::Duration,
-};
+use std::{path::PathBuf, thread, time::Duration};
 
-use serde_json::json;
 use sqlx::FromRow;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_dialog::DialogExt;
 
 use crate::data_move as data_move_workflow;
-use crate::docx::{
-    AnchorKind, Diagnostic, DiagnosticSeverity, DocxLimits, PackageKind, TemplateAnchor,
-    TemplateRegionConfiguration, TemplateRegionPlacement, TemplateStyleProfile,
-    TemplateStyleSelection, configure_template_package, preview_template_configuration,
-    preview_template_layout,
-};
 use crate::restore as restore_workflow;
 
 use super::{
-    AppState, backups, document_entry_templates, docx, drafts, excel_import,
+    AppState, backups, builtin_templates, dialogs, document_entry_templates, docx, drafts,
+    excel_import,
     models::{
         AnalyzeDocxRequestApi, AppSettingsApi, AutomaticBackupRunApi, BackupCreateResultApi,
         BackupRecordApi, BeginExcelImportResultApi, BeginWordImportResultApi, BootstrapDataApi,
         ChapterApi, CommandError, CommandResult, ConfigureTemplateRegionsRequestApi,
         DataMovePlanApi, DataMoveResultApi, DataMoveScheduledApi, DocumentEntryTemplateApi,
-        DocumentQuestionDraftPayloadApi, DocumentQuestionDraftRecordApi, DocxDiagnosticApi,
-        ExcelImportRequestApi, ExcelImportTemplateResultApi, ExcelWorkbookInspectionApi,
-        ExportPaperDocxRequestApi, IgnoreQuestionDuplicateRequestApi,
-        ImportedQuestionOverwriteRequestApi, ImportedQuestionOverwriteResultApi,
-        ManagedImagePayloadApi, PageResultApi, PaperApi, PaperDeleteRequestApi,
-        PaperDocxExportResultApi, PaperFiltersApi, PaperRecoveryApi, PaperSummaryApi, QuestionApi,
-        QuestionBankExportResultApi, QuestionBatchEditRequestApi, QuestionBatchEditResultApi,
-        QuestionDraftApi, QuestionDraftRecordApi, QuestionDuplicateBatchRequestApi,
-        QuestionDuplicateBatchResultApi, QuestionDuplicateCheckApi,
-        QuestionDuplicateScanRequestApi, QuestionDuplicateScanResultApi, QuestionFiltersApi,
-        QuestionStemSummaryApi, QuestionTypeDefinitionApi, RandomDrawAnalysisApi,
-        RandomDrawRequestApi, RandomDrawScopeApi, ReadWpsClipboardImagesRequestApi, RestorePlanApi,
-        RestoreResultApi, RestoreScheduledApi, SaveDocumentEntryTemplateRequestApi,
-        SaveQuestionTypeRequestApi, ScheduleDataMoveRequestApi, ScheduleRestoreRequestApi,
-        StoreManagedImagesRequestApi, SubjectApi, TagApi, TaxonomyOrderItemApi, TemplateAnchorApi,
-        TemplateByteSpanApi, TemplateConfigurationParagraphApi, TemplateConfigurationPreviewApi,
-        TemplateImportResultApi, TemplateLayoutPreviewApi, TemplateRegionPlacementApi,
-        TemplateStyleSamplesApi, UnitApi, WordImportDraftPayloadApi, WordImportDraftRecordApi,
-        WordTemplateApi, WpsClipboardImagePayloadApi,
+        DocumentQuestionDraftPayloadApi, DocumentQuestionDraftRecordApi, ExcelImportRequestApi,
+        ExcelImportTemplateResultApi, ExcelWorkbookInspectionApi, ExportPaperDocxRequestApi,
+        IgnoreQuestionDuplicateRequestApi, ImportedQuestionOverwriteRequestApi,
+        ImportedQuestionOverwriteResultApi, ManagedImagePayloadApi, PageResultApi, PaperApi,
+        PaperDeleteRequestApi, PaperDocxExportResultApi, PaperFiltersApi, PaperRecoveryApi,
+        PaperSummaryApi, QuestionApi, QuestionBankExportResultApi, QuestionBatchEditRequestApi,
+        QuestionBatchEditResultApi, QuestionDraftApi, QuestionDraftRecordApi,
+        QuestionDuplicateBatchRequestApi, QuestionDuplicateBatchResultApi,
+        QuestionDuplicateCheckApi, QuestionDuplicateScanRequestApi, QuestionDuplicateScanResultApi,
+        QuestionFiltersApi, QuestionStemSummaryApi, QuestionTypeDefinitionApi,
+        RandomDrawAnalysisApi, RandomDrawRequestApi, RandomDrawScopeApi,
+        ReadWpsClipboardImagesRequestApi, RecoveryCapabilitiesApi,
+        RestoreBuiltinTemplatesResultApi, RestorePlanApi, RestoreResultApi, RestoreScheduledApi,
+        SaveDocumentEntryTemplateRequestApi, SaveQuestionTypeRequestApi,
+        ScheduleDataMoveRequestApi, ScheduleRestoreRequestApi, StoreManagedImagesRequestApi,
+        SubjectApi, TagApi, TaxonomyOrderItemApi, TemplateConfigurationPreviewApi,
+        TemplateImportResultApi, TemplateLayoutPreviewApi, UnitApi, WordImportDraftPayloadApi,
+        WordImportDraftRecordApi, WordTemplateApi, WpsClipboardImagePayloadApi,
     },
     paper_export, papers, question_bank_export, question_types, questions, random_draw, resources,
-    settings, taxonomy, templates, templates_core,
+    settings, taxonomy, templates,
 };
 
 #[derive(Debug, FromRow)]
@@ -86,6 +72,16 @@ pub async fn get_startup_progress(
     Ok(startup.progress.snapshot())
 }
 
+/// 计算异常降级态下返回给前端的 `data_root`：
+/// 处于 `location_locked` 时返回空字符串，严禁将未确认的默认回退目录暴露给前端误导诊断。
+fn degraded_bootstrap_data_root(state: &AppState) -> String {
+    if state.is_location_locked() {
+        String::new()
+    } else {
+        state.data_root().to_string_lossy().into_owned()
+    }
+}
+
 #[tauri::command]
 pub async fn app_initialize(
     app: AppHandle,
@@ -98,19 +94,29 @@ pub async fn app_initialize(
     let state = app.try_state::<AppState>().ok_or_else(|| {
         CommandError::new("STARTUP_FAILED", "题库启动状态不可用，请重新打开软件。")
     })?;
+    let startup_log_path = startup.progress.snapshot().log_path;
     let database = match state.database().await {
         Ok(database) => database,
         Err(_) => {
+            let database_error = state.initialization_error().await;
+            let (code, summary) = super::state::classify_database_error(
+                state.is_location_locked(),
+                database_error.as_deref(),
+            );
             return Ok(BootstrapDataApi {
                 initialized: false,
-                data_root: state.data_root().to_string_lossy().into_owned(),
+                data_root: degraded_bootstrap_data_root(&state),
                 subjects: Vec::new(),
                 tags: Vec::new(),
                 question_types: Vec::new(),
                 pending_draft_count: 0,
                 database_healthy: false,
-                database_error: state.initialization_error().await,
+                database_error,
                 app_version: state.app_version().to_owned(),
+                database_error_code: Some(code.to_owned()),
+                database_error_summary: Some(summary.to_owned()),
+                startup_log_path,
+                recovery_capabilities: state.recovery_capabilities(),
             });
         }
     };
@@ -199,6 +205,14 @@ pub async fn app_initialize(
         database_healthy: true,
         database_error: None,
         app_version: state.app_version().to_owned(),
+        database_error_code: None,
+        database_error_summary: None,
+        startup_log_path,
+        recovery_capabilities: RecoveryCapabilitiesApi {
+            can_retry: true,
+            can_open_data_dir: true,
+            can_rescue_restore: true,
+        },
     })
 }
 
@@ -240,7 +254,9 @@ pub async fn retry_database_initialize(
     })?;
     state
         .retry_initialize_with_progress(&startup.progress)
-        .await
+        .await?;
+    builtin_templates::ensure_builtin_templates_seeded_for_state(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -288,17 +304,24 @@ pub async fn list_question_summaries(
     questions::list_question_summaries(database.pool(), &filters).await
 }
 
+/// 校验批量读取题目的 ID 列表：上限 100 个、无重复，且全部为 36 字符规范小写 UUID。
+fn validate_get_questions_ids(ids: &[String]) -> CommandResult<()> {
+    if ids.len() > 100 || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+        return Err(CommandError::validation("单次最多读取 100 道不重复的题目"));
+    }
+    for id in ids {
+        crate::infra::parse_strict_canonical_uuid(id)
+            .ok_or_else(|| CommandError::validation("题目标识无效"))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_questions(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> CommandResult<Vec<QuestionApi>> {
-    if ids.len() > 100 || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
-        return Err(CommandError::validation("单次最多读取 100 道不重复的题目"));
-    }
-    for id in &ids {
-        uuid::Uuid::parse_str(id).map_err(|_| CommandError::validation("题目标识无效"))?;
-    }
+    validate_get_questions_ids(&ids)?;
     let database = state.database().await?;
     questions::load_questions_by_ids(database.pool(), &ids).await
 }
@@ -586,7 +609,8 @@ pub async fn get_paper(state: State<'_, AppState>, id: String) -> CommandResult<
 
 #[tauri::command]
 pub async fn save_paper(state: State<'_, AppState>, paper: PaperApi) -> CommandResult<PaperApi> {
-    let database = state.database().await?;
+    // 遵循全仓 `template_lock -> maintenance.read()` 统一锁序，防止与并发模板删除产生竞态冲突。
+    let database = state.template_read_database().await?;
     papers::save_paper(database.pool(), &paper, state.app_version()).await
 }
 
@@ -596,7 +620,8 @@ pub async fn copy_paper(
     id: String,
     base_row_version: i64,
 ) -> CommandResult<PaperApi> {
-    let database = state.database().await?;
+    // 遵循全仓 `template_lock -> maintenance.read()` 统一锁序，防止与并发模板删除产生竞态冲突。
+    let database = state.template_read_database().await?;
     papers::copy_paper(database.pool(), &id, base_row_version, state.app_version()).await
 }
 
@@ -680,7 +705,8 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettingsApi,
 ) -> CommandResult<AppSettingsApi> {
-    let database = state.database().await?;
+    // 持有模板读租约以与并发模板删除/配置互斥，防止默认模板校验期间状态漂移。
+    let database = state.template_read_database().await?;
     settings::save_settings(database.pool(), &settings).await
 }
 
@@ -813,16 +839,8 @@ pub async fn save_unit_order(
 
 #[tauri::command]
 pub async fn list_templates(state: State<'_, AppState>) -> CommandResult<Vec<WordTemplateApi>> {
-    let database = state.database().await?;
-    let records = templates::list_templates(database.pool()).await?;
-    verify_template_files(records, database.paths().templates_dir().to_path_buf()).await
-}
-
-fn template_source_limits() -> DocxLimits {
-    DocxLimits {
-        allow_mathtype_ole: true,
-        ..DocxLimits::default()
-    }
+    let database = state.template_read_database().await?;
+    templates::list_verified_templates(&database).await
 }
 
 #[tauri::command]
@@ -831,129 +849,9 @@ pub async fn import_template(
     source_path: String,
     name: Option<String>,
 ) -> CommandResult<TemplateImportResultApi> {
-    let source = PathBuf::from(source_path.trim());
-    let is_docx = source
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"));
-    if !is_docx {
-        return Err(CommandError::validation(
-            "当前版本只支持导入 .docx 格式的 Word 模板。",
-        ));
-    }
-
-    let database = state.database().await?;
-    let templates_dir = database.paths().templates_dir().to_path_buf();
-    let worker_templates_dir = templates_dir.clone();
-    let analyzed = tokio::task::spawn_blocking(move || {
-        templates_core::import_managed_template(
-            &source,
-            &worker_templates_dir,
-            &[],
-            &template_source_limits(),
-        )
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_IMPORT_TASK_FAILED",
-            format!("模板导入任务未能正常完成：{error}"),
-        )
-    })?
-    .map_err(managed_template_error)?;
-
-    let diagnostics = analyzed
-        .diagnostics
-        .iter()
-        .map(diagnostic_api)
-        .collect::<Vec<_>>();
-    if !analyzed.imported {
-        return Ok(TemplateImportResultApi {
-            imported: false,
-            template: None,
-            diagnostics,
-        });
-    }
-
-    let anchors = analyzed
-        .anchors
-        .iter()
-        .map(template_anchor_api)
-        .collect::<CommandResult<Vec<_>>>()?;
-    let package_kind = package_kind_name(analyzed.package_kind).to_owned();
-    let analysis_status = if anchors.is_empty() {
-        "needs_configuration"
-    } else if analyzed
-        .diagnostics
-        .iter()
-        .any(|item| item.severity == DiagnosticSeverity::Warning)
-    {
-        "warning"
-    } else {
-        "ready"
-    };
-    let analysis = json!({
-        "originalFileName": analyzed.original_file_name,
-        "packageKind": package_kind,
-        "archiveBytes": analyzed.archive_bytes,
-        "partCount": analyzed.part_count,
-        "totalUncompressedBytes": analyzed.total_uncompressed_bytes,
-        "anchors": anchors,
-        "diagnostics": diagnostics,
-    });
-    let file = analyzed.file.ok_or_else(|| {
-        CommandError::new(
-            "TEMPLATE_IMPORT_INCOMPLETE",
-            "模板分析已通过，但托管文件信息缺失。",
-        )
-    })?;
-    let display_name = name.unwrap_or_else(|| default_template_name(&analyzed.original_file_name));
-    let record = templates::NewTemplateRecord {
-        name: display_name,
-        original_file_name: analyzed.original_file_name,
-        file_rel_path: file.file_rel_path.clone(),
-        file_sha256: file.file_sha256,
-        file_byte_size: file.file_byte_size,
-        analysis_status: analysis_status.to_owned(),
-        analysis_schema_version: analyzed.analysis_schema_version,
-        analysis,
-        parser_version: analyzed.parser_version.to_owned(),
-    };
-
-    let committed =
-        match templates::commit_import_template(database.pool(), record, state.app_version()).await
-        {
-            Ok(record) => record,
-            Err(mut database_error) => {
-                let cleanup_dir = templates_dir.clone();
-                let managed_name = file.managed_file_name;
-                let cleanup = tokio::task::spawn_blocking(move || {
-                    templates_core::delete_managed_template_file(&cleanup_dir, &managed_name)
-                })
-                .await;
-                match cleanup {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        database_error
-                            .message
-                            .push_str(&format!(" 托管副本回滚也未完成：{}", error));
-                    }
-                    Err(error) => {
-                        database_error
-                            .message
-                            .push_str(&format!(" 托管副本回滚任务未能正常完成：{}", error));
-                    }
-                }
-                return Err(database_error);
-            }
-        };
-    let template = verify_template_file(committed, templates_dir).await?;
-
-    Ok(TemplateImportResultApi {
-        imported: true,
-        template: Some(template),
-        diagnostics,
-    })
+    let source = templates::validated_import_source_path(&source_path)?;
+    let database = state.template_write_database().await?;
+    templates::import_template(&database, source, name, state.app_version()).await
 }
 
 #[tauri::command]
@@ -961,60 +859,8 @@ pub async fn get_template_configuration_preview(
     state: State<'_, AppState>,
     id: String,
 ) -> CommandResult<TemplateConfigurationPreviewApi> {
-    let database = state.database().await?;
-    let record = templates::get_template(database.pool(), &id)
-        .await?
-        .ok_or_else(|| CommandError::new("TEMPLATE_NOT_FOUND", "找不到要配置的模板。"))?;
-    let template_id = record.template.id.clone();
-    let template_name = record.template.name.clone();
-    let row_version = record.template.row_version;
-    let templates_dir = database.paths().templates_dir().to_path_buf();
-    let managed_file_name = record.managed_file_name;
-    let expected_size = record.template.file_byte_size;
-    let expected_hash = record.file_sha256;
-    let preview = tokio::task::spawn_blocking(move || {
-        let limits = template_source_limits();
-        let bytes = templates_core::read_verified_managed_template(
-            &templates_dir,
-            &managed_file_name,
-            expected_size,
-            &expected_hash,
-            &limits,
-        )?;
-        preview_template_configuration(&bytes, &limits)
-            .map_err(templates_core::ManagedTemplateError::from)
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_CONFIGURATION_PREVIEW_TASK_FAILED",
-            format!("模板配置预览任务未能正常完成：{error}"),
-        )
-    })?
-    .map_err(managed_template_error)?;
-    let paragraphs = preview
-        .paragraphs
-        .into_iter()
-        .map(|paragraph| {
-            Ok(TemplateConfigurationParagraphApi {
-                index: u32::try_from(paragraph.index).map_err(|_| {
-                    CommandError::new(
-                        "TEMPLATE_CONFIGURATION_PARAGRAPH_RANGE_INVALID",
-                        "模板段落编号超出支持范围。",
-                    )
-                })?,
-                text: paragraph.text,
-            })
-        })
-        .collect::<CommandResult<Vec<_>>>()?;
-    Ok(TemplateConfigurationPreviewApi {
-        template_id,
-        template_name,
-        row_version,
-        paragraphs,
-        has_questions_anchor: preview.has_questions_anchor,
-        has_title_anchor: preview.has_title_anchor,
-    })
+    let database = state.template_read_database().await?;
+    templates::get_template_configuration_preview(&database, &id).await
 }
 
 #[tauri::command]
@@ -1022,95 +868,8 @@ pub async fn get_template_layout_preview(
     state: State<'_, AppState>,
     id: String,
 ) -> CommandResult<TemplateLayoutPreviewApi> {
-    let database = state.database().await?;
-    let record = templates::get_template(database.pool(), &id)
-        .await?
-        .ok_or_else(|| CommandError::new("TEMPLATE_NOT_FOUND", "找不到要预览的模板。"))?;
-    if !record.template.region_configured {
-        return Err(CommandError::new(
-            "TEMPLATE_REGION_NOT_CONFIGURED",
-            "这个模板还没有配置试题替换区域，暂时不能用于试卷排版预览。",
-        ));
-    }
-
-    let style_profile = record
-        .analysis
-        .get("styleProfile")
-        .or_else(|| record.analysis.get("style_profile"))
-        .filter(|value| !value.is_null())
-        .map(|value| serde_json::from_value::<TemplateStyleProfile>(value.clone()))
-        .transpose()
-        .map_err(|error| {
-            CommandError::new(
-                "TEMPLATE_STYLE_PROFILE_CORRUPTED",
-                format!("模板样式原型无法读取：{error}"),
-            )
-        })?;
-    if style_profile
-        .as_ref()
-        .is_some_and(|profile| profile.schema_version != 1)
-    {
-        return Err(CommandError::new(
-            "TEMPLATE_STYLE_PROFILE_VERSION_UNSUPPORTED",
-            "模板样式原型版本不受当前程序支持。",
-        ));
-    }
-    let total_style_bytes = style_profile
-        .as_ref()
-        .map(|profile| {
-            profile
-                .roles
-                .values()
-                .map(|prototype| {
-                    prototype.paragraph_properties.len() + prototype.run_properties.len()
-                })
-                .sum::<usize>()
-        })
-        .unwrap_or_default();
-    if total_style_bytes > 512 * 1024 {
-        return Err(CommandError::new(
-            "TEMPLATE_STYLE_PROFILE_TOO_LARGE",
-            "模板样式原型数据异常过大，已停止生成预览。",
-        ));
-    }
-
-    let template_id = record.template.id.clone();
-    let template_name = record.template.name.clone();
-    let row_version = record.template.row_version;
-    let templates_dir = database.paths().templates_dir().to_path_buf();
-    let managed_file_name = record.managed_file_name;
-    let expected_size = record.template.file_byte_size;
-    let expected_hash = record.file_sha256;
-    let preview = tokio::task::spawn_blocking(move || {
-        let limits = template_source_limits();
-        let bytes = templates_core::read_verified_managed_template(
-            &templates_dir,
-            &managed_file_name,
-            expected_size,
-            &expected_hash,
-            &limits,
-        )?;
-        preview_template_layout(&bytes, &limits).map_err(templates_core::ManagedTemplateError::from)
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_LAYOUT_PREVIEW_TASK_FAILED",
-            format!("模板排版预览任务未能正常完成：{error}"),
-        )
-    })?
-    .map_err(managed_template_error)?;
-
-    Ok(TemplateLayoutPreviewApi {
-        template_id,
-        template_name,
-        row_version,
-        page: preview.page,
-        blocks: preview.blocks,
-        font_theme: preview.font_theme,
-        page_number_format: preview.page_number_format,
-        style_profile,
-    })
+    let database = state.template_read_database().await?;
+    templates::get_template_layout_preview(&database, &id).await
 }
 
 #[tauri::command]
@@ -1118,130 +877,10 @@ pub async fn configure_template_regions(
     state: State<'_, AppState>,
     request: ConfigureTemplateRegionsRequestApi,
 ) -> CommandResult<WordTemplateApi> {
-    let question_placement = template_region_placement(&request.questions)?;
-    let style_selection = template_style_selection(request.style_samples.as_ref());
-    let title_placement = request
-        .title
-        .as_ref()
-        .map(template_region_placement)
-        .transpose()?;
-    let database = state.database().await?;
-    let current = templates::get_template(database.pool(), &request.template_id)
-        .await?
-        .ok_or_else(|| CommandError::new("TEMPLATE_NOT_FOUND", "找不到要配置的模板。"))?;
-    if current.template.row_version != request.base_row_version {
-        return Err(CommandError::new(
-            "TEMPLATE_VERSION_CONFLICT",
-            "这个模板已在其他窗口中更新，请刷新页面后重试。",
-        ));
-    }
-    let original_file_name = current.template.file_name.clone();
-    let old_managed_file_name = current.managed_file_name.clone();
-    let templates_dir = database.paths().templates_dir().to_path_buf();
-    let worker_templates_dir = templates_dir.clone();
-    let expected_size = current.template.file_byte_size;
-    let expected_hash = current.file_sha256;
-    let configuration = TemplateRegionConfiguration {
-        questions: question_placement,
-        styles: style_selection,
-        title: title_placement,
-    };
-    let configured = tokio::task::spawn_blocking(move || {
-        let limits = template_source_limits();
-        let bytes = templates_core::read_verified_managed_template(
-            &worker_templates_dir,
-            &old_managed_file_name,
-            expected_size,
-            &expected_hash,
-            &limits,
-        )?;
-        let package = configure_template_package(&bytes, &configuration, &limits)?;
-        let style_profile = package.style_profile;
-        let strict_limits = DocxLimits::default();
-        let configured = templates_core::store_configured_managed_template(
-            &package.bytes,
-            &worker_templates_dir,
-            &strict_limits,
-        )?;
-        Ok::<_, templates_core::ManagedTemplateError>((configured, style_profile))
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_CONFIGURATION_TASK_FAILED",
-            format!("模板配置任务未能正常完成：{error}"),
-        )
-    })?
-    .map_err(managed_template_error)?;
-    let (configured, style_profile) = configured;
-
-    let anchors = configured
-        .anchors
-        .iter()
-        .map(template_anchor_api)
-        .collect::<CommandResult<Vec<_>>>()?;
-    let diagnostics = configured
-        .diagnostics
-        .iter()
-        .map(diagnostic_api)
-        .collect::<Vec<_>>();
-    let analysis_status = if configured
-        .diagnostics
-        .iter()
-        .any(|item| item.severity == DiagnosticSeverity::Warning)
-    {
-        "warning"
-    } else {
-        "ready"
-    };
-    let analysis = json!({
-        "originalFileName": original_file_name,
-        "packageKind": package_kind_name(configured.package_kind),
-        "archiveBytes": configured.archive_bytes,
-        "partCount": configured.part_count,
-        "totalUncompressedBytes": configured.total_uncompressed_bytes,
-        "anchors": anchors,
-        "diagnostics": diagnostics,
-        "styleProfile": style_profile,
-    });
-    let new_managed_file_name = configured.file.managed_file_name.clone();
-    let configured_record = templates::ConfiguredTemplateRecord {
-        original_file_name,
-        file_rel_path: configured.file.file_rel_path,
-        file_sha256: configured.file.file_sha256,
-        file_byte_size: configured.file.file_byte_size,
-        analysis_status: analysis_status.to_owned(),
-        analysis_schema_version: configured.analysis_schema_version,
-        analysis,
-        parser_version: configured.parser_version.to_owned(),
-    };
-    let committed = match templates::commit_template_configuration(
-        database.pool(),
-        &request.template_id,
-        request.base_row_version,
-        configured_record,
-        state.app_version(),
-    )
-    .await
-    {
-        Ok(record) => record,
-        Err(database_error) => {
-            let cleanup_dir = templates_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                templates_core::delete_managed_template_file(&cleanup_dir, &new_managed_file_name)
-            })
-            .await;
-            return Err(database_error);
-        }
-    };
-
-    let cleanup_dir = templates_dir.clone();
-    let old_name = current.managed_file_name;
-    let _ = tokio::task::spawn_blocking(move || {
-        templates_core::delete_managed_template_file(&cleanup_dir, &old_name)
-    })
-    .await;
-    verify_template_file(committed, templates_dir).await
+    let configuration = templates::parse_region_configuration(&request)?;
+    let database = state.template_write_database().await?;
+    templates::configure_template_regions(&database, &request, configuration, state.app_version())
+        .await
 }
 
 #[tauri::command]
@@ -1251,16 +890,15 @@ pub async fn rename_template(
     name: String,
     base_row_version: i64,
 ) -> CommandResult<WordTemplateApi> {
-    let database = state.database().await?;
-    let record = templates::rename_template(
-        database.pool(),
+    let database = state.template_write_database().await?;
+    templates::rename_and_verify_template(
+        &database,
         &id,
         &name,
         base_row_version,
         state.app_version(),
     )
-    .await?;
-    verify_template_file(record, database.paths().templates_dir().to_path_buf()).await
+    .await
 }
 
 #[tauri::command]
@@ -1269,74 +907,9 @@ pub async fn delete_template(
     id: String,
     base_row_version: i64,
 ) -> CommandResult<()> {
-    let database = state.database().await?;
-    let candidate = templates::get_delete_candidate(database.pool(), &id, base_row_version).await?;
-    debug_assert_eq!(candidate.id, id);
-    debug_assert_eq!(candidate.row_version, base_row_version);
-    let templates_dir = database.paths().templates_dir().to_path_buf();
-    let stage_dir = templates_dir.clone();
-    let managed_file_name = candidate.managed_file_name;
-    let tombstone = tokio::task::spawn_blocking(move || {
-        templates_core::stage_managed_template_delete(&stage_dir, &managed_file_name)
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_DELETE_STAGE_TASK_FAILED",
-            format!("模板文件暂存删除任务未能正常完成：{error}"),
-        )
-    })?
-    .map_err(managed_template_error)?;
-
-    if let Err(mut database_error) = templates::commit_delete_template(
-        database.pool(),
-        &id,
-        base_row_version,
-        state.app_version(),
-    )
-    .await
-    {
-        if let Some(tombstone) = tombstone {
-            let restore_dir = templates_dir.clone();
-            match tokio::task::spawn_blocking(move || {
-                templates_core::restore_managed_template_delete(&restore_dir, &tombstone)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => database_error
-                    .message
-                    .push_str(&format!(" 模板文件恢复失败：{error}")),
-                Err(error) => database_error
-                    .message
-                    .push_str(&format!(" 模板文件恢复任务失败：{error}")),
-            }
-        }
-        return Err(database_error);
-    }
-
-    if let Some(tombstone) = tombstone {
-        let finalize_dir = templates_dir;
-        let cleanup = tokio::task::spawn_blocking(move || {
-            templates_core::finalize_managed_template_delete(&finalize_dir, &tombstone)
-        })
-        .await;
-        let cleanup_error = match cleanup {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(error.to_string()),
-            Err(error) => Some(format!("清理任务未能正常完成：{error}")),
-        };
-        if let Some(error_message) = cleanup_error {
-            let _ = templates::record_template_cleanup_warning(
-                database.pool(),
-                &id,
-                &error_message,
-                state.app_version(),
-            )
-            .await;
-        }
-    }
-    Ok(())
+    let database = state.template_write_database().await?;
+    templates::delete_template_with_cleanup(&database, &id, base_row_version, state.app_version())
+        .await
 }
 
 #[tauri::command]
@@ -1345,10 +918,18 @@ pub async fn set_default_template(
     id: String,
     base_row_version: i64,
 ) -> CommandResult<()> {
-    let database = state.database().await?;
+    let database = state.template_write_database().await?;
     templates::set_default_template(database.pool(), &id, base_row_version, state.app_version())
         .await?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn restore_builtin_templates(
+    state: State<'_, AppState>,
+) -> CommandResult<RestoreBuiltinTemplatesResultApi> {
+    let database = state.template_write_database().await?;
+    builtin_templates::restore_builtin_templates(&database, state.app_version()).await
 }
 
 #[tauri::command]
@@ -1380,6 +961,7 @@ pub async fn prepare_restore(
     state: State<'_, AppState>,
     backup_path: String,
 ) -> CommandResult<RestorePlanApi> {
+    state.ensure_location_confirmed()?;
     restore_workflow::prepare_restore(&state, PathBuf::from(backup_path.trim())).await
 }
 
@@ -1388,6 +970,7 @@ pub async fn cancel_restore(
     state: State<'_, AppState>,
     restore_token: String,
 ) -> CommandResult<()> {
+    state.ensure_location_confirmed()?;
     restore_workflow::cancel_restore(&state, restore_token.trim()).await
 }
 
@@ -1397,6 +980,7 @@ pub async fn schedule_restore(
     state: State<'_, AppState>,
     request: ScheduleRestoreRequestApi,
 ) -> CommandResult<RestoreScheduledApi> {
+    state.ensure_location_confirmed()?;
     let scheduled = restore_workflow::schedule_restore(&state, &request).await?;
     let restart_app = app.clone();
     thread::spawn(move || {
@@ -1410,6 +994,9 @@ pub async fn schedule_restore(
 pub async fn get_last_restore_result(
     state: State<'_, AppState>,
 ) -> CommandResult<Option<RestoreResultApi>> {
+    state.ensure_location_confirmed()?;
+    let _maintenance = state.maintenance_read_lease().await;
+    state.ensure_location_confirmed()?;
     restore_workflow::get_last_restore_result(state.data_root())
 }
 
@@ -1418,231 +1005,43 @@ pub async fn acknowledge_restore_result(
     state: State<'_, AppState>,
     operation_id: String,
 ) -> CommandResult<()> {
+    state.ensure_location_confirmed()?;
+    let _maintenance = state.maintenance_read_lease().await;
+    state.ensure_location_confirmed()?;
     restore_workflow::acknowledge_restore_result(state.data_root(), operation_id.trim())
 }
 
 #[tauri::command]
 pub async fn pick_data_directory(app: AppHandle) -> CommandResult<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择空的数据目标文件夹")
-            .blocking_pick_folder();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map_err(|error| {
-                        CommandError::new(
-                            "DATA_MOVE_DIALOG_PATH_INVALID",
-                            format!("无法读取目标文件夹路径：{error}"),
-                        )
-                    })
-                    .and_then(|path| unicode_dialog_path(path, "DATA_MOVE_DIALOG_PATH_INVALID"))
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "DATA_MOVE_DIALOG_TASK_FAILED",
-            format!("目标文件夹选择窗口未能正常完成：{error}"),
-        )
-    })?
+    dialogs::pick_data_directory(app).await
 }
 
 #[tauri::command]
 pub async fn pick_export_directory(app: AppHandle) -> CommandResult<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择默认导出文件夹")
-            .blocking_pick_folder();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map_err(|error| {
-                        CommandError::new(
-                            "EXPORT_DIRECTORY_PATH_INVALID",
-                            format!("无法读取导出文件夹路径：{error}"),
-                        )
-                    })
-                    .and_then(|path| unicode_dialog_path(path, "EXPORT_DIRECTORY_PATH_INVALID"))
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "EXPORT_DIRECTORY_DIALOG_FAILED",
-            format!("导出文件夹选择窗口未能正常完成：{error}"),
-        )
-    })?
+    dialogs::pick_export_directory(app).await
 }
 
 #[tauri::command]
 pub async fn open_data_directory(
+    app: AppHandle,
     state: State<'_, AppState>,
     component: String,
 ) -> CommandResult<()> {
-    let _maintenance = state.maintenance_read_lease().await;
-    let path = match component.trim() {
-        "root" => state.data_root().clone(),
-        "database" => state.data_root().join("database"),
-        "resources" => state.data_root().join("resources"),
-        "templates" => state.data_root().join("templates"),
-        "backup" => state.data_root().join("backup"),
-        "export" => state.data_root().join("export"),
-        _ => return Err(CommandError::validation("要打开的数据目录类型无效。")),
-    };
-    let metadata = fs::symlink_metadata(&path).map_err(|error| {
-        CommandError::new(
-            "DATA_DIRECTORY_OPEN_FAILED",
-            format!("无法检查数据目录：{error}"),
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CommandError::new(
-            "DATA_DIRECTORY_OPEN_FAILED",
-            "要打开的位置不是安全的真实目录。",
-        ));
+    if component.trim() == "logs" {
+        return dialogs::open_logs_directory(&app);
     }
-    let windows_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .ok_or_else(|| {
-            CommandError::new(
-                "DATA_DIRECTORY_OPEN_FAILED",
-                "无法确定 Windows 系统目录，因此没有启动文件资源管理器。",
-            )
-        })?;
-    let explorer = windows_root.join("explorer.exe");
-    if !explorer.is_file() {
-        return Err(CommandError::new(
-            "DATA_DIRECTORY_OPEN_FAILED",
-            "Windows 文件资源管理器程序不存在或无法访问。",
-        ));
-    }
-    Command::new(explorer).arg(&path).spawn().map_err(|error| {
-        CommandError::new(
-            "DATA_DIRECTORY_OPEN_FAILED",
-            format!("无法打开 Windows 文件资源管理器：{error}"),
-        )
-    })?;
-    Ok(())
+    state.ensure_location_confirmed()?;
+    dialogs::open_data_directory(&state, &component).await
 }
 
 #[tauri::command]
 pub async fn open_exported_file(path: String) -> CommandResult<()> {
-    let exported = validated_exported_document_path(&path)?;
-    let explorer = windows_explorer_executable("PAPER_EXPORT_OPEN_FAILED")?;
-    Command::new(explorer)
-        .arg(exported)
-        .spawn()
-        .map_err(|error| {
-            CommandError::new(
-                "PAPER_EXPORT_OPEN_FAILED",
-                format!("无法通过 Windows 文件资源管理器打开导出文件：{error}"),
-            )
-        })?;
-    Ok(())
+    dialogs::open_exported_file(&path)
 }
 
 #[tauri::command]
 pub async fn reveal_exported_file(path: String) -> CommandResult<()> {
-    let exported = validated_exported_document_path(&path)?;
-    let explorer = windows_explorer_executable("PAPER_EXPORT_REVEAL_FAILED")?;
-    Command::new(explorer)
-        .arg("/select,")
-        .arg(exported)
-        .spawn()
-        .map_err(|error| {
-            CommandError::new(
-                "PAPER_EXPORT_REVEAL_FAILED",
-                format!("无法在 Windows 文件资源管理器中定位导出文件：{error}"),
-            )
-        })?;
-    Ok(())
-}
-
-fn validated_exported_document_path(raw: &str) -> CommandResult<PathBuf> {
-    let requested = PathBuf::from(raw.trim());
-    if raw.trim().is_empty() || !requested.is_absolute() {
-        return Err(CommandError::validation("导出文件必须使用非空的绝对路径。"));
-    }
-    if !requested
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "docx" | "xlsx"))
-    {
-        return Err(CommandError::validation(
-            "只能打开已导出的 .docx 或 .xlsx 文件。",
-        ));
-    }
-    let metadata = fs::symlink_metadata(&requested).map_err(|error| {
-        CommandError::new(
-            "PAPER_EXPORT_FILE_UNAVAILABLE",
-            format!("导出文件不存在或无法访问：{error}"),
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(CommandError::new(
-            "PAPER_EXPORT_FILE_UNSAFE",
-            "要打开的位置不是安全的普通文件。",
-        ));
-    }
-    let canonical = fs::canonicalize(&requested).map_err(|error| {
-        CommandError::new(
-            "PAPER_EXPORT_FILE_UNAVAILABLE",
-            format!("无法解析导出文件路径：{error}"),
-        )
-    })?;
-    if !canonical
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "docx" | "xlsx"))
-    {
-        return Err(CommandError::new(
-            "PAPER_EXPORT_FILE_UNSAFE",
-            "导出文件解析后的类型不是 .docx 或 .xlsx。",
-        ));
-    }
-    Ok(canonical)
-}
-
-fn windows_explorer_executable(code: &'static str) -> CommandResult<PathBuf> {
-    let windows_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .ok_or_else(|| {
-            CommandError::new(
-                code,
-                "无法确定 Windows 系统目录，因此没有启动文件资源管理器。",
-            )
-        })?;
-    let explorer = windows_root.join("explorer.exe");
-    let metadata = fs::symlink_metadata(&explorer).map_err(|error| {
-        CommandError::new(code, format!("无法检查 Windows 文件资源管理器：{error}"))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(CommandError::new(
-            code,
-            "Windows 文件资源管理器程序不存在或不是安全的普通文件。",
-        ));
-    }
-    Ok(explorer)
-}
-
-fn unicode_dialog_path(path: PathBuf, code: &'static str) -> CommandResult<String> {
-    path.into_os_string().into_string().map_err(|_| {
-        CommandError::new(
-            code,
-            "所选路径包含无法安全传给界面的字符，请换一个文件夹后重试。",
-        )
-    })
+    dialogs::reveal_exported_file(&path)
 }
 
 #[tauri::command]
@@ -1659,6 +1058,7 @@ pub async fn cancel_data_move(
     state: State<'_, AppState>,
     move_token: String,
 ) -> CommandResult<()> {
+    state.ensure_location_confirmed()?;
     let bootstrap_dir = app
         .path()
         .app_local_data_dir()
@@ -1699,7 +1099,11 @@ pub async fn schedule_data_move(
 }
 
 #[tauri::command]
-pub async fn get_last_data_move_result(app: AppHandle) -> CommandResult<Option<DataMoveResultApi>> {
+pub async fn get_last_data_move_result(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<Option<DataMoveResultApi>> {
+    state.ensure_location_confirmed()?;
     let bootstrap_dir = app
         .path()
         .app_local_data_dir()
@@ -1716,8 +1120,10 @@ pub async fn get_last_data_move_result(app: AppHandle) -> CommandResult<Option<D
 #[tauri::command]
 pub async fn acknowledge_data_move_result(
     app: AppHandle,
+    state: State<'_, AppState>,
     operation_id: String,
 ) -> CommandResult<()> {
+    state.ensure_location_confirmed()?;
     let bootstrap_dir = app
         .path()
         .app_local_data_dir()
@@ -1736,41 +1142,8 @@ pub async fn pick_backup_save_path(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<Option<String>> {
-    let _maintenance_lease = state.maintenance_read_lease().await;
-    let backup_dir = state.data_root().join("backup");
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择完整备份保存位置")
-            .set_directory(backup_dir)
-            .set_file_name(format!("TK试题题库备份_{timestamp}.tqb"))
-            .add_filter("TK试题题库备份", &["tqb"])
-            .blocking_save_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "BACKUP_DIALOG_PATH_INVALID",
-                            format!("无法读取备份文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "BACKUP_DIALOG_TASK_FAILED",
-            format!("备份保存窗口未能正常完成：{error}"),
-        )
-    })?
+    state.ensure_location_confirmed()?;
+    dialogs::pick_backup_save_path(app, &state).await
 }
 
 #[tauri::command]
@@ -1778,36 +1151,8 @@ pub async fn pick_backup_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<Option<String>> {
-    let _maintenance_lease = state.maintenance_read_lease().await;
-    let backup_dir = state.data_root().join("backup");
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择要检查或恢复的题库备份")
-            .set_directory(backup_dir)
-            .add_filter("TK试题题库备份", &["tqb"])
-            .blocking_pick_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "BACKUP_DIALOG_PATH_INVALID",
-                            format!("无法读取备份文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "BACKUP_DIALOG_TASK_FAILED",
-            format!("备份文件选择窗口未能正常完成：{error}"),
-        )
-    })?
+    state.ensure_location_confirmed()?;
+    dialogs::pick_backup_file(app, &state).await
 }
 
 #[tauri::command]
@@ -1818,7 +1163,6 @@ pub async fn begin_word_import(
 ) -> CommandResult<BeginWordImportResultApi> {
     let task = super::tasks::Task::start(task_id)?;
     let control = task.context();
-    let database = state.exclusive_database().await?;
     let prepared =
         tokio::task::spawn_blocking(move || docx::prepare_word_import_with_task(request, &control))
             .await
@@ -1828,6 +1172,8 @@ pub async fn begin_word_import(
                     format!("Word 导入准备任务未能正常完成：{error}"),
                 )
             })??;
+    // 外部文件解析完成后再获取全局写锁，避免大文件 CPU/IO 解析阻塞全应用或在失败/取消时无谓占锁。
+    let database = state.exclusive_database().await?;
     task.context().begin_commit()?;
     resources::begin_word_import(database.pool(), database.paths(), prepared).await
 }
@@ -1856,7 +1202,6 @@ pub async fn begin_excel_import(
 ) -> CommandResult<BeginExcelImportResultApi> {
     let task = super::tasks::Task::start(task_id)?;
     let control = task.context();
-    let database = state.exclusive_database().await?;
     let prepared = tokio::task::spawn_blocking(move || {
         excel_import::prepare_import_with_task(request, &control)
     })
@@ -1867,6 +1212,8 @@ pub async fn begin_excel_import(
             format!("Excel 导入准备任务未能正常完成：{error}"),
         )
     })??;
+    // 外部文件解析完成后再获取全局写锁，避免大文件 CPU/IO 解析阻塞全应用或在失败/取消时无谓占锁。
+    let database = state.exclusive_database().await?;
     task.context().begin_commit()?;
     resources::begin_excel_import(database.pool(), prepared).await
 }
@@ -1928,64 +1275,12 @@ pub async fn read_wps_clipboard_images(
 
 #[tauri::command]
 pub async fn pick_docx_file(app: AppHandle) -> CommandResult<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择要导入的 Word 文档")
-            .add_filter("Word 文档", &["docx"])
-            .blocking_pick_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "DOCX_DIALOG_PATH_INVALID",
-                            format!("无法读取所选文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "DOCX_DIALOG_TASK_FAILED",
-            format!("Word 文件选择窗口未能正常完成：{error}"),
-        )
-    })?
+    dialogs::pick_docx_file(app).await
 }
 
 #[tauri::command]
 pub async fn pick_xlsx_file(app: AppHandle) -> CommandResult<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择要导入的 Excel 题库")
-            .add_filter("Excel 工作簿", &["xlsx"])
-            .blocking_pick_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "XLSX_DIALOG_PATH_INVALID",
-                            format!("无法读取所选文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "XLSX_DIALOG_TASK_FAILED",
-            format!("Excel 文件选择窗口未能正常完成：{error}"),
-        )
-    })?
+    dialogs::pick_xlsx_file(app).await
 }
 
 #[tauri::command]
@@ -1994,65 +1289,7 @@ pub async fn pick_docx_save_path(
     state: State<'_, AppState>,
     suggested_name: String,
 ) -> CommandResult<Option<String>> {
-    let safe_name = suggested_name
-        .trim()
-        .chars()
-        .map(|character| {
-            if matches!(
-                character,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-            ) {
-                '_'
-            } else {
-                character
-            }
-        })
-        .take(120)
-        .collect::<String>();
-    let safe_name = if safe_name.is_empty() {
-        "未命名试卷.docx".to_owned()
-    } else if safe_name.to_ascii_lowercase().ends_with(".docx") {
-        safe_name
-    } else {
-        format!("{safe_name}.docx")
-    };
-
-    let database = state.database().await?;
-    let app_settings = settings::get_settings(database.pool()).await?;
-    let default_directory = validated_export_dialog_directory(
-        &app_settings.default_export_directory,
-        &state.data_root().join("export"),
-    )?;
-
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择 Word 导出位置")
-            .set_directory(default_directory)
-            .set_file_name(safe_name)
-            .add_filter("Word 文档", &["docx"])
-            .blocking_save_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "DOCX_DIALOG_PATH_INVALID",
-                            format!("无法读取导出文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "DOCX_DIALOG_TASK_FAILED",
-            format!("Word 保存位置窗口未能正常完成：{error}"),
-        )
-    })?
+    dialogs::pick_docx_save_path(app, &state, &suggested_name).await
 }
 
 #[tauri::command]
@@ -2061,247 +1298,7 @@ pub async fn pick_xlsx_save_path(
     state: State<'_, AppState>,
     suggested_name: String,
 ) -> CommandResult<Option<String>> {
-    let safe_name = suggested_name
-        .trim()
-        .chars()
-        .map(|character| {
-            if matches!(
-                character,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-            ) {
-                '_'
-            } else {
-                character
-            }
-        })
-        .take(120)
-        .collect::<String>();
-    let safe_name = if safe_name.is_empty() {
-        "TK试题题库.xlsx".to_owned()
-    } else if safe_name.to_ascii_lowercase().ends_with(".xlsx") {
-        safe_name
-    } else {
-        format!("{safe_name}.xlsx")
-    };
-
-    let database = state.database().await?;
-    let app_settings = settings::get_settings(database.pool()).await?;
-    let default_directory = validated_export_dialog_directory(
-        &app_settings.default_export_directory,
-        &state.data_root().join("export"),
-    )?;
-
-    tokio::task::spawn_blocking(move || {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("选择 Excel 导出位置")
-            .set_directory(default_directory)
-            .set_file_name(safe_name)
-            .add_filter("Excel 工作簿", &["xlsx"])
-            .blocking_save_file();
-        selected
-            .map(|path| {
-                path.into_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .map_err(|error| {
-                        CommandError::new(
-                            "XLSX_DIALOG_PATH_INVALID",
-                            format!("无法读取导出文件路径：{error}"),
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "XLSX_DIALOG_TASK_FAILED",
-            format!("Excel 保存位置窗口未能正常完成：{error}"),
-        )
-    })?
-}
-
-fn validated_export_dialog_directory(configured: &str, fallback: &Path) -> CommandResult<PathBuf> {
-    let requested = if configured.trim().is_empty() {
-        fallback.to_path_buf()
-    } else {
-        PathBuf::from(configured.trim())
-    };
-    if !requested.is_absolute() {
-        return Err(CommandError::new(
-            "EXPORT_DEFAULT_DIRECTORY_INVALID",
-            "设置中的默认导出目录不是完整绝对路径，请到系统设置中重新选择。",
-        ));
-    }
-    let canonical = fs::canonicalize(&requested).map_err(|error| {
-        CommandError::new(
-            "EXPORT_DEFAULT_DIRECTORY_UNAVAILABLE",
-            format!("设置中的默认导出目录当前不可用，请到系统设置中重新选择：{error}"),
-        )
-    })?;
-    let metadata = fs::metadata(&canonical).map_err(|error| {
-        CommandError::new(
-            "EXPORT_DEFAULT_DIRECTORY_UNAVAILABLE",
-            format!("无法读取设置中的默认导出目录：{error}"),
-        )
-    })?;
-    if !metadata.is_dir() {
-        return Err(CommandError::new(
-            "EXPORT_DEFAULT_DIRECTORY_INVALID",
-            "设置中的默认导出位置不是文件夹，请到系统设置中重新选择。",
-        ));
-    }
-    Ok(canonical)
-}
-
-async fn verify_template_files(
-    records: Vec<templates::TemplateCatalogRecord>,
-    templates_dir: PathBuf,
-) -> CommandResult<Vec<WordTemplateApi>> {
-    tokio::task::spawn_blocking(move || {
-        records
-            .into_iter()
-            .map(|record| verified_template(record, &templates_dir))
-            .collect()
-    })
-    .await
-    .map_err(|error| {
-        CommandError::new(
-            "TEMPLATE_VERIFY_TASK_FAILED",
-            format!("模板文件校验任务未能正常完成：{error}"),
-        )
-    })
-}
-
-async fn verify_template_file(
-    record: templates::TemplateCatalogRecord,
-    templates_dir: PathBuf,
-) -> CommandResult<WordTemplateApi> {
-    tokio::task::spawn_blocking(move || verified_template(record, &templates_dir))
-        .await
-        .map_err(|error| {
-            CommandError::new(
-                "TEMPLATE_VERIFY_TASK_FAILED",
-                format!("模板文件校验任务未能正常完成：{error}"),
-            )
-        })
-}
-
-fn verified_template(
-    mut record: templates::TemplateCatalogRecord,
-    templates_dir: &Path,
-) -> WordTemplateApi {
-    let candidate = templates_dir.join(&record.managed_file_name);
-    record.template.file_available = fs::symlink_metadata(candidate).is_ok_and(|metadata| {
-        metadata.is_file()
-            && !metadata.file_type().is_symlink()
-            && metadata.len() == record.template.file_byte_size
-    });
-    record.template
-}
-
-fn diagnostic_api(diagnostic: &Diagnostic) -> DocxDiagnosticApi {
-    DocxDiagnosticApi {
-        severity: diagnostic.severity.to_string(),
-        code: diagnostic.code.to_owned(),
-        part_name: diagnostic.part_name.clone(),
-        message: diagnostic.message.clone(),
-        suggested_action: diagnostic.suggested_action.clone(),
-    }
-}
-
-fn template_anchor_api(anchor: &TemplateAnchor) -> CommandResult<TemplateAnchorApi> {
-    let paragraph_index = anchor
-        .paragraph_index
-        .map(u32::try_from)
-        .transpose()
-        .map_err(|_| {
-            CommandError::new(
-                "TEMPLATE_ANALYSIS_RANGE_INVALID",
-                "模板锚点的段落编号超出支持范围。",
-            )
-        })?;
-    Ok(TemplateAnchorApi {
-        name: anchor.name.clone(),
-        kind: match anchor.kind {
-            AnchorKind::ContentControl => "content_control",
-            AnchorKind::ParagraphMarker => "paragraph_marker",
-        }
-        .to_owned(),
-        part_name: anchor.part_name.clone(),
-        replacement_span: TemplateByteSpanApi {
-            start: anchor.replacement_span.start as u64,
-            end: anchor.replacement_span.end as u64,
-        },
-        container_span: TemplateByteSpanApi {
-            start: anchor.container_span.start as u64,
-            end: anchor.container_span.end as u64,
-        },
-        paragraph_index,
-    })
-}
-
-fn template_region_placement(
-    placement: &TemplateRegionPlacementApi,
-) -> CommandResult<TemplateRegionPlacement> {
-    let paragraph_index = || {
-        placement
-            .paragraph_index
-            .map(|index| index as usize)
-            .ok_or_else(|| CommandError::validation("请选择一个模板段落。"))
-    };
-    match placement.mode.as_str() {
-        "replace_paragraph" => Ok(TemplateRegionPlacement::ReplaceParagraph(paragraph_index()?)),
-        "replace_range" => Ok(TemplateRegionPlacement::ReplaceRange {
-            start_paragraph: paragraph_index()?,
-            end_paragraph: placement
-                .end_paragraph_index
-                .map(|index| index as usize)
-                .ok_or_else(|| CommandError::validation("请选择试题区域的结束段落。"))?,
-        }),
-        "after_paragraph" => Ok(TemplateRegionPlacement::AfterParagraph(paragraph_index()?)),
-        "document_end" => Ok(TemplateRegionPlacement::DocumentEnd),
-        _ => Err(CommandError::validation("模板替换区域的放置方式无效。")),
-    }
-}
-
-fn template_style_selection(samples: Option<&TemplateStyleSamplesApi>) -> TemplateStyleSelection {
-    let Some(samples) = samples else {
-        return TemplateStyleSelection::default();
-    };
-    TemplateStyleSelection {
-        section_heading: samples
-            .section_heading_paragraph_index
-            .map(|index| index as usize),
-        question: samples.question_paragraph_index.map(|index| index as usize),
-        option: samples.option_paragraph_index.map(|index| index as usize),
-        answer: samples.answer_paragraph_index.map(|index| index as usize),
-        explanation: samples
-            .explanation_paragraph_index
-            .map(|index| index as usize),
-    }
-}
-
-fn package_kind_name(kind: PackageKind) -> &'static str {
-    match kind {
-        PackageKind::Document => "document",
-        PackageKind::Template => "template",
-        PackageKind::Unknown => "unknown",
-    }
-}
-
-fn default_template_name(original_file_name: &str) -> String {
-    Path::new(original_file_name)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.trim().is_empty())
-        .unwrap_or("未命名模板")
-        .to_owned()
-}
-
-fn managed_template_error(error: templates_core::ManagedTemplateError) -> CommandError {
-    CommandError::new(error.code(), format!("模板文件处理失败：{error}"))
+    dialogs::pick_xlsx_save_path(app, &state, &suggested_name).await
 }
 
 #[tauri::command]
@@ -2361,4 +1358,62 @@ pub async fn save_question_filter(
 pub async fn delete_question_filter(state: State<'_, AppState>, id: String) -> CommandResult<()> {
     let db = state.database().await?;
     super::question_history::delete_filter(db.pool(), &id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_get_questions_ids_enforces_canonical_lowercase_uuid_uniqueness_and_limit() {
+        let valid_id = "018f4c1a-1234-7abc-8def-0123456789ab".to_owned();
+        assert!(validate_get_questions_ids(std::slice::from_ref(&valid_id)).is_ok());
+
+        for invalid in [
+            "018F4C1A-1234-7ABC-8DEF-0123456789AB",
+            "018f4c1a12347abc8def0123456789ab",
+            "{018f4c1a-1234-7abc-8def-0123456789ab}",
+            "invalid-id",
+        ] {
+            let err = validate_get_questions_ids(&[invalid.to_owned()])
+                .expect_err("non-canonical UUID must be rejected");
+            assert_eq!(err.code, "VALIDATION_ERROR", "invalid={invalid}");
+        }
+
+        let dup_err = validate_get_questions_ids(&[valid_id.clone(), valid_id])
+            .expect_err("duplicate ids must be rejected");
+        assert_eq!(dup_err.code, "VALIDATION_ERROR");
+
+        let too_many = (0..101)
+            .map(|_| uuid::Uuid::now_v7().to_string())
+            .collect::<Vec<_>>();
+        let limit_err =
+            validate_get_questions_ids(&too_many).expect_err("more than 100 ids must be rejected");
+        assert_eq!(limit_err.code, "VALIDATION_ERROR");
+    }
+
+    #[test]
+    fn degraded_bootstrap_hides_unconfirmed_data_root_and_enforces_location_guard() {
+        let locked = AppState::location_locked(
+            PathBuf::from(r"C:\unconfirmed\fallback"),
+            "0.1.110".to_owned(),
+            "无法确认数据目录配置".to_owned(),
+        );
+        assert_eq!(degraded_bootstrap_data_root(&locked), "");
+        let guard_err = locked
+            .ensure_location_confirmed()
+            .expect_err("location_locked state must reject directory/recovery commands");
+        assert_eq!(guard_err.code, "LOCATION_UNCONFIRMED");
+
+        let unavailable = AppState::unavailable(
+            PathBuf::from(r"D:\confirmed\question-bank"),
+            "0.1.110".to_owned(),
+            "database is locked".to_owned(),
+        );
+        assert_eq!(
+            degraded_bootstrap_data_root(&unavailable),
+            r"D:\confirmed\question-bank"
+        );
+        assert!(unavailable.ensure_location_confirmed().is_ok());
+    }
 }

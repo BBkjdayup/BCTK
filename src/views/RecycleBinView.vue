@@ -1,25 +1,42 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Delete, RefreshLeft } from '@element-plus/icons-vue'
 import QuestionStemSummary from '../components/QuestionStemSummary.vue'
+import { useConfirmedAction } from '../composables/useConfirmedAction'
+import { useLifecycleGuard } from '../composables/useLifecycleGuard'
 import { useQuestionBankStore } from '../stores/questionBank'
 import { useAppStore } from '../stores/app'
 import { type QuestionSummary } from '../types/domain'
 import { backend } from '../services/backend'
 import { errorMessage } from '../services/errors'
 import { questionTypeLabel } from '../utils/questionTypes'
+import { questionTypeBadgeClass } from '../utils/questionTypeTone'
 
 const store = useQuestionBankStore()
 const appStore = useAppStore()
 const retentionDays = ref(30)
+const actionBusy = ref(false)
+const recycleTable = ref<{ clearSelection: () => void } | null>(null)
+const lifecycle = useLifecycleGuard()
+const { runConfirmed } = useConfirmedAction({ busy: actionBusy, lifecycle })
 store.initializeFilters({ deleted: true, pageSize: 100 })
+
+function clearSelection() {
+  store.selectedIds = []
+  recycleTable.value?.clearSelection()
+}
+
+function changePage() {
+  clearSelection()
+  void store.load()
+}
 
 onMounted(() => {
   void store.load()
   void backend.getSettings()
     .then((settings) => {
-      retentionDays.value = settings.recycleRetentionDays
+      if (lifecycle.isActive()) retentionDays.value = settings.recycleRetentionDays
     })
     .catch(() => undefined)
 })
@@ -29,30 +46,36 @@ function onSelectionChange(items: QuestionSummary[]) {
 }
 
 async function restore(ids: string[]) {
+  if (!lifecycle.isActive() || !ids.length || actionBusy.value) return
+  actionBusy.value = true
   try {
     await store.restore(ids)
+    if (!lifecycle.isActive()) return
+    clearSelection()
     ElMessage.success(`已恢复 ${ids.length} 道题`)
   } catch (reason) {
-    ElMessage.error(errorMessage(reason, '恢复题目失败，请重试。'))
+    if (lifecycle.isActive()) ElMessage.error(errorMessage(reason, '恢复题目失败，请重试。'))
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function permanentlyDelete(ids: string[]) {
-  try {
-    await ElMessageBox.confirm(
-      `永久删除选中的 ${ids.length} 道题？此操作无法撤销，软件会同时检查相关图片是否仍被历史试卷引用。`,
-      '永久删除确认',
-      { type: 'error', confirmButtonText: '永久删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger' },
-    )
-  } catch {
-    return
-  }
-  try {
-    await store.permanentlyDelete(ids)
-    ElMessage.success('题目已永久删除')
-  } catch (reason) {
-    ElMessage.error(errorMessage(reason, '题目未能永久删除，请重试。'))
-  }
+  if (!ids.length) return
+  await runConfirmed({
+    message: `永久删除选中的 ${ids.length} 道题？此操作无法撤销，软件会同时检查相关图片是否仍被历史试卷引用。`,
+    title: '永久删除确认',
+    confirmOptions: {
+      type: 'error',
+      confirmButtonText: '永久删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    },
+    action: () => store.permanentlyDelete(ids),
+    onSuccess: clearSelection,
+    successMessage: '题目已永久删除',
+    errorFallback: '题目未能永久删除，请重试。',
+  })
 }
 
 function daysRemaining(deletedAt?: number | null) {
@@ -65,25 +88,21 @@ function daysRemaining(deletedAt?: number | null) {
   <section class="page-main recycle-page">
       <div class="recycle-note">
         <span>参考保留 {{ retentionDays }} 天，永久删除前均可恢复。</span>
-        <div v-if="store.selectedIds.length" class="recycle-note__actions">
-          <el-button
-            :icon="RefreshLeft"
-            @click="restore([...store.selectedIds])"
-          >批量恢复</el-button>
-          <el-button
-            type="danger"
-            plain
-            :icon="Delete"
-            @click="permanentlyDelete([...store.selectedIds])"
-          >永久删除</el-button>
-        </div>
       </div>
 
-      <div class="surface recycle-table">
-        <el-table v-loading="store.loading" :data="store.questions" row-key="id" height="100%" @selection-change="onSelectionChange">
+      <div v-if="store.error" class="surface" role="alert">
+        <p>读取回收站失败：{{ store.error }}</p>
+        <el-button :loading="store.loading" @click="store.load()">重试</el-button>
+      </div>
+      <div v-else class="surface recycle-table">
+        <el-table ref="recycleTable" v-loading="store.loading" :data="store.questions" row-key="id" height="100%" @selection-change="onSelectionChange">
           <el-table-column type="selection" width="48" />
           <el-table-column label="题型" width="100">
-            <template #default="{ row }">{{ questionTypeLabel(row.type, appStore.questionTypes) }}</template>
+            <template #default="{ row }">
+              <span :class="questionTypeBadgeClass(row.type, appStore.questionTypes)">
+                {{ questionTypeLabel(row.type, appStore.questionTypes) }}
+              </span>
+            </template>
           </el-table-column>
           <el-table-column label="题目内容" min-width="360">
             <template #default="{ row }">
@@ -101,9 +120,15 @@ function daysRemaining(deletedAt?: number | null) {
               <el-button link type="danger" @click="permanentlyDelete([row.id])">永久删除</el-button>
             </template>
           </el-table-column>
-          <template #empty><div class="empty-state">回收站是空的</div></template>
+          <template #empty>
+            <div v-if="!store.loading" class="tk-empty-state">
+              <div class="tk-empty-state__icon"><el-icon><Delete /></el-icon></div>
+              <strong>回收站是空的</strong>
+              <p>删除的题目会先暂存在这里，永久删除前随时可以一键还原。</p>
+            </div>
+          </template>
         </el-table>
-        <div class="pagination-row">
+        <div v-if="!store.loading" class="pagination-row">
           <span>共 {{ store.total }} 道题</span>
           <el-pagination
             v-model:current-page="store.filters.page"
@@ -111,38 +136,43 @@ function daysRemaining(deletedAt?: number | null) {
             layout="prev, pager, next"
             :page-size="store.filters.pageSize"
             :total="store.total"
-            @current-change="store.load"
+            @current-change="changePage"
           />
         </div>
       </div>
+
+      <Transition name="dock-slide">
+        <div v-if="!store.error && !store.loading && store.selectedIds.length" class="floating-dock" role="region" aria-label="回收站批量操作">
+          <span class="floating-dock__count">已选 <strong>{{ store.selectedIds.length }}</strong> 道题</span>
+          <span class="floating-dock__divider" />
+          <button type="button" class="floating-dock__btn" :disabled="actionBusy" @click="restore([...store.selectedIds])">
+            <el-icon><RefreshLeft /></el-icon>批量恢复
+          </button>
+          <button type="button" class="floating-dock__btn floating-dock__btn--danger" :disabled="actionBusy" @click="permanentlyDelete([...store.selectedIds])">
+            <el-icon><Delete /></el-icon>永久删除
+          </button>
+          <button type="button" class="floating-dock__btn floating-dock__btn--ghost" @click="clearSelection">
+            取消选择
+          </button>
+        </div>
+      </Transition>
   </section>
 </template>
 
 <style scoped>
 .recycle-note {
   margin-bottom: 12px;
-  padding: 12px;
+  padding: 12px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  border: 1px solid #dbeafe;
-  border-radius: 7px;
-  background: #f8fbff;
-  color: #64748b;
-  font-size: 10px;
-  line-height: 1.7;
-}
-
-.recycle-note__actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 8px;
-}
-
-.recycle-note__actions :deep(.el-button + .el-button) {
-  margin-left: 0;
+  border: 1px solid var(--tk-brand-200);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-brand-50);
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
+  line-height: 1.65;
 }
 
 .recycle-page {
@@ -154,17 +184,19 @@ function daysRemaining(deletedAt?: number | null) {
   min-height: 380px;
   flex: 1;
   display: grid;
-  grid-template-rows: minmax(320px, 1fr) 50px;
+  grid-template-rows: minmax(320px, 1fr) 52px;
   overflow: hidden;
 }
 
 .pagination-row {
-  padding: 0 14px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-top: 1px solid #edf1f5;
-  color: #64748b;
-  font-size: 11px;
+  border-top: 1px solid var(--tk-border-subtle);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 </style>

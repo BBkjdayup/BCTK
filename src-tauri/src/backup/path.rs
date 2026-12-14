@@ -7,6 +7,7 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 use super::{BackupError, BackupLimits, BackupResult};
+use crate::infra::is_symlink_or_reparse_point;
 
 pub(crate) fn require_absolute(path: &Path, purpose: &str) -> BackupResult<()> {
     if path.is_absolute() {
@@ -64,6 +65,24 @@ pub(crate) fn validate_archive_name(name: &str, limits: &BackupLimits) -> Backup
     Ok(())
 }
 
+fn is_reserved_windows_port_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "0" | "1"
+            | "2"
+            | "3"
+            | "4"
+            | "5"
+            | "6"
+            | "7"
+            | "8"
+            | "9"
+            | "\u{00B9}"
+            | "\u{00B2}"
+            | "\u{00B3}"
+    )
+}
+
 fn validate_segment(segment: &str, full_name: &str) -> BackupResult<()> {
     if segment.is_empty() || segment == "." || segment == ".." {
         return Err(BackupError::rejected(format!(
@@ -84,17 +103,23 @@ fn validate_segment(segment: &str, full_name: &str) -> BackupResult<()> {
         )));
     }
 
-    let stem = segment.split('.').next().unwrap_or(segment);
+    // Windows Win32 路径解析会忽略扩展名点号前的尾随空格与点号（例如 "CON .png"、"NUL .bin"），
+    // 且将 CONIN$/CONOUT$/CLOCK$/CONFIG$ 及 COM0..9/LPT0..9（含 Unicode 上标数字 ¹/²/³ 变体）视为保留设备名。
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || upper
-            .strip_prefix("COM")
-            .and_then(|value| value.parse::<u8>().ok())
-            .is_some_and(|value| (1..=9).contains(&value))
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" | "CONFIG$"
+    ) || upper
+        .strip_prefix("COM")
+        .is_some_and(is_reserved_windows_port_suffix)
         || upper
             .strip_prefix("LPT")
-            .and_then(|value| value.parse::<u8>().ok())
-            .is_some_and(|value| (1..=9).contains(&value));
+            .is_some_and(is_reserved_windows_port_suffix);
     if reserved {
         return Err(BackupError::rejected(format!(
             "archive entry uses a reserved Windows device name: {full_name:?}"
@@ -103,7 +128,7 @@ fn validate_segment(segment: &str, full_name: &str) -> BackupResult<()> {
     Ok(())
 }
 
-pub(crate) fn collision_key(name: &str) -> String {
+fn collision_key(name: &str) -> String {
     name.nfkc().flat_map(char::to_lowercase).collect()
 }
 
@@ -189,7 +214,7 @@ pub(crate) fn ensure_empty_staging(path: &Path) -> BackupResult<PathBuf> {
             error,
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(BackupError::invalid(format!(
             "restore staging path must be an existing real directory, not a link: {}",
             path.display()
@@ -235,7 +260,7 @@ pub(crate) fn ensure_safe_parent(root: &Path, destination: &Path) -> BackupResul
             error,
         )
     })?;
-    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+    if is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
         return Err(BackupError::rejected(format!(
             "restore staging root changed into a link or non-directory: {}",
             root.display()
@@ -277,7 +302,7 @@ pub(crate) fn ensure_safe_parent(root: &Path, destination: &Path) -> BackupResul
         current.push(segment);
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
                     return Err(BackupError::rejected(format!(
                         "restore parent is not a real directory: {}",
                         current.display()
@@ -346,7 +371,7 @@ pub(crate) fn cleanup_staging(path: &Path) -> BackupResult<()> {
             error,
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(BackupError::rejected(format!(
             "refusing to clean a staging path that became a link or non-directory: {}",
             path.display()
@@ -390,8 +415,16 @@ pub(crate) fn cleanup_staging(path: &Path) -> BackupResult<()> {
                 error,
             )
         })?;
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        if metadata.is_dir() && !is_symlink_or_reparse_point(&metadata) {
             fs::remove_dir_all(&item).map_err(|error| {
+                BackupError::io(
+                    format!("cannot remove {} while cleaning", item.display()),
+                    error,
+                )
+            })?;
+        } else if metadata.is_dir() {
+            // Windows 目录符号链接或目录联接点需用 remove_dir 仅移除链接本身，禁止递归清理目标目录。
+            fs::remove_dir(&item).map_err(|error| {
                 BackupError::io(
                     format!("cannot remove {} while cleaning", item.display()),
                     error,
@@ -407,4 +440,106 @@ pub(crate) fn cleanup_staging(path: &Path) -> BackupResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_windows_reserved_device_name_variants_including_spaces_and_superscripts() {
+        let limits = BackupLimits::default();
+        for forbidden in [
+            "resources/CON .png",
+            "resources/NUL   .bin",
+            "resources/CONIN$.png",
+            "resources/conout$.txt",
+            "resources/CLOCK$.dat",
+            "resources/CONFIG$.cfg",
+            "resources/COM0.png",
+            "resources/LPT0.png",
+            "resources/COM\u{00B9}.png",
+            "resources/COM\u{00B2}.png",
+            "resources/COM\u{00B3}.png",
+            "resources/LPT\u{00B9}.png",
+            "resources/LPT\u{00B2}.png",
+            "resources/LPT\u{00B3}.png",
+            "resources/com\u{00B9} .png",
+            "resources/CONIN$ .png",
+        ] {
+            let err = validate_archive_name(forbidden, &limits)
+                .err()
+                .unwrap_or_else(|| panic!("Windows 保留设备名变体 {forbidden:?} 必须被拒收"));
+            assert!(
+                matches!(&err, BackupError::Rejected(msg) if msg.contains("reserved Windows device name")),
+                "期望 reserved Windows device name 拒绝 {forbidden:?}，实际：{err:?}"
+            );
+        }
+
+        for allowed in [
+            "resources/con_image.png",
+            "resources/com10.png",
+            "resources/lpt10.png",
+            "resources/clock.png",
+            "resources/config.json",
+        ] {
+            validate_archive_name(allowed, &limits)
+                .unwrap_or_else(|err| panic!("合法文件名 {allowed:?} 不得误杀：{err:?}"));
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("failed to invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed on NTFS");
+    }
+
+    #[cfg(unix)]
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("symlink creation must succeed");
+    }
+
+    fn remove_test_dir_link(link: &Path) {
+        #[cfg(windows)]
+        let _ = fs::remove_dir(link);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(link);
+    }
+
+    #[test]
+    fn is_symlink_or_reparse_point_detects_links_and_staging_guards_reject_them() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_dir = scratch.path().join("real-target");
+        let link_dir = scratch.path().join("linked-staging");
+        fs::create_dir(&real_dir).unwrap();
+        create_test_dir_link(&real_dir, &link_dir);
+
+        let real_meta = fs::symlink_metadata(&real_dir).unwrap();
+        let link_meta = fs::symlink_metadata(&link_dir).unwrap();
+        assert!(!is_symlink_or_reparse_point(&real_meta));
+        assert!(is_symlink_or_reparse_point(&link_meta));
+
+        assert!(ensure_empty_staging(&link_dir).is_err());
+        assert!(cleanup_staging(&link_dir).is_err());
+
+        // 真实暂存根目录内的子目录联接点必须被 ensure_safe_parent 拒绝
+        let staging_root = ensure_empty_staging(&real_dir).unwrap();
+        let nested_target = scratch.path().join("outside");
+        fs::create_dir(&nested_target).unwrap();
+        // 使用未加 Windows `\\?\` 扩展前缀的 real_dir 创建联接点，避免 cmd mklink /J 拒收扩展路径
+        let nested_link = real_dir.join("resources");
+        create_test_dir_link(&nested_target, &nested_link);
+        assert!(
+            ensure_safe_parent(&staging_root, &staging_root.join("resources").join("a.png"))
+                .is_err()
+        );
+
+        remove_test_dir_link(&nested_link);
+        remove_test_dir_link(&link_dir);
+    }
 }

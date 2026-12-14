@@ -10,15 +10,16 @@ use std::{
     io::{Cursor, Read, Seek},
 };
 
-use quick_xml::{events::Event, reader::NsReader};
+use quick_xml::{
+    events::{BytesStart, Event},
+    reader::NsReader,
+};
 
 use super::{
     DocxError, DocxLimits, DocxResult,
+    body_walker::{WordBodyContext, WordBodyVisitor, walk_document_body},
     package::{ValidatedPackage, read_package_bytes},
-    xml::{
-        NamespaceKind, attribute_value, classify_namespace, decode_reference, local_name,
-        validate_safe_xml,
-    },
+    xml::{NamespaceKind, attribute_value, classify_namespace, local_name, validate_safe_xml},
 };
 
 const DOCUMENT_PART: &str = "word/document.xml";
@@ -29,6 +30,12 @@ const MAX_TOTAL_MATHTYPE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MATHTYPE_OCCURRENCES: usize = 512;
 const MAX_MTEF_RECORDS: usize = 16_384;
 const MAX_MTEF_DEPTH: usize = 128;
+const MAX_MATRIX_CELLS: usize = 1_024;
+const MAX_EMPTY_MATRIX_CELLS: usize = 64;
+const MAX_SINGLE_MATHTYPE_LATEX_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_MATHTYPE_LATEX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CHAR_EMBELLISHMENTS: usize = 16;
+const MAX_UNSUPPORTED_MATHTYPE_FEATURES: usize = 64;
 const MAX_ZERO_TERMINATED_BYTES: usize = 4_096;
 const MAX_RELATIONSHIP_ID_CHARS: usize = 256;
 const MAX_RELATIONSHIP_TARGET_CHARS: usize = 1_024;
@@ -97,7 +104,8 @@ pub(crate) fn read_mathtype_from_package(
             "MathType extraction was requested without the Word-import safety policy",
         ));
     }
-    let markers = parse_mathtype_markers(package.xml_part(DOCUMENT_PART)?, &limits)?;
+    let styles = super::numbering::run_styles(package)?;
+    let parsed = parse_mathtype_markers(package.xml_part(DOCUMENT_PART)?, &limits, &styles)?;
     let embedding_parts = package
         .inspection()
         .parts
@@ -112,51 +120,104 @@ pub(crate) fn read_mathtype_from_package(
         .map(|part| part.name.clone())
         .collect::<HashSet<_>>();
 
-    if !package
+    let all_part_names = package
         .inspection()
         .parts
         .iter()
-        .any(|part| part.name == DOCUMENT_RELS_PART)
-    {
-        if markers.is_empty() && embedding_parts.is_empty() {
-            return Ok(Vec::new());
+        .filter(|part| !part.is_directory)
+        .map(|part| part.name.clone())
+        .collect::<HashSet<_>>();
+    let mut rels_part_names = all_part_names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().ends_with(".rels"))
+        .cloned()
+        .collect::<Vec<_>>();
+    rels_part_names.sort();
+
+    let relationships = if all_part_names.contains(DOCUMENT_RELS_PART) {
+        let relationships_xml = package.xml_part(DOCUMENT_RELS_PART)?;
+        parse_mathtype_relationships(relationships_xml, &limits)?
+    } else {
+        if !parsed.visible.is_empty() || !parsed.skipped_relationship_ids.is_empty() {
+            return Err(invalid_mathtype(
+                "MathType objects require word/_rels/document.xml.rels",
+            ));
         }
-        return Err(invalid_mathtype(
-            "MathType objects require word/_rels/document.xml.rels",
-        ));
-    }
-    let relationships_xml = package.xml_part(DOCUMENT_RELS_PART)?;
-    let relationships = parse_mathtype_relationships(relationships_xml, &limits)?;
-    let marker_ids = markers
+        HashMap::new()
+    };
+    let referenced_ids = parsed
+        .visible
         .iter()
         .map(|marker| marker.relationship_id.as_str())
+        .chain(parsed.skipped_relationship_ids.iter().map(String::as_str))
         .collect::<HashSet<_>>();
     let relationship_ids = relationships
         .keys()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    if marker_ids != relationship_ids {
+    if referenced_ids != relationship_ids {
         return Err(invalid_mathtype(
-            "every embedded OLE relationship must be a visible MathType equation occurrence",
+            "every embedded OLE relationship must be a MathType equation occurrence",
         ));
     }
-    let relationship_parts = relationships.values().cloned().collect::<HashSet<_>>();
+
+    // 扫描页眉/页脚/批注/脚注/尾注等非正文部件的独立 .rels，验证每个 OLE 关系均对应合法的 Equation.* 嵌入对象，
+    // 既允许含非正文 MathType 的合规试卷导入，又对全包所有 OLE 二进制执行统一的 MTEF 安全校验。
+    let mut all_ole_targets: Vec<(String, String)> = relationships
+        .iter()
+        .map(|(id, target)| (id.clone(), target.clone()))
+        .collect();
+    for rels_part in rels_part_names {
+        if rels_part == DOCUMENT_RELS_PART {
+            continue;
+        }
+        let rels_xml = package.xml_part(&rels_part)?;
+        let part_ole_rels = parse_mathtype_relationships_in_part(rels_xml, &rels_part, &limits)?;
+        if part_ole_rels.is_empty() {
+            continue;
+        }
+        let Some(owner_xml_part) = non_body_word_xml_for_rels(&rels_part) else {
+            return Err(invalid_mathtype(format!(
+                "MathType OLE relationship is not allowed in {rels_part}"
+            )));
+        };
+        if !all_part_names.contains(&owner_xml_part) {
+            return Err(invalid_mathtype(format!(
+                "MathType OLE relationship in {rels_part} has no owner part {owner_xml_part}"
+            )));
+        }
+        let owner_xml = package.xml_part(&owner_xml_part)?;
+        let non_body_ids = collect_non_body_mathtype_ids(owner_xml, &owner_xml_part, &limits)?;
+        let rel_ids = part_ole_rels.keys().cloned().collect::<HashSet<_>>();
+        if non_body_ids != rel_ids {
+            return Err(invalid_mathtype(format!(
+                "every embedded OLE relationship in {rels_part} must be a MathType equation in {owner_xml_part}"
+            )));
+        }
+        for (rel_id, target) in part_ole_rels {
+            all_ole_targets.push((format!("{rels_part}#{rel_id}"), target));
+        }
+    }
+
+    let relationship_parts = all_ole_targets
+        .iter()
+        .map(|(_, target)| target.clone())
+        .collect::<HashSet<_>>();
     if embedding_parts != relationship_parts {
         return Err(invalid_mathtype(
             "every embedded object part must be referenced by a MathType equation",
         ));
     }
-    if markers.is_empty() {
+    if all_ole_targets.is_empty() {
         return Ok(Vec::new());
     }
 
+    // 对文档内全部 OLE 关系（含页眉/页脚/批注/脚注/隐藏/修订/文本框内被跳过的公式）统一执行字节限额与 MTEF 安全解析校验，
+    // 防止非可见区域藏匿伪造 ProgID 的异常 OLE 载荷，最后仅返回正文可见公式定位结果。
     let mut converted_by_part = HashMap::<String, MathTypeConversion>::new();
     let mut total_bytes = 0u64;
-    let mut output = Vec::with_capacity(markers.len());
-    for marker in markers {
-        let target_part = relationships
-            .get(&marker.relationship_id)
-            .ok_or_else(|| invalid_mathtype("MathType relationship disappeared during parsing"))?;
+    all_ole_targets.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel_id, target_part) in &all_ole_targets {
         if !converted_by_part.contains_key(target_part) {
             let ole_bytes = package
                 .read_part(target_part, MAX_EQUATION_NATIVE_BYTES as u64)
@@ -167,8 +228,7 @@ pub(crate) fn read_mathtype_from_package(
                         actual,
                     },
                     _ => invalid_mathtype(format!(
-                        "MathType relationship {} points to a missing or unreadable object",
-                        marker.relationship_id
+                        "MathType relationship {rel_id} points to a missing or unreadable object"
                     )),
                 })?;
             total_bytes = total_bytes
@@ -188,16 +248,31 @@ pub(crate) fn read_mathtype_from_package(
             let conversion = convert_equation_native_to_latex(&ole_bytes)?;
             if !conversion.unsupported_features.is_empty() {
                 return Err(invalid_mathtype(format!(
-                    "MathType equation {} contains unsupported constructs: {}",
-                    marker.relationship_id,
+                    "MathType equation {rel_id} contains unsupported constructs: {}",
                     conversion.unsupported_features.join(", ")
                 )));
             }
             converted_by_part.insert(target_part.clone(), conversion);
         }
+    }
+
+    let mut total_latex_bytes = 0usize;
+    let mut output = Vec::with_capacity(parsed.visible.len());
+    for marker in parsed.visible {
+        let target_part = relationships
+            .get(&marker.relationship_id)
+            .ok_or_else(|| invalid_mathtype("MathType relationship disappeared during parsing"))?;
         let conversion = converted_by_part
             .get(target_part)
             .expect("converted MathType object was inserted above");
+        total_latex_bytes = total_latex_bytes.saturating_add(conversion.latex.len());
+        if total_latex_bytes > MAX_TOTAL_MATHTYPE_LATEX_BYTES {
+            return Err(DocxError::LimitExceeded {
+                resource: "DOCX MathType LaTeX bytes".to_owned(),
+                limit: MAX_TOTAL_MATHTYPE_LATEX_BYTES as u64,
+                actual: total_latex_bytes as u64,
+            });
+        }
         output.push(ExtractedMathTypeOccurrence {
             paragraph_index: marker.paragraph_index,
             text_char_offset: marker.text_char_offset,
@@ -210,228 +285,48 @@ pub(crate) fn read_mathtype_from_package(
     Ok(output)
 }
 
-fn parse_mathtype_markers(xml: &[u8], limits: &DocxLimits) -> DocxResult<Vec<MathTypeMarker>> {
-    validate_safe_xml(xml, DOCUMENT_PART, limits)?;
-    let mut reader = NsReader::from_reader(xml);
-    reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
-    let mut output = Vec::new();
-    let mut paragraph_chars: Option<usize> = None;
-    let mut paragraph_depth = 0usize;
-    let mut next_paragraph_index = 0usize;
-    let mut excluded_depth = 0usize;
-    let mut instruction_depth = 0usize;
-    let mut text_depth = 0usize;
-    let mut math_depth = 0usize;
-    let mut text_box_depth = 0usize;
+#[derive(Default)]
+struct ParsedMathTypeMarkers {
+    visible: Vec<MathTypeMarker>,
+    skipped_relationship_ids: HashSet<String>,
+}
 
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| DocxError::xml(DOCUMENT_PART, reader.error_position(), error))?;
-        match event {
-            Event::Start(ref start) => {
-                let namespace = {
-                    let (namespace, _) = reader.resolver().resolve_element(start.name());
-                    classify_namespace(namespace)
-                };
-                let local = local_name(start);
-                if namespace == NamespaceKind::Word && local == b"txbxContent" {
-                    text_box_depth += 1;
-                } else if text_box_depth > 0 {
-                } else if math_depth > 0 {
-                    math_depth += 1;
-                } else if namespace == NamespaceKind::Math
-                    && (local == b"oMath" || local == b"oMathPara")
-                {
-                    if excluded_depth == 0
-                        && instruction_depth == 0
-                        && let Some(chars) = paragraph_chars.as_mut()
-                    {
-                        *chars = chars.saturating_add(1);
-                    }
-                    math_depth = 1;
-                } else {
-                    if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"p" => {
-                                if paragraph_depth != 0 || paragraph_chars.is_some() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "nested w:p elements outside text boxes are not supported",
-                                    ));
-                                }
-                                paragraph_chars = Some(0);
-                                paragraph_depth = 1;
-                            }
-                            b"del" | b"moveFrom" => excluded_depth += 1,
-                            b"instrText" => instruction_depth += 1,
-                            b"t" => text_depth += 1,
-                            _ => {}
-                        }
-                    }
-                    if namespace == NamespaceKind::Office && local == b"OLEObject" {
-                        push_mathtype_marker(
-                            &reader,
-                            start,
-                            paragraph_chars.as_mut(),
-                            next_paragraph_index,
-                            excluded_depth,
-                            instruction_depth,
-                            &mut output,
-                        )?;
-                    }
-                }
-            }
-            Event::Empty(ref start) => {
-                let namespace = {
-                    let (namespace, _) = reader.resolver().resolve_element(start.name());
-                    classify_namespace(namespace)
-                };
-                let local = local_name(start);
-                if text_box_depth > 0 {
-                } else if math_depth == 0
-                    && namespace == NamespaceKind::Math
-                    && (local == b"oMath" || local == b"oMathPara")
-                {
-                    if excluded_depth == 0
-                        && instruction_depth == 0
-                        && let Some(chars) = paragraph_chars.as_mut()
-                    {
-                        *chars = chars.saturating_add(1);
-                    }
-                } else if math_depth == 0 {
-                    if namespace == NamespaceKind::Office && local == b"OLEObject" {
-                        push_mathtype_marker(
-                            &reader,
-                            start,
-                            paragraph_chars.as_mut(),
-                            next_paragraph_index,
-                            excluded_depth,
-                            instruction_depth,
-                            &mut output,
-                        )?;
-                    } else if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"p" => {
-                                if paragraph_depth != 0 || paragraph_chars.is_some() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "nested w:p elements outside text boxes are not supported",
-                                    ));
-                                }
-                                next_paragraph_index += 1;
-                            }
-                            b"tab" | b"br" | b"cr" | b"noBreakHyphen" | b"softHyphen"
-                                if excluded_depth == 0 && instruction_depth == 0 =>
-                            {
-                                if let Some(chars) = paragraph_chars.as_mut() {
-                                    *chars = chars.saturating_add(1);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::End(ref end) => {
-                if math_depth > 0 {
-                    math_depth = math_depth.saturating_sub(1);
-                } else {
-                    let namespace = {
-                        let (namespace, _) = reader.resolver().resolve_element(end.name());
-                        classify_namespace(namespace)
-                    };
-                    let local = end.local_name().as_ref().to_vec();
-                    if text_box_depth > 0 {
-                        if namespace == NamespaceKind::Word && local == b"txbxContent" {
-                            text_box_depth = text_box_depth.saturating_sub(1);
-                        }
-                    } else if namespace == NamespaceKind::Word {
-                        match local.as_slice() {
-                            b"t" => text_depth = text_depth.saturating_sub(1),
-                            b"instrText" => instruction_depth = instruction_depth.saturating_sub(1),
-                            b"del" | b"moveFrom" => {
-                                excluded_depth = excluded_depth.saturating_sub(1)
-                            }
-                            b"p" => {
-                                if paragraph_depth == 0 || paragraph_chars.take().is_none() {
-                                    return Err(DocxError::xml(
-                                        DOCUMENT_PART,
-                                        reader.buffer_position(),
-                                        "w:p closing tag has no matching opening tag",
-                                    ));
-                                }
-                                paragraph_depth -= 1;
-                                next_paragraph_index += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Event::Text(ref text)
-                if math_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    let decoded = text.xml10_content().map_err(|error| {
-                        DocxError::xml(DOCUMENT_PART, reader.error_position(), error)
-                    })?;
-                    *chars = chars.saturating_add(decoded.chars().count());
-                }
-            }
-            Event::CData(ref text)
-                if math_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    let decoded = text.xml10_content().map_err(|error| {
-                        DocxError::xml(DOCUMENT_PART, reader.error_position(), error)
-                    })?;
-                    *chars = chars.saturating_add(decoded.chars().count());
-                }
-            }
-            Event::GeneralRef(ref reference)
-                if math_depth == 0
-                    && text_box_depth == 0
-                    && text_depth > 0
-                    && excluded_depth == 0
-                    && instruction_depth == 0 =>
-            {
-                let _ = decode_reference(reference, DOCUMENT_PART, reader.buffer_position())?;
-                if let Some(chars) = paragraph_chars.as_mut() {
-                    *chars = chars.saturating_add(1);
-                }
-            }
-            Event::DocType(_) => {
-                return Err(DocxError::xml(
-                    DOCUMENT_PART,
-                    reader.buffer_position(),
-                    "DOCTYPE declarations are not allowed",
-                ));
-            }
-            Event::Eof => break,
-            _ => {}
+#[derive(Default)]
+struct MathTypeMarkerVisitor {
+    output: ParsedMathTypeMarkers,
+}
+
+impl WordBodyVisitor for MathTypeMarkerVisitor {
+    fn on_element(
+        &mut self,
+        reader: &NsReader<&[u8]>,
+        start: &BytesStart<'_>,
+        namespace: NamespaceKind,
+        local: &[u8],
+        ctx: WordBodyContext<'_>,
+    ) -> DocxResult<()> {
+        if namespace == NamespaceKind::Office && local == b"OLEObject" {
+            push_mathtype_marker(
+                reader,
+                start,
+                ctx.paragraph_chars,
+                ctx.paragraph_index,
+                ctx.skipped,
+                &mut self.output,
+            )?;
         }
-        buffer.clear();
+        Ok(())
     }
-    if paragraph_chars.is_some() || paragraph_depth != 0 || text_box_depth != 0 {
-        return Err(DocxError::xml(
-            DOCUMENT_PART,
-            reader.buffer_position(),
-            "unterminated w:p element",
-        ));
-    }
-    Ok(output)
+}
+
+fn parse_mathtype_markers(
+    xml: &[u8],
+    limits: &DocxLimits,
+    styles: &HashMap<String, super::numbering::RunStyle>,
+) -> DocxResult<ParsedMathTypeMarkers> {
+    let mut visitor = MathTypeMarkerVisitor::default();
+    walk_document_body(xml, limits, styles, &mut visitor)?;
+    Ok(visitor.output)
 }
 
 fn push_mathtype_marker(
@@ -439,22 +334,30 @@ fn push_mathtype_marker(
     start: &quick_xml::events::BytesStart<'_>,
     paragraph_chars: Option<&mut usize>,
     paragraph_index: usize,
-    excluded_depth: usize,
-    instruction_depth: usize,
-    output: &mut Vec<MathTypeMarker>,
+    skipped: bool,
+    output: &mut ParsedMathTypeMarkers,
 ) -> DocxResult<()> {
-    if excluded_depth > 0 || instruction_depth > 0 {
-        return Ok(());
-    }
-    let object_type =
-        attribute_value(reader, start, b"Type", None, DOCUMENT_PART)?.unwrap_or_default();
+    let object_type = attribute_value(
+        reader,
+        start,
+        b"Type",
+        Some(NamespaceKind::Unbound),
+        DOCUMENT_PART,
+    )?
+    .unwrap_or_default();
     if !object_type.eq_ignore_ascii_case("Embed") {
         return Err(invalid_mathtype(
             "linked or non-embedded OLE objects are not allowed",
         ));
     }
-    let prog_id =
-        attribute_value(reader, start, b"ProgID", None, DOCUMENT_PART)?.unwrap_or_default();
+    let prog_id = attribute_value(
+        reader,
+        start,
+        b"ProgID",
+        Some(NamespaceKind::Unbound),
+        DOCUMENT_PART,
+    )?
+    .unwrap_or_default();
     if !prog_id.to_ascii_lowercase().starts_with("equation.") {
         return Err(invalid_mathtype(format!(
             "embedded OLE object {prog_id:?} is not a MathType equation"
@@ -469,9 +372,13 @@ fn push_mathtype_marker(
     )?
     .ok_or_else(|| invalid_mathtype("MathType OLEObject is missing r:id"))?;
     validate_relationship_id(&relationship_id)?;
+    if skipped {
+        output.skipped_relationship_ids.insert(relationship_id);
+        return Ok(());
+    }
     let chars = paragraph_chars
         .ok_or_else(|| invalid_mathtype("MathType OLEObject occurs outside a Word paragraph"))?;
-    if output.len() == MAX_MATHTYPE_OCCURRENCES {
+    if output.visible.len() == MAX_MATHTYPE_OCCURRENCES {
         return Err(DocxError::LimitExceeded {
             resource: "DOCX MathType occurrences".to_owned(),
             limit: MAX_MATHTYPE_OCCURRENCES as u64,
@@ -480,7 +387,7 @@ fn push_mathtype_marker(
     }
     let text_char_offset = *chars;
     *chars = chars.saturating_add(1);
-    output.push(MathTypeMarker {
+    output.visible.push(MathTypeMarker {
         paragraph_index,
         text_char_offset,
         relationship_id,
@@ -488,11 +395,99 @@ fn push_mathtype_marker(
     Ok(())
 }
 
+fn non_body_word_xml_for_rels(rels_part: &str) -> Option<String> {
+    let file_name = rels_part
+        .strip_prefix("word/_rels/")?
+        .strip_suffix(".rels")?;
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || !file_name.to_ascii_lowercase().ends_with(".xml")
+        || file_name.eq_ignore_ascii_case("document.xml")
+    {
+        return None;
+    }
+    Some(format!("word/{file_name}"))
+}
+
+fn collect_non_body_mathtype_ids(
+    xml: &[u8],
+    part_name: &str,
+    limits: &DocxLimits,
+) -> DocxResult<HashSet<String>> {
+    validate_safe_xml(xml, part_name, limits)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut buffer = Vec::new();
+    let mut ids = HashSet::new();
+    loop {
+        let event = reader
+            .read_event_into(&mut buffer)
+            .map_err(|error| DocxError::xml(part_name, reader.error_position(), error))?;
+        if let Event::Start(ref start) | Event::Empty(ref start) = event {
+            let namespace = {
+                let (namespace, _) = reader.resolver().resolve_element(start.name());
+                classify_namespace(namespace)
+            };
+            if namespace == NamespaceKind::Office && local_name(start) == b"OLEObject" {
+                let object_type = attribute_value(
+                    &reader,
+                    start,
+                    b"Type",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?
+                .unwrap_or_default();
+                if !object_type.eq_ignore_ascii_case("Embed") {
+                    return Err(invalid_mathtype(
+                        "linked or non-embedded OLE objects are not allowed",
+                    ));
+                }
+                let prog_id = attribute_value(
+                    &reader,
+                    start,
+                    b"ProgID",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?
+                .unwrap_or_default();
+                if !prog_id.to_ascii_lowercase().starts_with("equation.") {
+                    return Err(invalid_mathtype(format!(
+                        "embedded OLE object {prog_id:?} in {part_name} is not a MathType equation"
+                    )));
+                }
+                let relationship_id = attribute_value(
+                    &reader,
+                    start,
+                    b"id",
+                    Some(NamespaceKind::OfficeRelationships),
+                    part_name,
+                )?
+                .ok_or_else(|| invalid_mathtype("MathType OLEObject is missing r:id"))?;
+                validate_relationship_id(&relationship_id)?;
+                ids.insert(relationship_id);
+            }
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        buffer.clear();
+    }
+    Ok(ids)
+}
+
 fn parse_mathtype_relationships(
     xml: &[u8],
     limits: &DocxLimits,
 ) -> DocxResult<HashMap<String, String>> {
-    validate_safe_xml(xml, DOCUMENT_RELS_PART, limits)?;
+    parse_mathtype_relationships_in_part(xml, DOCUMENT_RELS_PART, limits)
+}
+
+fn parse_mathtype_relationships_in_part(
+    xml: &[u8],
+    part_name: &str,
+    limits: &DocxLimits,
+) -> DocxResult<HashMap<String, String>> {
+    validate_safe_xml(xml, part_name, limits)?;
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
@@ -501,22 +496,33 @@ fn parse_mathtype_relationships(
     loop {
         let event = reader
             .read_event_into(&mut buffer)
-            .map_err(|error| DocxError::xml(DOCUMENT_RELS_PART, reader.error_position(), error))?;
+            .map_err(|error| DocxError::xml(part_name, reader.error_position(), error))?;
         if let Event::Start(ref start) | Event::Empty(ref start) = event {
             let namespace = {
                 let (namespace, _) = reader.resolver().resolve_element(start.name());
                 classify_namespace(namespace)
             };
             if namespace == NamespaceKind::Relationships && local_name(start) == b"Relationship" {
-                let id = attribute_value(&reader, start, b"Id", None, DOCUMENT_RELS_PART)?
-                    .ok_or_else(|| invalid_mathtype("Relationship is missing Id"))?;
+                let id = attribute_value(
+                    &reader,
+                    start,
+                    b"Id",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?
+                .ok_or_else(|| invalid_mathtype("Relationship is missing Id"))?;
                 validate_relationship_id(&id)?;
                 if !all_ids.insert(id.clone()) {
                     return Err(invalid_mathtype(format!("duplicate relationship Id {id}")));
                 }
-                let relationship_type =
-                    attribute_value(&reader, start, b"Type", None, DOCUMENT_RELS_PART)?
-                        .ok_or_else(|| invalid_mathtype("Relationship is missing Type"))?;
+                let relationship_type = attribute_value(
+                    &reader,
+                    start,
+                    b"Type",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?
+                .ok_or_else(|| invalid_mathtype("Relationship is missing Type"))?;
                 if !relationship_type
                     .to_ascii_lowercase()
                     .ends_with("/oleobject")
@@ -524,10 +530,21 @@ fn parse_mathtype_relationships(
                     buffer.clear();
                     continue;
                 }
-                let target = attribute_value(&reader, start, b"Target", None, DOCUMENT_RELS_PART)?
-                    .ok_or_else(|| invalid_mathtype("OLE relationship is missing Target"))?;
-                let target_mode =
-                    attribute_value(&reader, start, b"TargetMode", None, DOCUMENT_RELS_PART)?;
+                let target = attribute_value(
+                    &reader,
+                    start,
+                    b"Target",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?
+                .ok_or_else(|| invalid_mathtype("OLE relationship is missing Target"))?;
+                let target_mode = attribute_value(
+                    &reader,
+                    start,
+                    b"TargetMode",
+                    Some(NamespaceKind::Unbound),
+                    part_name,
+                )?;
                 if target_mode
                     .as_deref()
                     .is_some_and(|mode| !mode.eq_ignore_ascii_case("internal"))
@@ -614,13 +631,143 @@ struct ParsedMtef {
     nodes: Vec<MtefNode>,
 }
 
-pub(crate) fn convert_equation_native_to_latex(ole_bytes: &[u8]) -> DocxResult<MathTypeConversion> {
+/// 在调用 `cfb::CompoundFile::open` 之前严格预检 512 字节 CFB 头部与 DIFAT 表，
+/// 封堵攻击者在 DIFAT 链或头部 DIFAT 表中重复引用同一 FAT sector 触发 `cfb-0.14.0`
+/// 分配 1 GB 以上内存导致 OOM 闪退的缺陷。
+fn preflight_cfb_header(ole_bytes: &[u8]) -> DocxResult<()> {
+    const CFB_HEADER_BYTES: usize = 512;
+    const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    const CFB_BYTE_ORDER_LE: u16 = 0xFFFE;
+    const CFB_MINI_SECTOR_SHIFT: u16 = 6;
+    const CFB_MINI_STREAM_CUTOFF: u32 = 4096;
+    const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+    const CFB_FREE_SECTOR: u32 = 0xFFFF_FFFF;
+    const CFB_HEADER_DIFAT_OFFSET: usize = 76;
+    const CFB_HEADER_DIFAT_COUNT: usize = 109;
+
+    if ole_bytes.len() < CFB_HEADER_BYTES {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: header is shorter than 512 bytes",
+        ));
+    }
+    if ole_bytes[0..8] != CFB_MAGIC {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: wrong CFB magic signature",
+        ));
+    }
+    let read_u16 = |off: usize| u16::from_le_bytes([ole_bytes[off], ole_bytes[off + 1]]);
+    let read_u32 = |off: usize| {
+        u32::from_le_bytes([
+            ole_bytes[off],
+            ole_bytes[off + 1],
+            ole_bytes[off + 2],
+            ole_bytes[off + 3],
+        ])
+    };
+
+    let major_version = read_u16(26);
+    let byte_order = read_u16(28);
+    if byte_order != CFB_BYTE_ORDER_LE {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: unsupported CFB byte order mark",
+        ));
+    }
+    let sector_shift = read_u16(30);
+    let sector_len: usize = match (major_version, sector_shift) {
+        (3, 9) => 512,
+        (4, 12) => 4096,
+        _ => {
+            return Err(invalid_mathtype(format!(
+                "invalid OLE compound file: unsupported CFB version {major_version} / sector shift {sector_shift}"
+            )));
+        }
+    };
+    if ole_bytes.len() < sector_len {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: shorter than one CFB sector",
+        ));
+    }
+    let mini_sector_shift = read_u16(32);
+    if mini_sector_shift != CFB_MINI_SECTOR_SHIFT {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: invalid mini sector shift",
+        ));
+    }
+    let num_fat_sectors = read_u32(44);
+    let mini_stream_cutoff = read_u32(56);
+    if mini_stream_cutoff != CFB_MINI_STREAM_CUTOFF {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: invalid mini stream cutoff",
+        ));
+    }
+    let first_difat_sector = read_u32(68);
+    let num_difat_sectors = read_u32(72);
+
+    // 单个 MathType OLE 对象上限为 1 MiB，109 个头部 DIFAT 项在 V3 下可索引 7 MiB+、
+    // V4 下可索引 446 MiB+，因此合法小对象绝不需要外部 DIFAT 扇区链。
+    if num_difat_sectors != 0
+        || (first_difat_sector != CFB_END_OF_CHAIN && first_difat_sector != CFB_FREE_SECTOR)
+    {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: unexpected external DIFAT chain in MathType object",
+        ));
+    }
+
+    let num_sectors = ole_bytes
+        .len()
+        .saturating_sub(sector_len)
+        .div_ceil(sector_len);
+    if num_sectors == 0 {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: archive contains no regular CFB sectors",
+        ));
+    }
+    let entries_per_fat_sector = sector_len / 4;
+    let max_fat_sectors = num_sectors.div_ceil(entries_per_fat_sector).max(1);
+    if num_fat_sectors == 0 || (num_fat_sectors as usize) > max_fat_sectors {
+        return Err(invalid_mathtype(format!(
+            "invalid OLE compound file: FAT sector count {num_fat_sectors} exceeds safe bound {max_fat_sectors}"
+        )));
+    }
+
+    let mut seen_fat_sectors = HashSet::with_capacity(max_fat_sectors.min(CFB_HEADER_DIFAT_COUNT));
+    for slot in 0..CFB_HEADER_DIFAT_COUNT {
+        let sector_id = read_u32(CFB_HEADER_DIFAT_OFFSET + slot * 4);
+        if sector_id == CFB_FREE_SECTOR {
+            break;
+        }
+        if (sector_id as usize) >= num_sectors {
+            return Err(invalid_mathtype(format!(
+                "invalid OLE compound file: DIFAT refers to out-of-range FAT sector {sector_id} (sector count {num_sectors})"
+            )));
+        }
+        if !seen_fat_sectors.insert(sector_id) {
+            return Err(invalid_mathtype(format!(
+                "invalid OLE compound file: DIFAT contains duplicate FAT sector {sector_id}"
+            )));
+        }
+        if seen_fat_sectors.len() > max_fat_sectors {
+            return Err(invalid_mathtype(format!(
+                "invalid OLE compound file: DIFAT references more than {max_fat_sectors} FAT sectors"
+            )));
+        }
+    }
+    if seen_fat_sectors.is_empty() {
+        return Err(invalid_mathtype(
+            "invalid OLE compound file: header DIFAT contains no FAT sector",
+        ));
+    }
+    Ok(())
+}
+
+fn convert_equation_native_to_latex(ole_bytes: &[u8]) -> DocxResult<MathTypeConversion> {
     if ole_bytes.len() > MAX_EQUATION_NATIVE_BYTES {
         return Err(invalid_mathtype(format!(
             "MathType OLE object is larger than the {} byte safety limit",
             MAX_EQUATION_NATIVE_BYTES
         )));
     }
+    preflight_cfb_header(ole_bytes)?;
     // WPS/MathType commonly leaves unused MiniFAT entries in embedded objects.
     // The regular parser tolerates that producer quirk; all bytes and stream
     // reads remain bounded below and no OLE content is activated.
@@ -655,8 +802,15 @@ pub(crate) fn convert_equation_native_to_latex(ole_bytes: &[u8]) -> DocxResult<M
 fn convert_mtef_to_latex(bytes: &[u8]) -> DocxResult<MathTypeConversion> {
     let parsed = MtefParser::new(bytes).parse()?;
     let mut renderer = LatexRenderer::default();
-    let mut latex = renderer.render_nodes(&parsed.nodes);
+    let mut latex = renderer.render_nodes(&parsed.nodes)?;
     latex = latex.trim().to_owned();
+    if latex.len() > MAX_SINGLE_MATHTYPE_LATEX_BYTES {
+        return Err(DocxError::LimitExceeded {
+            resource: "MathType LaTeX output".to_owned(),
+            limit: MAX_SINGLE_MATHTYPE_LATEX_BYTES as u64,
+            actual: latex.len() as u64,
+        });
+    }
     if latex.is_empty() {
         return Err(invalid_mathtype(
             "MathType equation was decoded but did not contain editable mathematical content",
@@ -821,9 +975,24 @@ impl<'a> MtefParser<'a> {
                 if rows == 0 || cols == 0 {
                     return Err(invalid_mathtype("MathType matrix has zero rows or columns"));
                 }
+                let cell_count = usize::from(rows).saturating_mul(usize::from(cols));
+                if cell_count > MAX_MATRIX_CELLS {
+                    return Err(DocxError::LimitExceeded {
+                        resource: "MathType matrix cells".to_owned(),
+                        limit: MAX_MATRIX_CELLS as u64,
+                        actual: cell_count as u64,
+                    });
+                }
                 self.skip(partition_bytes(rows))?;
                 self.skip(partition_bytes(cols))?;
                 let cells = self.parse_list(depth)?;
+                if cells.is_empty() && cell_count > MAX_EMPTY_MATRIX_CELLS {
+                    return Err(DocxError::LimitExceeded {
+                        resource: "MathType empty matrix cells".to_owned(),
+                        limit: MAX_EMPTY_MATRIX_CELLS as u64,
+                        actual: cell_count as u64,
+                    });
+                }
                 Ok(Some(MtefNode::Matrix { rows, cols, cells }))
             }
             6 => {
@@ -908,7 +1077,15 @@ impl<'a> MtefParser<'a> {
             if record_type == 6 {
                 let options = self.read_u8()?;
                 self.skip_nudge(options)?;
-                result.push(self.read_u8()?);
+                let embellishment = self.read_u8()?;
+                if result.len() >= MAX_CHAR_EMBELLISHMENTS {
+                    return Err(DocxError::LimitExceeded {
+                        resource: "MathType character embellishments".to_owned(),
+                        limit: MAX_CHAR_EMBELLISHMENTS as u64,
+                        actual: (result.len() + 1) as u64,
+                    });
+                }
+                result.push(embellishment);
                 continue;
             }
             // Some MathType producers insert formatting and definition records
@@ -1047,27 +1224,51 @@ fn partition_bytes(parts: u8) -> usize {
 #[derive(Default)]
 struct LatexRenderer {
     unsupported_features: Vec<String>,
+    unsupported_feature_set: HashSet<String>,
+    emitted_bytes: usize,
 }
 
 impl LatexRenderer {
-    fn render_nodes(&mut self, nodes: &[MtefNode]) -> String {
-        nodes
-            .iter()
-            .map(|node| self.render_node(node))
-            .collect::<Vec<_>>()
-            .join("")
+    fn charge(&mut self, bytes: usize) -> DocxResult<()> {
+        self.emitted_bytes = self.emitted_bytes.saturating_add(bytes);
+        if self.emitted_bytes > MAX_SINGLE_MATHTYPE_LATEX_BYTES {
+            return Err(DocxError::LimitExceeded {
+                resource: "MathType LaTeX output".to_owned(),
+                limit: MAX_SINGLE_MATHTYPE_LATEX_BYTES as u64,
+                actual: self.emitted_bytes as u64,
+            });
+        }
+        Ok(())
     }
 
-    fn render_node(&mut self, node: &MtefNode) -> String {
+    fn render_nodes(&mut self, nodes: &[MtefNode]) -> DocxResult<String> {
+        let mut output = String::new();
+        for node in nodes {
+            let fragment = self.render_node(node)?;
+            output.push_str(&fragment);
+            if output.len() > MAX_SINGLE_MATHTYPE_LATEX_BYTES {
+                return Err(DocxError::LimitExceeded {
+                    resource: "MathType LaTeX output".to_owned(),
+                    limit: MAX_SINGLE_MATHTYPE_LATEX_BYTES as u64,
+                    actual: output.len() as u64,
+                });
+            }
+        }
+        Ok(output)
+    }
+
+    fn render_node(&mut self, node: &MtefNode) -> DocxResult<String> {
         match node {
             MtefNode::Line(children) => self.render_nodes(children),
             MtefNode::Pile(lines) => {
-                let rows = lines
-                    .iter()
-                    .map(|line| self.render_node(line))
-                    .collect::<Vec<_>>()
-                    .join(r" \\ ");
-                format!(r"\begin{{aligned}}{rows}\end{{aligned}}")
+                let mut rows = Vec::with_capacity(lines.len());
+                for line in lines {
+                    rows.push(self.render_node(line)?);
+                }
+                let joined = rows.join(r" \\ ");
+                let result = format!(r"\begin{{aligned}}{joined}\end{{aligned}}");
+                self.charge(result.len())?;
+                Ok(result)
             }
             MtefNode::Matrix { rows, cols, cells } => {
                 let mut output = String::new();
@@ -1076,21 +1277,39 @@ impl LatexRenderer {
                     if index > 0 {
                         if index % usize::from(*cols) == 0 {
                             output.push_str(r" \\ ");
+                            self.charge(4)?;
                         } else {
                             output.push_str(" & ");
+                            self.charge(3)?;
                         }
                     }
                     if let Some(cell) = cells.get(index) {
-                        output.push_str(&self.render_node(cell));
+                        output.push_str(&self.render_node(cell)?);
+                    }
+                    if output.len() > MAX_SINGLE_MATHTYPE_LATEX_BYTES {
+                        return Err(DocxError::LimitExceeded {
+                            resource: "MathType LaTeX output".to_owned(),
+                            limit: MAX_SINGLE_MATHTYPE_LATEX_BYTES as u64,
+                            actual: output.len() as u64,
+                        });
                     }
                 }
-                format!(r"\begin{{matrix}}{output}\end{{matrix}}")
+                let result = format!(r"\begin{{matrix}}{output}\end{{matrix}}");
+                self.charge(28)?;
+                Ok(result)
             }
             MtefNode::Char {
                 mt_code,
                 font_position,
                 embellishments,
             } => {
+                if embellishments.len() > MAX_CHAR_EMBELLISHMENTS {
+                    return Err(DocxError::LimitExceeded {
+                        resource: "MathType character embellishments".to_owned(),
+                        limit: MAX_CHAR_EMBELLISHMENTS as u64,
+                        actual: embellishments.len() as u64,
+                    });
+                }
                 let mut value = match mt_code.and_then(mt_code_to_latex) {
                     Some(value) => value,
                     None => {
@@ -1104,10 +1323,16 @@ impl LatexRenderer {
                             .unwrap_or_else(|| r"\square".to_owned())
                     }
                 };
+                self.charge(value.len())?;
                 for embellishment in embellishments {
+                    // 每次嵌套修饰前先对本轮预期分配长度计费，杜绝在计费前发生二次方堆膨胀。
+                    let next_len = value
+                        .len()
+                        .saturating_add(embellishment_extra_bytes(*embellishment));
+                    self.charge(next_len)?;
                     value = apply_embellishment(*embellishment, value, self);
                 }
-                value
+                Ok(value)
             }
             MtefNode::Template {
                 selector,
@@ -1117,13 +1342,18 @@ impl LatexRenderer {
         }
     }
 
-    fn render_template(&mut self, selector: u8, variation: u16, children: &[MtefNode]) -> String {
-        let rendered = children
-            .iter()
-            .map(|child| self.render_node(child))
-            .collect::<Vec<_>>();
+    fn render_template(
+        &mut self,
+        selector: u8,
+        variation: u16,
+        children: &[MtefNode],
+    ) -> DocxResult<String> {
+        let mut rendered = Vec::with_capacity(children.len());
+        for child in children {
+            rendered.push(self.render_node(child)?);
+        }
         let child = |index: usize| rendered.get(index).cloned().unwrap_or_default();
-        match selector {
+        let output = match selector {
             0..=8 => {
                 let (left, right) = fence_pair(selector);
                 let left = if variation & 0x0001 != 0 { left } else { "." };
@@ -1270,11 +1500,26 @@ impl LatexRenderer {
                 self.note_unsupported(format!("template selector {selector}"));
                 rendered.join("")
             }
+        };
+        let extra = output
+            .len()
+            .saturating_sub(rendered.iter().map(String::len).sum::<usize>());
+        self.charge(extra)?;
+        if output.len() > MAX_SINGLE_MATHTYPE_LATEX_BYTES {
+            return Err(DocxError::LimitExceeded {
+                resource: "MathType LaTeX output".to_owned(),
+                limit: MAX_SINGLE_MATHTYPE_LATEX_BYTES as u64,
+                actual: output.len() as u64,
+            });
         }
+        Ok(output)
     }
 
     fn note_unsupported(&mut self, feature: String) {
-        if !self.unsupported_features.contains(&feature) {
+        if self.unsupported_features.len() >= MAX_UNSUPPORTED_MATHTYPE_FEATURES {
+            return;
+        }
+        if self.unsupported_feature_set.insert(feature.clone()) {
             self.unsupported_features.push(feature);
         }
     }
@@ -1354,6 +1599,32 @@ fn render_script(variation: u16, subscript: &str, superscript: &str, braces: boo
         "{}".to_owned()
     } else {
         output
+    }
+}
+
+/// 返回单个 MathType 字符修饰符在 `apply_embellishment` 中引入的固定包装字节增量，用于渲染前预扣预算。
+fn embellishment_extra_bytes(embellishment: u8) -> usize {
+    match embellishment {
+        2 => 6,
+        3 => 7,
+        4 => 15,
+        5 | 7 => 1,
+        6 => 2,
+        8 => 8,
+        9 | 10 | 16 | 17 => 6,
+        11 | 14 => 17,
+        12 | 15 => 16,
+        13 => 21,
+        18 => 3,
+        19 | 20 => 18,
+        25 => 14,
+        26 => 15,
+        29 => 12,
+        30 => 17,
+        33 | 36 => 28,
+        34 | 37 => 27,
+        35 => 32,
+        _ => 0,
     }
 }
 
@@ -1595,6 +1866,115 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_empty_mathtype_matrix_and_skips_hidden_ole_markers() {
+        // 255x255 空矩阵：20 字节以内就能尝试放大出数万字符，必须在解析阶段拦截。
+        let mut bytes = vec![
+            5, 0, 0, 7, 0, b'T', 0, 1, // header
+            1, 0, // line
+            5, 0, 0, 0, 0, 255, 255, // matrix 255x255
+        ];
+        bytes.extend(std::iter::repeat_n(0u8, partition_bytes(255) * 2));
+        bytes.extend([0, 0, 0]);
+        let err = convert_mtef_to_latex(&bytes).expect_err("超大矩阵必须被拒绝");
+        assert!(matches!(err, DocxError::LimitExceeded { .. }));
+
+        // 隐藏态与嵌套 <w:r> 中的 MathType OLE 不得被提取，也不得推进字符偏移。
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p>
+   <w:r><w:t>a</w:t></w:r>
+   <w:r><w:rPr><w:vanish/></w:rPr><w:t>hid</w:t><w:r><w:t>inner</w:t><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rHid"/></w:r><w:t>tail</w:t></w:r>
+   <w:r><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rVis"/></w:r>
+  </w:p>
+ </w:body>
+</w:document>"#;
+        let parsed =
+            parse_mathtype_markers(xml, &DocxLimits::default(), &Default::default()).unwrap();
+        assert_eq!(parsed.visible.len(), 1);
+        assert_eq!(parsed.visible[0].relationship_id, "rVis");
+        assert_eq!(parsed.visible[0].text_char_offset, 1);
+        assert!(parsed.skipped_relationship_ids.contains("rHid"));
+    }
+
+    #[test]
+    fn imports_docx_with_header_mathtype_and_sanitizes_header_only_template() {
+        use crate::docx::package::test_support::{CONTENT_TYPES, ROOT_RELS, package_with_entries};
+        use std::io::Write;
+
+        // 构造真实 CFB 复合文档含 `/Equation Native` 流（28 字节头 + MTEF 5 "x+1"）
+        let mut ole_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut ole_cursor).unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; EQUATION_NATIVE_HEADER_BYTES];
+            payload[0] = 28; // cbHdr = 28
+            payload.extend_from_slice(&[
+                5, 1, 0, 7, 0, b'T', 0, 1, // MTEF 5 header
+                1, 0, // line
+                2, 0, 0x81, b'x', 0, // x
+                2, 0, 0x81, b'+', 0, // +
+                2, 0, 0x81, b'1', 0, // 1
+                0, 0, // end
+            ]);
+            stream.write_all(&payload).unwrap();
+        }
+        let ole_bytes = ole_cursor.into_inner();
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>{{ZT_QUESTIONS}}</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let header_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+       xmlns:o="urn:schemas-microsoft-com:office:office"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:p>
+    <w:r><w:t>校标公式</w:t></w:r>
+    <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rHdrEq"/></w:object></w:r>
+  </w:p>
+</w:hdr>"#;
+        let header_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rHdrEq" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+
+        let docx_bytes = package_with_entries(&[
+            ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+            ("_rels/.rels", ROOT_RELS.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/header1.xml", header_xml.as_bytes()),
+            ("word/_rels/header1.xml.rels", header_rels),
+            ("word/embeddings/oleObject1.bin", &ole_bytes),
+        ]);
+
+        let import_limits = DocxLimits {
+            allow_mathtype_ole: true,
+            ..DocxLimits::default()
+        };
+        let body_formulas =
+            read_mathtype_from_docx(Cursor::new(&docx_bytes), &import_limits).unwrap();
+        assert!(body_formulas.is_empty(), "页眉公式不应混入正文题目公式列表");
+
+        // 校验模板导入自动净化非正文 MathType 后可通过严格无 OLE 门禁
+        let (sanitized, body_has_ole) =
+            crate::docx::sanitize_non_body_mathtype_if_body_clean(docx_bytes, &import_limits)
+                .unwrap();
+        assert!(!body_has_ole);
+        let strict_inspection =
+            crate::docx::inspect_docx(Cursor::new(&sanitized), &DocxLimits::default()).unwrap();
+        assert!(
+            strict_inspection.is_acceptable(),
+            "净化页眉 MathType 后的包必须通过严格门禁: {:?}",
+            strict_inspection.diagnostics
+        );
+    }
+
+    #[test]
     fn converts_supplied_math_exam_formulas_when_available() {
         let Ok(path) = env::var("ZHITIKU_MATHTYPE_DOCX") else {
             return;
@@ -1667,6 +2047,402 @@ mod tests {
             occurrences
                 .iter()
                 .all(|formula| formula.product_version >= 6 && !formula.latex.is_empty())
+        );
+    }
+
+    #[test]
+    fn hidden_paragraph_direct_math_and_hidden_run_math_keep_mathtype_offsets_exact() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:r><w:t>a</w:t></w:r>
+      <w:r>
+        <w:rPr><w:vanish/></w:rPr>
+        <m:oMath><m:r><w:rPr><w:vanish w:val="0"/></w:rPr><m:t>m</m:t></m:r></m:oMath>
+        <w:t>secret</w:t>
+        <w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rHidden"/></w:object>
+      </w:r>
+      <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rVis1"/></w:object></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+      <m:oMath><m:r><m:t>hidden</m:t></m:r></m:oMath>
+      <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>xy</w:t><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rVis2"/></w:object></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let mut styles = HashMap::new();
+        styles.insert(
+            "HiddenPara".to_owned(),
+            super::super::numbering::RunStyle {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_mathtype_markers(xml, &DocxLimits::default(), &styles).unwrap();
+        assert!(parsed.skipped_relationship_ids.contains("rHidden"));
+        assert_eq!(parsed.visible.len(), 2);
+        assert_eq!(parsed.visible[0].relationship_id, "rVis1");
+        assert_eq!(parsed.visible[0].paragraph_index, 0);
+        assert_eq!(parsed.visible[0].text_char_offset, 1);
+        assert_eq!(parsed.visible[1].relationship_id, "rVis2");
+        assert_eq!(parsed.visible[1].paragraph_index, 1);
+        assert_eq!(parsed.visible[1].text_char_offset, 2);
+    }
+
+    #[test]
+    fn collects_ole_objects_inside_visible_and_skipped_math_subtrees_for_rels_reconciliation() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <m:oMath>
+        <m:r><m:t>x</m:t></m:r>
+        <w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rInMathEmpty"/></w:object>
+        <w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rInMathStart"></o:OLEObject></w:object>
+      </m:oMath>
+      <w:r>
+        <w:rPr><w:vanish/></w:rPr>
+        <m:oMath>
+          <m:r><m:t>y</m:t></m:r>
+          <w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rInSkipMathEmpty"/></w:object>
+          <w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rInSkipMathStart"></o:OLEObject></w:object>
+        </m:oMath>
+      </w:r>
+      <w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rVisible"/></w:object></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let parsed = parse_mathtype_markers(xml, &DocxLimits::default(), &HashMap::new()).unwrap();
+        for skipped_id in [
+            "rInMathEmpty",
+            "rInMathStart",
+            "rInSkipMathEmpty",
+            "rInSkipMathStart",
+        ] {
+            assert!(
+                parsed.skipped_relationship_ids.contains(skipped_id),
+                "数学子树内的 OLE 关系 {skipped_id} 必须进入 skipped_relationship_ids"
+            );
+        }
+        assert_eq!(parsed.visible.len(), 1);
+        assert_eq!(parsed.visible[0].relationship_id, "rVisible");
+        assert_eq!(parsed.visible[0].text_char_offset, 1);
+    }
+
+    #[test]
+    fn hidden_paragraph_explicit_visible_math_and_outer_sdt_pstyle_keep_mathtype_offsets_exact() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr>
+      <m:oMath><m:r><m:t>hidden</m:t></m:r></m:oMath>
+      <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>ab</w:t></w:r>
+      <m:oMath><m:r><w:rPr><w:vanish w:val="0"/></w:rPr><m:t>x</m:t></m:r></m:oMath>
+      <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt1"/></w:object></w:r>
+    </w:p>
+    <w:sdt>
+      <w:sdtPr><w:pPr><w:pStyle w:val="HiddenPara"/></w:pPr></w:sdtPr>
+      <w:sdtContent>
+        <w:p>
+          <w:r><w:t>hi</w:t><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rMt2"/></w:object></w:r>
+        </w:p>
+      </w:sdtContent>
+    </w:sdt>
+  </w:body>
+</w:document>"#;
+        let mut styles = HashMap::new();
+        styles.insert(
+            "HiddenPara".to_owned(),
+            super::super::numbering::RunStyle {
+                hidden: Some(true),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_mathtype_markers(xml, &DocxLimits::default(), &styles).unwrap();
+        assert_eq!(parsed.visible.len(), 2);
+        assert_eq!(parsed.visible[0].relationship_id, "rMt1");
+        assert_eq!(parsed.visible[0].paragraph_index, 0);
+        assert_eq!(parsed.visible[0].text_char_offset, 3);
+        assert_eq!(parsed.visible[1].relationship_id, "rMt2");
+        assert_eq!(parsed.visible[1].paragraph_index, 1);
+        assert_eq!(parsed.visible[1].text_char_offset, 2);
+    }
+
+    #[test]
+    fn preflight_cfb_header_blocks_duplicate_difat_fat_sectors_and_external_difat_chain() {
+        use std::io::Write;
+
+        // 1. 合法 CFB V4（cfb::CompoundFile::create 默认 V4）与 V3 均必须通过预检并正常转换
+        let mut valid_v4_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut valid_v4_cursor).unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; EQUATION_NATIVE_HEADER_BYTES];
+            payload[0] = 28;
+            payload
+                .extend_from_slice(&[5, 1, 0, 7, 0, b'T', 0, 1, 1, 0, 2, 0, 0x81, b'y', 0, 0, 0]);
+            stream.write_all(&payload).unwrap();
+        }
+        let valid_v4 = valid_v4_cursor.into_inner();
+        let converted_v4 = convert_equation_native_to_latex(&valid_v4)
+            .expect("合法 CFB V4 MathType OLE 必须通过预检并正常转换");
+        assert_eq!(converted_v4.latex, "y");
+
+        let mut valid_v3_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp =
+                cfb::CompoundFile::create_with_version(cfb::Version::V3, &mut valid_v3_cursor)
+                    .unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; EQUATION_NATIVE_HEADER_BYTES];
+            payload[0] = 28;
+            payload
+                .extend_from_slice(&[5, 1, 0, 7, 0, b'T', 0, 1, 1, 0, 2, 0, 0x81, b'z', 0, 0, 0]);
+            stream.write_all(&payload).unwrap();
+        }
+        let valid_v3 = valid_v3_cursor.into_inner();
+        let converted_v3 = convert_equation_native_to_latex(&valid_v3)
+            .expect("合法 CFB V3 MathType OLE 必须通过预检并正常转换");
+        assert_eq!(converted_v3.latex, "z");
+
+        // 2. 头部 109 项 DIFAT 重复指向同一 FAT sector 0（若无预检会被 cfb 反复读取放大内存）
+        let mut dup_header_difat = valid_v3.clone();
+        for slot in 0..109 {
+            let offset = 76 + slot * 4;
+            dup_header_difat[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        let err = convert_equation_native_to_latex(&dup_header_difat)
+            .expect_err("头部 DIFAT 重复引用同一 FAT sector 必须在预检阶段立即拒收");
+        assert!(
+            err.to_string().contains("duplicate FAT sector"),
+            "期望 duplicate FAT sector 错误，实际：{err}"
+        );
+
+        // 3. 外部 DIFAT 扇区链（经典 1 MiB V4 -> 1.61 GB FAT OOM 向量）：
+        //    声明 num_difat_sectors = 250 且 first_difat_sector = 1，在预检阶段瞬间拦截
+        let mut external_difat = vec![0u8; 8192];
+        external_difat[..512].copy_from_slice(&valid_v4[..512]);
+        external_difat[68..72].copy_from_slice(&1u32.to_le_bytes()); // first_difat_sector
+        external_difat[72..76].copy_from_slice(&250u32.to_le_bytes()); // num_difat_sectors
+        let err = convert_equation_native_to_latex(&external_difat)
+            .expect_err("携带外部 DIFAT 链的恶意 CFB 必须在预检阶段立即拒收");
+        assert!(
+            err.to_string().contains("external DIFAT chain"),
+            "期望 external DIFAT chain 错误，实际：{err}"
+        );
+
+        // 4. 伪造 num_fat_sectors 超出文件扇区合理上界
+        let mut bogus_fat_count = valid_v3;
+        bogus_fat_count[44..48].copy_from_slice(&99u32.to_le_bytes());
+        let err = convert_equation_native_to_latex(&bogus_fat_count)
+            .expect_err("num_fat_sectors 超出合理上界必须被预检拒收");
+        assert!(
+            err.to_string().contains("exceeds safe bound"),
+            "期望 exceeds safe bound 错误，实际：{err}"
+        );
+    }
+
+    #[test]
+    fn blocks_excessive_char_embellishments_and_bounds_unsupported_feature_set() {
+        // 1. 解析层：单 Char 携带 17 个 EMBELL 记录（超过 MAX_CHAR_EMBELLISHMENTS = 16）-> LimitExceeded
+        let mut mtef_17 = vec![
+            5,
+            1,
+            0,
+            7,
+            0,
+            b'T',
+            0,
+            1, // MTEF 5 header
+            1,
+            0, // LINE
+            2,
+            OPT_CHAR_EMBELL,
+            0x81,
+            b'x',
+            0x00, // CHAR 'x' + OPT_CHAR_EMBELL
+        ];
+        for _ in 0..17 {
+            mtef_17.extend_from_slice(&[6, 0, 35]); // EMBELL 35 (\underset{\longleftrightarrow}{...})
+        }
+        mtef_17.extend_from_slice(&[0, 0, 0]); // END embell list, END line, END top list
+        let err = convert_mtef_to_latex(&mtef_17)
+            .expect_err("单 Char 超过 16 个修饰符必须在解析层返回 LimitExceeded");
+        assert!(
+            matches!(
+                err,
+                DocxError::LimitExceeded { ref resource, .. }
+                    if resource == "MathType character embellishments"
+            ),
+            "{err:?}"
+        );
+
+        // 2. 渲染层纵深防御：直接构造含 17 个修饰符的 MtefNode::Char 也必须触发 LimitExceeded
+        let mut renderer = LatexRenderer::default();
+        let oversized_node = MtefNode::Char {
+            mt_code: Some(u16::from(b'x')),
+            font_position: None,
+            embellishments: vec![35; MAX_CHAR_EMBELLISHMENTS + 1],
+        };
+        let err = renderer
+            .render_node(&oversized_node)
+            .expect_err("渲染层对超 16 个修饰符也必须触发 LimitExceeded");
+        assert!(matches!(err, DocxError::LimitExceeded { .. }), "{err:?}");
+
+        // 3. 合法 2 层修饰符（dot + hat）正常渲染
+        let mtef_ok = [
+            5,
+            1,
+            0,
+            7,
+            0,
+            b'T',
+            0,
+            1,
+            1,
+            0,
+            2,
+            OPT_CHAR_EMBELL,
+            0x81,
+            b'x',
+            0x00,
+            6,
+            0,
+            2,
+            6,
+            0,
+            9,
+            0,
+            0,
+            0,
+        ];
+        let ok = convert_mtef_to_latex(&mtef_ok).expect("合法 2 层修饰符应正常渲染");
+        assert_eq!(ok.latex, r"\hat{\dot{x}}");
+
+        // 4. 修饰循环内每次迭代前计费：连续多个满载 16 个长修饰符字符应精准触发 64 KiB 预算拦截
+        let mut multi_embell_renderer = LatexRenderer::default();
+        let heavy_char = MtefNode::Char {
+            mt_code: Some(u16::from(b'x')),
+            font_position: None,
+            embellishments: vec![35; MAX_CHAR_EMBELLISHMENTS],
+        };
+        let mut hit_budget = false;
+        for _ in 0..32 {
+            match multi_embell_renderer.render_node(&heavy_char) {
+                Ok(_) => {}
+                Err(DocxError::LimitExceeded { ref resource, .. })
+                    if resource == "MathType LaTeX output" =>
+                {
+                    hit_budget = true;
+                    break;
+                }
+                Err(other) => panic!("期望触发输出字节预算，实际：{other:?}"),
+            }
+        }
+        assert!(
+            hit_budget,
+            "连续多个 16 层重修饰字符必须触发 64 KiB 预算上限"
+        );
+
+        // 5. unsupported_feature_set O(1) 去重且上限 64 项
+        let mut feature_renderer = LatexRenderer::default();
+        for i in 0..500 {
+            feature_renderer.note_unsupported(format!("feature {}", i % 100));
+        }
+        assert_eq!(
+            feature_renderer.unsupported_features.len(),
+            MAX_UNSUPPORTED_MATHTYPE_FEATURES
+        );
+        assert_eq!(
+            feature_renderer.unsupported_feature_set.len(),
+            MAX_UNSUPPORTED_MATHTYPE_FEATURES
+        );
+        assert_eq!(feature_renderer.unsupported_features[0], "feature 0");
+        assert_eq!(feature_renderer.unsupported_features[63], "feature 63");
+    }
+
+    #[test]
+    fn rejects_prefixed_decoy_attributes_on_ole_object_and_relationships() {
+        // 1. 正文 <o:OLEObject> 前置 x:Type="Embed" x:ProgID="Equation.DSMT4" 掩盖非公式或链接型 OLE -> 必须拒绝
+        let decoy_doc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+ xmlns:x="urn:decoy">
+ <w:body>
+  <w:p>
+   <w:r>
+    <o:OLEObject x:Type="Embed" Type="Link" x:ProgID="Equation.DSMT4" ProgID="Package" r:id="rObj"/>
+   </w:r>
+  </w:p>
+ </w:body>
+</w:document>"#;
+        let err = parse_mathtype_markers(decoy_doc, &DocxLimits::default(), &Default::default())
+            .err()
+            .expect("正文 <o:OLEObject> 前置 x:Type/x:ProgID 必须被明确拒绝");
+        assert!(matches!(err, DocxError::Xml { .. }), "{err:?}");
+
+        // 2. 非正文部件（如 header1.xml）中 <o:OLEObject> 前置 x:Type/x:ProgID 同样必须拒绝
+        let decoy_header = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+ xmlns:x="urn:decoy">
+ <w:p>
+  <w:r>
+   <o:OLEObject x:Type="Embed" Type="Embed" x:ProgID="Equation.DSMT4" ProgID="Equation.DSMT4" r:id="rHdr"/>
+  </w:r>
+ </w:p>
+</w:hdr>"#;
+        let err =
+            collect_non_body_mathtype_ids(decoy_header, "word/header1.xml", &DocxLimits::default())
+                .expect_err("非正文 <o:OLEObject> 含带前缀歧义属性必须被明确拒绝");
+        assert!(matches!(err, DocxError::Xml { .. }), "{err:?}");
+
+        // 3. MathType 关系部件含 x:TargetMode="Internal" TargetMode="External" -> 必须拒绝
+        let decoy_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:x="urn:decoy">
+ <Relationship Id="rEq1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin" x:TargetMode="Internal" TargetMode="External"/>
+</Relationships>"#;
+        let err = parse_mathtype_relationships(decoy_rels, &DocxLimits::default())
+            .expect_err("MathType 关系部件前置 x:TargetMode 必须被明确拒绝");
+        assert!(matches!(err, DocxError::Xml { .. }), "{err:?}");
+
+        // 4. 正常无前缀 <o:OLEObject> 与正常关系表完全不受影响
+        let valid_doc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body>
+  <w:p><w:r><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rEq1"/></w:r></w:p>
+ </w:body>
+</w:document>"#;
+        let parsed = parse_mathtype_markers(valid_doc, &DocxLimits::default(), &Default::default())
+            .expect("正常 <o:OLEObject> 必须正常解析");
+        assert_eq!(parsed.visible.len(), 1);
+        assert_eq!(parsed.visible[0].relationship_id, "rEq1");
+
+        let valid_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="rEq1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+        let rels = parse_mathtype_relationships(valid_rels, &DocxLimits::default())
+            .expect("正常 MathType 关系表必须正常解析");
+        assert_eq!(
+            rels.get("rEq1").map(String::as_str),
+            Some("word/embeddings/oleObject1.bin")
         );
     }
 }

@@ -35,6 +35,8 @@ const selectedId = ref('')
 const editingId = ref<string | null>(null)
 const saving = ref(false)
 const deleting = ref(false)
+const settingDefault = ref(false)
+const busy = computed(() => saving.value || deleting.value || settingDefault.value)
 const form = reactive({
   name: '',
   setAsDefault: false,
@@ -43,7 +45,10 @@ const form = reactive({
 
 const visible = computed({
   get: () => props.modelValue,
-  set: (value: boolean) => emit('update:modelValue', value),
+  set: (value: boolean) => {
+    if (!value && busy.value) return
+    emit('update:modelValue', value)
+  },
 })
 const selected = computed(() => props.templates.find((template) => template.id === selectedId.value) ?? null)
 const validationError = computed(() => {
@@ -68,17 +73,17 @@ watch(
     const preferred = props.templates.find((template) => template.id === props.activeTemplateId)
       ?? props.templates.find((template) => template.isDefault)
       ?? props.templates[0]
-    if (preferred) selectTemplate(preferred)
-    else startNew()
+    if (preferred) applyTemplateSelection(preferred)
+    else resetToNewTemplate()
   },
 )
 
 watch(
   () => props.templates,
   (templates) => {
-    if (!props.modelValue || !templates.length) return
+    if (!props.modelValue || !templates.length || busy.value) return
     const current = templates.find((template) => template.id === selectedId.value)
-    if (current && !editingId.value) selectTemplate(current)
+    if (current && !editingId.value) applyTemplateSelection(current)
   },
 )
 
@@ -88,22 +93,33 @@ function loadForm(name: string, config: DocumentEntryTemplateConfig, setAsDefaul
   form.config = normalizeDocumentEntryTemplateConfig(config)
 }
 
-function selectTemplate(template: DocumentEntryTemplate) {
+function applyTemplateSelection(template: DocumentEntryTemplate) {
   selectedId.value = template.id
   editingId.value = template.isBuiltIn ? null : template.id
   loadForm(template.name, template.config, template.isDefault)
 }
 
-function startNew() {
+function resetToNewTemplate() {
   selectedId.value = ''
   editingId.value = null
   loadForm('我的录题模板', DEFAULT_DOCUMENT_ENTRY_TEMPLATE_CONFIG)
 }
 
+function selectTemplate(template: DocumentEntryTemplate) {
+  if (busy.value) return
+  applyTemplateSelection(template)
+}
+
+function startNew() {
+  if (busy.value) return
+  resetToNewTemplate()
+}
+
 function copySelected() {
+  if (busy.value) return
   const template = selected.value
   if (!template) {
-    startNew()
+    resetToNewTemplate()
     return
   }
   selectedId.value = ''
@@ -112,7 +128,7 @@ function copySelected() {
 }
 
 async function save() {
-  if (validationError.value || saving.value) return
+  if (validationError.value || busy.value) return
   saving.value = true
   try {
     const request: SaveDocumentEntryTemplateRequest = {
@@ -134,20 +150,25 @@ async function save() {
 }
 
 async function setDefault() {
+  if (busy.value) return
   const template = selected.value
   if (!template || template.isDefault) return
+  settingDefault.value = true
   try {
     const updated = await backend.setDefaultDocumentEntryTemplate(template.id)
     emit('defaulted', updated)
     ElMessage.success(`“${updated.name}”已设为默认录题模板。`)
   } catch (reason) {
     ElMessage.error(errorMessage(reason, '默认录题模板没有修改。'))
+  } finally {
+    settingDefault.value = false
   }
 }
 
 async function removeSelected() {
+  if (busy.value) return
   const template = selected.value
-  if (!template || template.isBuiltIn || deleting.value) return
+  if (!template || template.isBuiltIn) return
   try {
     await ElMessageBox.confirm(
       `删除“${template.name}”后，已有草稿仍会使用保存的模板快照继续识别。`,
@@ -161,13 +182,14 @@ async function removeSelected() {
   } catch {
     return
   }
+  if (busy.value) return
   deleting.value = true
   try {
     await backend.deleteDocumentEntryTemplate(template.id)
     emit('deleted', template.id)
     const fallback = props.templates.find((item) => item.id !== template.id && item.isBuiltIn)
       ?? props.templates.find((item) => item.id !== template.id)
-    if (fallback) selectTemplate(fallback)
+    if (fallback) applyTemplateSelection(fallback)
     ElMessage.success('自定义录题模板已删除。')
   } catch (reason) {
     ElMessage.error(errorMessage(reason, '录题模板没有删除。'))
@@ -177,6 +199,7 @@ async function removeSelected() {
 }
 
 function useSelected() {
+  if (busy.value) return
   const id = editingId.value || selectedId.value
   if (!id) {
     ElMessage.info('请先保存这套自定义模板。')
@@ -192,15 +215,16 @@ function useSelected() {
     v-model="visible"
     title="录题模板设置"
     width="980px"
-    :close-on-click-modal="!saving"
-    :close-on-press-escape="!saving"
+    :close-on-click-modal="!busy"
+    :close-on-press-escape="!busy"
+    :show-close="!busy"
     destroy-on-close
   >
     <div class="template-dialog">
       <aside class="template-list">
         <div class="template-list__header">
           <strong>已保存模板</strong>
-          <el-button size="small" @click="startNew">新建</el-button>
+          <el-button size="small" :disabled="busy" @click="startNew">新建</el-button>
         </div>
         <button
           v-for="template in templates"
@@ -208,6 +232,7 @@ function useSelected() {
           type="button"
           class="template-list__item"
           :class="{ active: selectedId === template.id }"
+          :disabled="busy"
           @click="selectTemplate(template)"
         >
           <span>{{ template.name }}</span>
@@ -216,7 +241,7 @@ function useSelected() {
             <em v-if="template.isDefault">默认</em>
           </small>
         </button>
-        <el-button class="copy-button" :disabled="!selected" @click="copySelected">复制当前模板</el-button>
+        <el-button class="copy-button" :disabled="busy || !selected" @click="copySelected">复制当前模板</el-button>
       </aside>
 
       <main class="template-form">
@@ -303,7 +328,8 @@ function useSelected() {
         <div>
           <el-button
             v-if="selected && !selected.isDefault"
-            :disabled="saving"
+            :loading="settingDefault"
+            :disabled="busy"
             @click="setDefault"
           >设为默认</el-button>
           <el-button
@@ -311,19 +337,20 @@ function useSelected() {
             type="danger"
             plain
             :loading="deleting"
+            :disabled="busy"
             @click="removeSelected"
           >删除</el-button>
         </div>
         <div>
-          <el-button :disabled="saving" @click="visible = false">关闭</el-button>
+          <el-button :disabled="busy" @click="visible = false">关闭</el-button>
           <el-button
             type="primary"
             plain
             :loading="saving"
-            :disabled="Boolean(validationError) || (selected?.isBuiltIn && !editingExisting)"
+            :disabled="busy || Boolean(validationError) || (selected?.isBuiltIn && !editingExisting)"
             @click="save"
           >保存模板</el-button>
-          <el-button type="primary" :disabled="!editingId && !selectedId" @click="useSelected">
+          <el-button type="primary" :disabled="busy || (!editingId && !selectedId)" @click="useSelected">
             使用这套模板
           </el-button>
         </div>
@@ -333,25 +360,25 @@ function useSelected() {
 </template>
 
 <style scoped>
-.template-dialog { height: min(650px, 72vh); display: grid; grid-template-columns: 220px minmax(0, 1fr); overflow: hidden; border: 1px solid #dbe3ee; border-radius: 9px; }
-.template-list { min-height: 0; padding: 12px; display: flex; flex-direction: column; gap: 7px; overflow: auto; border-right: 1px solid #dbe3ee; background: #f8fafc; }
+.template-dialog { height: min(650px, 72vh); display: grid; grid-template-columns: 220px minmax(0, 1fr); overflow: hidden; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-md); }
+.template-list { min-height: 0; padding: 12px; display: flex; flex-direction: column; gap: 7px; overflow: auto; border-right: 1px solid var(--tk-border-subtle); background: var(--tk-bg-sidebar); }
 .template-list__header { margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; }
-.template-list__item { width: 100%; padding: 10px; display: grid; gap: 5px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: #334155; text-align: left; }
-.template-list__item:hover { background: #fff; }
-.template-list__item.active { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
-.template-list__item span { overflow: hidden; font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-.template-list__item small { color: #64748b; font-size: 10px; }
-.template-list__item em { margin-left: 6px; padding: 1px 5px; border-radius: 8px; background: #dbeafe; color: #1d4ed8; font-style: normal; }
+.template-list__item { width: 100%; padding: 10px; display: grid; gap: 5px; border: 1px solid transparent; border-radius: var(--tk-radius-sm); background: transparent; color: var(--tk-ink-secondary); text-align: left; }
+.template-list__item:hover { background: var(--tk-bg-hover); }
+.template-list__item.active { border-color: var(--tk-brand-300); background: var(--tk-bg-selected); color: var(--tk-brand-600); }
+.template-list__item span { overflow: hidden; font-size: var(--tk-text-xs); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.template-list__item small { color: var(--tk-ink-muted); font-size: var(--tk-text-xs); }
+.template-list__item em { margin-left: 6px; padding: 1px 6px; border-radius: var(--tk-radius-pill); background: var(--tk-brand-100); color: var(--tk-brand-700); font-style: normal; }
 .copy-button { margin-top: auto; }
 .recognition-switches { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 8px 22px; }
-.recognition-hint { margin: 6px 0 0; color: #64748b; font-size: 11px; }
-.template-form { min-width: 0; min-height: 0; padding: 16px 18px 24px; display: grid; align-content: start; gap: 15px; overflow: auto; background: #fff; }
+.recognition-hint { margin: 6px 0 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); }
+.template-form { min-width: 0; min-height: 0; padding: 16px 18px 24px; display: grid; align-content: start; gap: 15px; overflow: auto; background: var(--tk-bg-surface); }
 .template-form section { display: grid; gap: 8px; }
-.template-form h3 { margin: 0; color: #172033; font-size: 13px; }
-.template-form p { margin: -3px 0 0; color: #64748b; font-size: 10px; line-height: 1.6; }
+.template-form h3 { margin: 0; color: var(--tk-ink-primary); font-size: var(--tk-text-sm); }
+.template-form p { margin: -3px 0 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.6; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
-.field-grid label { min-width: 0; display: grid; gap: 5px; color: #475569; font-size: 10px; }
-.preview-section pre { min-height: 190px; margin: 0; padding: 14px; overflow: auto; border: 1px solid #dbe3ee; border-radius: 7px; background: #f8fafc; color: #94a3b8; font-family: SimSun, "宋体", serif; font-size: 12px; line-height: 1.75; white-space: pre-wrap; }
+.field-grid label { min-width: 0; display: grid; gap: 5px; color: var(--tk-ink-secondary); font-size: var(--tk-text-xs); }
+.preview-section pre { min-height: 190px; margin: 0; padding: 14px; overflow: auto; border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-sm); background: var(--tk-bg-sidebar); color: var(--tk-ink-secondary); font-family: SimSun, "宋体", serif; font-size: 13px; line-height: 1.75; white-space: pre-wrap; }
 .dialog-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog-footer > div { display: flex; gap: 8px; }
 @media (max-width: 900px) {

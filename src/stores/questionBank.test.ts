@@ -157,10 +157,11 @@ describe('question bank filter isolation', () => {
     const list = vi.spyOn(backend, 'listQuestionSummaries')
       .mockResolvedValue({ items: [], total: 1, page: 1, pageSize: 20 })
     await appStore.initialize()
-    store.initializeFilters({
+    const savedPreset = {
       subjectId: 'subject-1', chapterId: 'chapter-1', unitId: 'unit-1',
-      keyword: '关键字', tagIds: ['tag-1'], tagMatchMode: 'any', page: 3,
-    })
+      keyword: '关键字', tagIds: ['tag-1'], tagMatchMode: 'any' as const, page: 3,
+    }
+    expect(store.initializeFilters(savedPreset)).toBe(false)
 
     // Renaming and a failed refresh must preserve the selected unit.
     initialize.mockResolvedValueOnce(structuredClone(bootstrap))
@@ -181,6 +182,17 @@ describe('question bank filter isolation', () => {
     })
     expect(list).toHaveBeenCalledWith(expect.objectContaining({ chapterId: 'chapter-1', unitId: undefined }))
     expect(store.total).toBe(1)
+
+    // A saved preset still contains the old ID after the unit has been removed.
+    store.resetFilters()
+    expect(store.initializeFilters(savedPreset)).toBe(true)
+    await store.load()
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({
+      subjectId: 'subject-1', chapterId: 'chapter-1', unitId: undefined, page: 1,
+      keyword: '关键字', tagIds: ['tag-1'], tagMatchMode: 'any', unassignedUnit: false,
+    }))
+    expect(store.total).toBe(1)
+    expect(savedPreset.unitId).toBe('unit-1')
   })
 
   it('preserves mutation errors and does not refresh after a failed write', async () => {
@@ -194,5 +206,53 @@ describe('question bank filter isolation', () => {
 
     expect(listQuestions).not.toHaveBeenCalled()
     expect(initialize).not.toHaveBeenCalled()
+  })
+
+  it('clears dangling subject/chapter/unit filters after deleting the last empty subject (P0-5)', async () => {
+    const store = useQuestionBankStore()
+    const appStore = useAppStore()
+    const withUnit = structuredClone(refreshedBootstrap)
+    withUnit.subjects[0]!.chapters[0]!.units = [{
+      id: 'unit-1', chapterId: 'chapter-1', name: '第一单元', sortOrder: 1, questionCount: 0,
+    }]
+    const emptyLibrary: BootstrapData = {
+      ...structuredClone(refreshedBootstrap),
+      initialized: false,
+      subjects: [],
+    }
+    const initialize = vi.spyOn(backend, 'initialize')
+      .mockResolvedValueOnce(withUnit)
+      .mockResolvedValueOnce(emptyLibrary)
+    vi.spyOn(backend, 'deleteSubject').mockResolvedValueOnce()
+    const list = vi.spyOn(backend, 'listQuestionSummaries')
+      .mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100 })
+
+    await appStore.initialize()
+    store.initializeFilters({
+      subjectId: 'subject-1',
+      chapterId: 'chapter-1',
+      unitId: 'unit-1',
+      unassignedUnit: true,
+      page: 2,
+    })
+
+    await appStore.deleteSubject('subject-1')
+    await nextTick()
+
+    expect(appStore.initialized).toBe(false)
+    expect(appStore.bootstrapped).toBe(true)
+    expect(store.filters.subjectId).toBeUndefined()
+    expect(store.filters.chapterId).toBeUndefined()
+    expect(store.filters.unitId).toBeUndefined()
+    expect(store.filters.unassignedUnit).toBe(false)
+    expect(store.filters.page).toBe(1)
+    expect(initialize).toHaveBeenCalledTimes(2)
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({
+      subjectId: undefined,
+      chapterId: undefined,
+      unitId: undefined,
+      unassignedUnit: false,
+      page: 1,
+    }))
   })
 })

@@ -11,6 +11,7 @@ import {
   matchesChoiceBehavior,
   normalizeQuestionTypeName,
 } from './questionTypes'
+import { choiceAnswerFromPositions, choiceAnswerPositions, judgmentValue, wordLiteralIndex } from './choiceAnswer'
 
 export interface ExcelImportDefaults {
   subjectId: string
@@ -19,6 +20,7 @@ export interface ExcelImportDefaults {
 }
 
 export interface NormalizedExcelImportRow {
+  fieldColumnReview?: string
   type: string
   detectedUnknownTypeName: string | null
   suggestedBehavior: QuestionTypeBehavior | null
@@ -31,6 +33,7 @@ export interface NormalizedExcelImportRow {
   unitId?: string
   tagIds: string[]
   unknownTagNames: string[]
+  legacyTagText?: string
   unknownUnitName?: string
 }
 
@@ -54,7 +57,7 @@ const builtinAliases: Record<string, string> = {
 
 const key = (value: string) => value.normalize('NFKC').trim().toLocaleLowerCase('zh-CN')
 
-function suggestedBehavior(value: string): QuestionTypeBehavior {
+export function suggestedExcelTypeBehavior(value: string): QuestionTypeBehavior {
   const normalized = normalizeQuestionTypeName(value)
   if (/多选|多项/u.test(normalized)) return 'multiple_choice'
   if (/单选|选择/u.test(normalized)) return 'single_choice'
@@ -72,7 +75,7 @@ function resolveType(value: string, definitions: readonly QuestionTypeDefinition
   if (direct) {
     return { definition: direct, unknownName: null, behavior: null }
   }
-  const behavior = suggestedBehavior(value)
+  const behavior = suggestedExcelTypeBehavior(value)
   const fallback = all.find((definition) => definition.behavior === behavior && definition.isEnabled)
     ?? all.find((definition) => definition.code === 'short_answer')
     ?? all[0]
@@ -83,15 +86,96 @@ function resolveType(value: string, definitions: readonly QuestionTypeDefinition
   }
 }
 
-function normalizeChoiceAnswer(value: string, typeCode: string) {
-  const normalized = value.normalize('NFKC').trim()
+function normalizeChoiceAnswer(value: string, typeCode: string, options: readonly string[]) {
   if (typeCode === 'true_false') {
-    if (/^(?:正确|对|是|√|true)$/iu.test(normalized)) return '正确'
-    if (/^(?:错误|错|否|×|false)$/iu.test(normalized)) return '错误'
+    const judgment = judgmentValue(value)
+    if (judgment) return judgment
   }
-  if (!/^[A-Z\s,，、;；]+$/iu.test(normalized)) return value.trim()
-  const labels = [...new Set(normalized.toUpperCase().match(/[A-Z]/gu) ?? [])]
-  return labels.length ? labels.join('、') : value.trim()
+  if (judgmentValue(value)) return value.trim()
+  const keys = choiceAnswerPositions(value, options.length)
+  // Old spreadsheets also use compact uppercase keys. Keep a missing letter
+  // visible to validation while preserving a literal option such as DNA.
+  if (!keys && /^[A-ZＡ-Ｚ]{2,26}$/u.test(value.trim()) && !options.some(option => option.trim() === value.trim())) {
+    return [...value.trim()].join('、')
+  }
+  // Preserve malformed keys for validation rather than removing duplicates.
+  if (!keys || new Set(keys).size !== keys.length) return value.trim()
+  return choiceAnswerFromPositions(keys)
+}
+
+export function excelChoiceFields(sourceOptions: readonly string[], sourceAnswer: string, typeCode: string, defaults: readonly string[], single: boolean) {
+  const options = sourceOptions.some(option => option.trim()) ? sourceOptions.map(option => option.trim() ? option : '') : [...defaults]
+  if (single && wordLiteralIndex(sourceAnswer, () => options.map(text => text.trim())) >= 0) {
+    return { options: options.filter(Boolean), answer: sourceAnswer.trim() }
+  }
+  const answer = normalizeChoiceAnswer(sourceAnswer, typeCode, options)
+  if (options.includes('')) {
+    const correct = choiceAnswerPositions(answer, options.length)
+    if (correct && new Set(correct).size === correct.length && correct.every(index => options[index])) {
+      const filled = options.flatMap((text, index) => text ? [index] : [])
+      return { options: filled.map(index => options[index]!), answer: choiceAnswerFromPositions(correct.map(index => filled.indexOf(index))) }
+    }
+    if (!correct && options.filter(text => text.trim() === answer && answer).length === 1) return { options: options.filter(Boolean), answer }
+  }
+  return { options, answer }
+}
+
+/** v12 drafts stored the two original values together, before column choices were structured. */
+export function savedExcelTagSources(review?: string, tags: readonly Tag[] = []) {
+  const old = review?.match(/^标签　([\s\S]+)\n标签（JSON）　([\s\S]+)$/u)
+  if (!old) return undefined
+  const raw = old[1]!, json = old[2]!
+  try {
+    const names: unknown = JSON.parse(json)
+    if (!Array.isArray(names) || !names.every((v): v is string => typeof v === 'string')) return undefined
+    const split = raw.split(/[、,，;；\r\n]/u).map(s => s.trim()).filter(Boolean)
+    const whole = tags.some(tag => key(tag.name) === key(raw))
+    const alternatives = split.length > 1 ? [{
+      label:whole ? '标签（按分隔符拆分）' : '标签（保留整项）', raw,
+      names:whole ? split : [raw], legacyExport:false,
+    }] : []
+    return [
+      {label:'标签', raw, names:whole ? [raw] : split, legacyExport:false},
+      ...alternatives,
+      {label:'标签（JSON）', raw:json, names, legacyExport:false},
+    ]
+  } catch { return undefined }
+}
+
+export function resolveExcelTags(names: readonly string[], tags: readonly Tag[]) {
+  const tagIds: string[] = []
+  const unknownTagNames: string[] = []
+  for (const name of names) {
+    const matched = tags.find((tag) => key(tag.name) === key(name))
+    if (matched) tagIds.push(matched.id)
+    else unknownTagNames.push(name)
+  }
+  return { tagIds: [...new Set(tagIds)], unknownTagNames: [...new Set(unknownTagNames)] }
+}
+
+/** Match original tag names at delimiter boundaries, keeping remaining names in order. */
+function legacyTagSegments(text: string, tags: readonly Tag[]) {
+  // Empty segments can be part of an existing name, for example “一、”.
+  const parts = text.split('、').map(part => part.trim())
+  const compounds = tags.filter(tag => tag.name.includes('、')).map(tag => ({
+    name: tag.name, parts: tag.name.split('、').map(part => key(part)),
+  })).sort((a, b) => b.parts.length - a.parts.length)
+  const groups: { name: string; start: number }[] = []
+  for (let i = 0; i < parts.length;) {
+    const matched = compounds.find(tag => tag.parts.every((part, offset) =>
+      i + offset < parts.length && part === key(parts[i + offset]!)))
+    groups.push({ name: matched?.name ?? parts[i]!, start: i })
+    i += matched?.parts.length ?? 1
+  }
+  return groups
+}
+
+export function legacyTagGroups(text: string, tags: readonly Tag[]): string[] {
+  return legacyTagSegments(text, tags).map(group => group.name).filter(Boolean)
+}
+
+export function legacyTagCuts(text: string, tags: readonly Tag[]): number[] {
+  return legacyTagSegments(text, tags).slice(1).map(group => group.start)
 }
 
 export function normalizeExcelImportRow(
@@ -101,7 +185,10 @@ export function normalizeExcelImportRow(
   tags: readonly Tag[],
   defaults: ExcelImportDefaults,
 ): NormalizedExcelImportRow {
-  const resolvedType = resolveType(row.questionType, definitions)
+  const sources = row.typeColumnConflict?.names.map(name => resolveType(name, definitions)) ?? []
+  const sameType = sources.length > 0 && sources.every(type => !type.unknownName && type.definition?.code === sources[0]!.definition?.code)
+  const resolvedType = sameType ? sources[0]! : resolveType(row.questionType, definitions)
+  const fieldColumnReview = [!sameType && row.typeColumnConflict?.note, row.fieldColumnReview].filter(Boolean).join('\n\n') || undefined
   const defaultSubject = subjects.find((subject) => subject.id === defaults.subjectId)
   const subject = row.subjectName.trim()
     ? subjects.find((candidate) => key(candidate.name) === key(row.subjectName))
@@ -116,33 +203,29 @@ export function normalizeExcelImportRow(
     ? chapter?.units?.find((candidate) => key(candidate.name) === key(row.unitName ?? ''))
     : chapter?.id === defaults.chapterId ? chapter?.units?.find((candidate) => candidate.id === defaults.unitId) : undefined
   const unknownUnitName = row.unitName?.trim() && !unit ? row.unitName.trim() : undefined
-  const tagIds: string[] = []
-  const unknownTagNames: string[] = []
-  for (const name of row.tagNames) {
-    const matched = tags.find((tag) => key(tag.name) === key(name))
-    if (matched) tagIds.push(matched.id)
-    else unknownTagNames.push(name)
-  }
-  let options = row.options.map((option) => option.trim()).filter(Boolean)
-  if (!options.length && resolvedType.definition?.defaultOptions.length) {
-    options = [...resolvedType.definition.defaultOptions]
-  }
+  const grouped = row.legacyTagText ? legacyTagGroups(row.legacyTagText, tags) : []
+  const legacyTagText = grouped.some(name => name.includes('、')) ? row.legacyTagText : undefined
+  const resolvedTags = resolveExcelTags(legacyTagText ? grouped : row.tagNames, tags)
   const behavior = resolvedType.definition?.behavior ?? resolvedType.behavior ?? 'open_response'
+  const choice = matchesChoiceBehavior(behavior)
+  // Unresolved rows keep their source columns until the teacher chooses a structure.
+  const { options, answer } = resolvedType.unknownName || !choice
+    ? { options: resolvedType.unknownName ? [...row.options] : [], answer: row.answer }
+    : excelChoiceFields(row.options, row.answer, resolvedType.definition?.code ?? '', resolvedType.definition?.defaultOptions ?? [], behavior === 'single_choice')
   return {
+    fieldColumnReview,
     type: resolvedType.definition?.code ?? 'short_answer',
     detectedUnknownTypeName: resolvedType.unknownName,
     suggestedBehavior: resolvedType.behavior,
-    stem: row.stem.trim(),
-    options: matchesChoiceBehavior(behavior) ? options : [],
-    answer: matchesChoiceBehavior(behavior)
-      ? normalizeChoiceAnswer(row.answer, resolvedType.definition?.code ?? '')
-      : row.answer.trim(),
-    explanation: row.explanation.trim(),
+    stem: row.stem,
+    options,
+    answer,
+    explanation: row.explanation,
     subjectId: subject?.id ?? '',
     chapterId: chapter?.id ?? '',
     unitId: unit?.id,
     ...(unknownUnitName ? { unknownUnitName } : {}),
-    tagIds: [...new Set(tagIds)],
-    unknownTagNames: [...new Set(unknownTagNames)],
+    ...resolvedTags,
+    ...(legacyTagText ? { legacyTagText } : {}),
   }
 }

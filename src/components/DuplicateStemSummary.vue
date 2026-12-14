@@ -47,6 +47,6 @@ onBeforeUnmount(() => { disposed = true; observer?.disconnect() })
 
 <style scoped>
 .duplicate-stem-summary { min-height: 2.1em; }
-.duplicate-stem-summary__status { color: #64748b; font-weight: 400; font-size: 12px; }
-.duplicate-stem-summary__status button { border: 0; background: transparent; color: #2563eb; cursor: pointer; }
+.duplicate-stem-summary__status { color: var(--tk-ink-muted); font-weight: 400; font-size: var(--tk-text-xs); }
+.duplicate-stem-summary__status button { border: 0; background: transparent; color: var(--tk-brand-600); cursor: pointer; }
 </style>

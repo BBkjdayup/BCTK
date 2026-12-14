@@ -3,13 +3,18 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+#[cfg(test)]
+use zip::ZipArchive;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+use crate::zip_guard::{inspect_zip_central_directory, open_zip_archive_known_zero};
 
 use super::{
     Diagnostic, DocxError, DocxLimits, DocxResult,
     document::parse_document_xml,
     package::{
-        archive_size_diagnostic, inspect_archive_with_size, parse_content_types, scan_relationships,
+        archive_size_diagnostic, inspect_archive_with_central_directory, parse_content_types,
+        prepended_data_diagnostic, scan_relationships, too_many_parts_diagnostic,
     },
     xml::validate_safe_xml,
 };
@@ -119,9 +124,27 @@ where
     if let Some(diagnostic) = archive_size_diagnostic(archive_bytes, limits) {
         return Err(DocxError::rejected(vec![diagnostic]));
     }
+    let central_directory =
+        inspect_zip_central_directory(&mut source, archive_bytes, limits.max_entries)?;
+    if central_directory.exceeds_max_entries {
+        return Err(DocxError::rejected(vec![too_many_parts_diagnostic(
+            central_directory.declared_entry_count,
+            limits.max_entries,
+        )]));
+    }
+    if central_directory.prepended_bytes != 0 {
+        return Err(DocxError::rejected(vec![prepended_data_diagnostic(
+            central_directory.prepended_bytes,
+        )]));
+    }
     source.seek(SeekFrom::Start(0))?;
-    let mut archive = ZipArchive::new(source)?;
-    let inspection = inspect_archive_with_size(&mut archive, Some(archive_bytes), limits)?;
+    let mut archive = open_zip_archive_known_zero(source)?;
+    let inspection = inspect_archive_with_central_directory(
+        &mut archive,
+        Some(archive_bytes),
+        &central_directory,
+        limits,
+    )?;
     inspection.ensure_acceptable()?;
 
     let source_names = inspection
@@ -456,5 +479,40 @@ mod tests {
             &DocxLimits::default(),
         );
         assert!(matches!(result, Err(DocxError::Rejected { .. })));
+    }
+
+    #[test]
+    fn rejects_source_package_with_duplicate_zip_entries() {
+        use crate::docx::package::test_support::{
+            CONTENT_TYPES, ROOT_RELS, package_with_entries, rename_zip_entry,
+        };
+
+        let mut bytes = package_with_entries(&[
+            ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+            ("_rels/.rels", ROOT_RELS.as_bytes()),
+            ("word/document.xml", ORIGINAL_DOCUMENT.as_bytes()),
+            ("word/styles-1.xml", b"<styles/>"),
+            ("word/styles-2.xml", b"<duplicate/>"),
+        ]);
+        rename_zip_entry(&mut bytes, "word/styles-2.xml", "word/styles-1.xml");
+
+        let error = raw_copy_with_replacements(
+            Cursor::new(bytes),
+            Cursor::new(Vec::new()),
+            &BTreeMap::new(),
+            &DocxLimits::default(),
+        )
+        .err()
+        .expect("重复 ZIP 条目源包必须被拒绝");
+        match error {
+            DocxError::Rejected { diagnostics } => {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|item| item.code == "DOCX_DUPLICATE_PART")
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 }

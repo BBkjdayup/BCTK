@@ -142,11 +142,12 @@ mod tests {
             r"\genfrac{}{}{0pt}{}{5}{2}".into(),
             r"\begin{matrix}1&2\\3&4\end{matrix}".into(),
             r"\mathop{\rightarrow}\limits^{A}_{B}".into(),
+            r"\unknowncmd{A}".into(),
         ])
         .await
         .unwrap();
-        assert!(results[..3].iter().all(Option::is_none));
-        assert!(results[3].as_ref().unwrap().contains("limits"));
+        assert!(results[..4].iter().all(Option::is_none));
+        assert!(results[4].as_ref().unwrap().contains("unknowncmd"));
         assert!(
             super::super::commands::check_formula_compatibility(vec!["x".into(); 65])
                 .await

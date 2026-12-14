@@ -142,6 +142,7 @@ describe('TaxonomyView SortableJS integration', () => {
     ])
     expect(sortable.option).toHaveBeenCalledWith('disabled', true)
     expect(sortable.option).toHaveBeenCalledWith('disabled', false)
+    wrapper.unmount()
   })
 
   it('restores the original DOM order and refreshes taxonomy when saving fails', async () => {
@@ -153,5 +154,85 @@ describe('TaxonomyView SortableJS integration', () => {
     expect(sortable.sort).toHaveBeenCalledWith(['subject-1', 'subject-2'])
     expect(mocks.refreshTaxonomy).toHaveBeenCalled()
     expect(mocks.error).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('skips creating Sortable instances if unmounted before nextTick (M6)', async () => {
+    const wrapper = mountView()
+    wrapper.unmount()
+    await flushPromises()
+    expect(mocks.instances).toHaveLength(0)
+  })
+
+  it('passes disabled: true to recreated Sortable instances while reordering is active (M6)', async () => {
+    let resolveSave!: () => void
+    mocks.saveSubjectOrder.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveSave = resolve
+    }))
+
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      const sortable = latestSortable('data-subject-id')
+      const container = wrapper.get('.subject-list').element
+      container.append(container.children[0]!)
+      const onEnd = sortable.options.onEnd as (event: { oldIndex: number; newIndex: number }) => void
+      onEnd({ oldIndex: 0, newIndex: 1 })
+      await flushPromises()
+
+      // 排序请求挂起期间若发生列表更新并重建 Sortable，新实例应保持 disabled: true
+      const countBefore = mocks.instances.length
+      appStore.subjects.push({
+        id: 'subject-3',
+        name: '学科三',
+        sortOrder: 3072,
+        questionCount: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        chapters: [],
+      })
+      await flushPromises()
+
+      const recreated = mocks.instances.slice(countBefore)
+      expect(recreated.length).toBeGreaterThan(0)
+      expect(recreated.every((instance) => instance.options.disabled === true)).toBe(true)
+
+      resolveSave()
+      await flushPromises()
+      appStore.subjects.pop()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not emit success or error toast after unmount when drag sorting completes (P2-6)', async () => {
+    let resolveSave!: () => void
+    let rejectSave!: (reason?: unknown) => void
+    mocks.saveSubjectOrder.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSave = resolve }))
+
+    const wrapper1 = mountView()
+    await flushPromises()
+    const sortable1 = latestSortable('data-subject-id')
+    const container1 = wrapper1.get('.subject-list').element
+    container1.append(container1.children[0]!)
+    ;(sortable1.options.onEnd as (event: { oldIndex: number; newIndex: number }) => void)({ oldIndex: 0, newIndex: 1 })
+    await flushPromises()
+    wrapper1.unmount()
+    resolveSave()
+    await flushPromises()
+    expect(mocks.success).not.toHaveBeenCalled()
+
+    mocks.saveSubjectOrder.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSave = reject }))
+    const wrapper2 = mountView()
+    await flushPromises()
+    const sortable2 = latestSortable('data-subject-id')
+    const container2 = wrapper2.get('.subject-list').element
+    container2.append(container2.children[0]!)
+    ;(sortable2.options.onEnd as (event: { oldIndex: number; newIndex: number }) => void)({ oldIndex: 0, newIndex: 1 })
+    await flushPromises()
+    wrapper2.unmount()
+    rejectSave(new Error('late sort failure'))
+    await flushPromises()
+    expect(mocks.error).not.toHaveBeenCalled()
   })
 })

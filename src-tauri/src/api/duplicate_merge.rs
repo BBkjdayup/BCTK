@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
+use crate::infra::now_millis_i64 as now;
+
 use super::content_identity::FINGERPRINT_VERSION;
 use super::models::{CommandError, CommandResult, QuestionBatchTargetApi};
 
@@ -49,21 +51,10 @@ fn conflict() -> CommandError {
         "题目已变更或不再可用，本次操作未执行。请重新查重后再处理。",
     )
 }
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 fn validate_id(value: &str) -> CommandResult<()> {
-    if Uuid::parse_str(value)
-        .map(|id| id.to_string() == value)
-        .unwrap_or(false)
-    {
-        Ok(())
-    } else {
-        Err(CommandError::validation("题目或操作标识无效。"))
-    }
+    crate::infra::parse_strict_canonical_uuid(value)
+        .map(|_| ())
+        .ok_or_else(|| CommandError::validation("题目或操作标识无效。"))
 }
 async fn read_member(tx: &mut Transaction<'_, Sqlite>, id: &str) -> CommandResult<Member> {
     sqlx::query_as("SELECT content_version,deleted_at_ms,updated_at_ms,exact_fingerprint,fingerprint_version,fingerprint_comparable FROM questions WHERE id=?")
@@ -151,10 +142,26 @@ pub async fn merge(
         return Err(CommandError::validation("保留题必须属于本组重复题。"));
     }
     let mut tx = pool.begin().await.map_err(CommandError::database)?;
+    let receipt = match merge_members(&mut tx, input, app_version).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            tx.rollback().await.map_err(CommandError::database)?;
+            return Err(error);
+        }
+    };
+    tx.commit().await.map_err(CommandError::database)?;
+    Ok(receipt)
+}
+
+async fn merge_members(
+    tx: &mut Transaction<'_, Sqlite>,
+    input: &MergeRequest,
+    app_version: &str,
+) -> CommandResult<MergeReceipt> {
     let mut fingerprint = None;
     let mut merged_tags = HashSet::new();
     for target in &input.members {
-        let member = read_member(&mut tx, &target.id).await?;
+        let member = read_member(tx, &target.id).await?;
         if member.content_version != target.expected_content_version
             || member.deleted_at_ms.is_some()
         {
@@ -171,7 +178,7 @@ pub async fn merge(
             }
             fingerprint = Some(member.exact_fingerprint);
         }
-        merged_tags.extend(tags(&mut tx, &target.id).await?);
+        merged_tags.extend(tags(tx, &target.id).await?);
     }
     if merged_tags.len() > super::questions::MAX_TAGS {
         return Err(CommandError::validation(
@@ -180,7 +187,7 @@ pub async fn merge(
     }
     let mut merged_tags: Vec<_> = merged_tags.into_iter().collect();
     merged_tags.sort();
-    let old_tags = tags(&mut tx, &input.keeper_id).await?;
+    let old_tags = tags(tx, &input.keeper_id).await?;
     let merged_at = now();
     let receipt = MergeReceipt {
         id: Uuid::now_v7().to_string(),
@@ -188,7 +195,7 @@ pub async fn merge(
         recycled_count: input.members.len() - 1,
         merged_tag_count: merged_tags.len(),
     };
-    replace_tags(&mut tx, &input.keeper_id, &merged_tags).await?;
+    replace_tags(tx, &input.keeper_id, &merged_tags).await?;
     for target in &input.members {
         let deleted = if target.id == input.keeper_id {
             None
@@ -196,7 +203,7 @@ pub async fn merge(
             Some(merged_at)
         };
         let affected = sqlx::query("UPDATE questions SET deleted_at_ms=?,updated_at_ms=?,content_version=content_version+1 WHERE id=? AND content_version=? AND deleted_at_ms IS NULL")
-            .bind(deleted).bind(merged_at).bind(&target.id).bind(target.expected_content_version).execute(&mut *tx).await.map_err(CommandError::database)?;
+            .bind(deleted).bind(merged_at).bind(&target.id).bind(target.expected_content_version).execute(&mut **tx).await.map_err(CommandError::database)?;
         if affected.rows_affected() != 1 {
             return Err(conflict());
         }
@@ -210,16 +217,15 @@ pub async fn merge(
     };
     sqlx::query("INSERT INTO question_duplicate_merges(id,keeper_id,undo_json,created_at_ms) VALUES(?,?,?,?)")
         .bind(&receipt.id).bind(&receipt.keeper_id).bind(serde_json::to_string(&record).map_err(CommandError::database)?).bind(merged_at)
-        .execute(&mut *tx).await.map_err(CommandError::database)?;
+        .execute(&mut **tx).await.map_err(CommandError::database)?;
     log(
-        &mut tx,
+        tx,
         &receipt.id,
         "question.duplicate_merge",
         "归并重复题标签并回收重复题",
         app_version,
     )
     .await?;
-    tx.commit().await.map_err(CommandError::database)?;
     Ok(receipt)
 }
 

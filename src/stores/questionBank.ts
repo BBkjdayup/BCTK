@@ -60,19 +60,77 @@ export const useQuestionBankStore = defineStore('questionBank', () => {
 
   const hasSelection = computed(() => selectedIds.value.length > 0)
 
-  // A deleted empty unit must not leave an invisible filter active in either
-  // the question bank or the manual paper builder. Failed refreshes retain the
-  // previous taxonomy snapshot and therefore do not change the selection.
-  watch(() => appStore.subjects, (subjects) => {
-    if (!filters.unitId || !appStore.initialized || !appStore.databaseHealthy) return
-    const chapter = subjects.find((subject) => subject.id === filters.subjectId)
-      ?.chapters.find((item) => item.id === filters.chapterId)
-    if (!chapter || chapter.units?.some((unit) => unit.id === filters.unitId)) return
-    filters.unitId = undefined
-    filters.unassignedUnit = false
-    filters.page = 1
-    void load()
-  })
+  // 清理已删除的科目、章节、单元、标签或题型筛选，避免题库页或组卷页停留在无效的不可见筛选状态。
+  function clearMissingTaxonomyFilters(forceTagCheck = false, forceTypeCheck = false) {
+    if (!appStore.bootstrapped || !appStore.databaseHealthy) return false
+    let changed = false
+    if (filters.subjectId) {
+      const subject = appStore.subjects.find((item) => item.id === filters.subjectId)
+      if (!subject) {
+        filters.subjectId = undefined
+        filters.chapterId = undefined
+        filters.unitId = undefined
+        filters.unassignedUnit = false
+        changed = true
+      } else if (filters.chapterId) {
+        const chapter = subject.chapters.find((item) => item.id === filters.chapterId)
+        if (!chapter) {
+          filters.chapterId = undefined
+          filters.unitId = undefined
+          filters.unassignedUnit = false
+          changed = true
+        } else if (filters.unitId && !chapter.units?.some((unit) => unit.id === filters.unitId)) {
+          filters.unitId = undefined
+          filters.unassignedUnit = false
+          changed = true
+        }
+      } else if (filters.unitId) {
+        filters.unitId = undefined
+        filters.unassignedUnit = false
+        changed = true
+      }
+    } else if (filters.chapterId || filters.unitId) {
+      const chapter = filters.chapterId
+        ? appStore.subjects.flatMap((subject) => subject.chapters).find((item) => item.id === filters.chapterId)
+        : undefined
+      if (filters.chapterId && !chapter) {
+        filters.chapterId = undefined
+        filters.unitId = undefined
+        filters.unassignedUnit = false
+        changed = true
+      } else if (filters.unitId && (!chapter || !chapter.units?.some((unit) => unit.id === filters.unitId))) {
+        filters.unitId = undefined
+        filters.unassignedUnit = false
+        changed = true
+      }
+    }
+    if (filters.tagIds.length && (forceTagCheck || appStore.tags.length > 0)) {
+      const validTagIds = new Set(appStore.tags.map((tag) => tag.id))
+      const nextTags = filters.tagIds.filter((id) => validTagIds.has(id))
+      if (nextTags.length !== filters.tagIds.length) {
+        filters.tagIds = nextTags
+        changed = true
+      }
+    }
+    if (filters.type && (forceTypeCheck || appStore.questionTypes.length > 0)) {
+      const validTypes = new Set(appStore.questionTypes.map((item) => item.code))
+      if (!validTypes.has(filters.type)) {
+        filters.type = undefined
+        changed = true
+      }
+    }
+    if (changed) filters.page = 1
+    return changed
+  }
+
+  watch(
+    () => [appStore.subjects, appStore.tags, appStore.questionTypes] as const,
+    (_next, prev) => {
+      const tagsRemoved = Boolean(prev && prev[1].length > 0)
+      const typesRemoved = Boolean(prev && prev[2].length > 0)
+      if (clearMissingTaxonomyFilters(tagsRemoved, typesRemoved)) void load()
+    },
+  )
 
   async function load() {
     const requestSequence = ++loadSequence
@@ -83,6 +141,13 @@ export const useQuestionBankStore = defineStore('questionBank', () => {
     try {
       const page = await backend.listQuestionSummaries(requestedFilters)
       if (requestSequence !== loadSequence || requestedSignature !== filterSignature(filters)) return
+      const lastValidPage = Math.max(1, Math.ceil(page.total / Math.max(1, requestedFilters.pageSize)))
+      if (requestedFilters.page > lastValidPage && page.total > 0) {
+        filters.page = lastValidPage
+        selectedIds.value = []
+        await load()
+        return
+      }
       questions.value = page.items
       total.value = page.total
       selectedIds.value = selectedIds.value.filter((id) => page.items.some((item) => item.id === id))
@@ -144,6 +209,7 @@ export const useQuestionBankStore = defineStore('questionBank', () => {
     selectedIds.value = []
     previewQuestion.value = null
     error.value = null
+    return clearMissingTaxonomyFilters()
   }
 
   function resetFilters() {

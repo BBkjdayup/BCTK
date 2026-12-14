@@ -36,6 +36,7 @@ pub struct PaperTextRun {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub underline_style: Option<&'static str>,
     pub strike: bool,
     pub superscript: bool,
     pub subscript: bool,
@@ -80,9 +81,11 @@ struct TextStyle {
     bold: bool,
     italic: bool,
     underline: bool,
+    underline_style: Option<&'static str>,
     strike: bool,
     superscript: bool,
     subscript: bool,
+    preserve_newlines: bool,
 }
 
 pub fn parse_rich_content(html: &str, plain_text: &str) -> RichContentParse {
@@ -103,7 +106,14 @@ pub fn parse_rich_content(html: &str, plain_text: &str) -> RichContentParse {
 
     let mut result = RichContentParse::default();
     for child in fragment.tree.root().children() {
-        collect_blocks(child, &mut result.content.blocks, &mut result.unsupported);
+        collect_blocks(
+            TextStyle::default(),
+            child,
+            0,
+            false,
+            &mut result.content.blocks,
+            &mut result.unsupported,
+        );
     }
     if result.content.blocks.is_empty() && !plain_text.is_empty() {
         result.content = plain_content(plain_text);
@@ -127,85 +137,353 @@ fn plain_content(value: &str) -> PaperRichContent {
     PaperRichContent { blocks }
 }
 
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "ul"
+            | "ol"
+            | "table"
+    )
+}
+
+fn has_block_children(node: NodeRef<'_, Node>) -> bool {
+    node.children().any(|child| {
+        child
+            .value()
+            .as_element()
+            .is_some_and(|el| is_block_tag(el.name()))
+    })
+}
+
+const MAX_HTML_NESTING_DEPTH: usize = 128;
+
+fn record_depth_limit(unsupported: &mut Vec<String>) {
+    const MESSAGE: &str = "富文本 HTML 嵌套层数过深，已截断超出安全上限的部分";
+    if !unsupported.iter().any(|item| item == MESSAGE) {
+        unsupported.push(MESSAGE.to_owned());
+    }
+}
+
 fn collect_blocks(
+    style: TextStyle,
     node: NodeRef<'_, Node>,
+    depth: usize,
+    in_table_cell: bool,
     blocks: &mut Vec<PaperBlock>,
     unsupported: &mut Vec<String>,
 ) {
+    if depth > MAX_HTML_NESTING_DEPTH {
+        record_depth_limit(unsupported);
+        return;
+    }
     match node.value() {
         Node::Text(text) => {
             if !text.trim().is_empty() {
                 let mut inlines = Vec::new();
-                collect_inlines(node, TextStyle::default(), &mut inlines, unsupported);
+                collect_inlines(node, style, depth + 1, &mut inlines, unsupported);
                 push_paragraph(blocks, inlines);
             }
         }
         Node::Element(element) => match element.name() {
             "html" | "body" => {
                 for child in node.children() {
-                    collect_blocks(child, blocks, unsupported);
+                    collect_blocks(style, child, depth + 1, in_table_cell, blocks, unsupported);
                 }
+            }
+            "div" | "blockquote" if has_block_children(node) => {
+                let nested_style = element_style(style, element);
+                let mut pending = Vec::new();
+                for child in node.children() {
+                    if child
+                        .value()
+                        .as_element()
+                        .is_some_and(|el| is_block_tag(el.name()))
+                    {
+                        if !pending.is_empty() {
+                            push_paragraph(blocks, std::mem::take(&mut pending));
+                        }
+                        collect_blocks(
+                            nested_style,
+                            child,
+                            depth + 1,
+                            in_table_cell,
+                            blocks,
+                            unsupported,
+                        );
+                    } else if !matches!(child.value(), Node::Text(t) if t.trim().is_empty() && pending.is_empty())
+                    {
+                        collect_inlines(child, nested_style, depth + 1, &mut pending, unsupported);
+                    }
+                }
+                if !pending.is_empty() {
+                    push_paragraph(blocks, pending);
+                }
+            }
+            "pre" => {
+                let mut pre_style = element_style(style, element);
+                pre_style.preserve_newlines = true;
+                let mut inlines = Vec::new();
+                for child in node.children() {
+                    collect_inlines(child, pre_style, depth + 1, &mut inlines, unsupported);
+                }
+                push_paragraph(blocks, inlines);
             }
             "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
                 let mut inlines = Vec::new();
                 for child in node.children() {
-                    collect_inlines(child, TextStyle::default(), &mut inlines, unsupported);
+                    collect_inlines(
+                        child,
+                        element_style(style, element),
+                        depth + 1,
+                        &mut inlines,
+                        unsupported,
+                    );
                 }
                 push_paragraph(blocks, inlines);
             }
-            "ul" => collect_list(node, false, blocks, unsupported),
-            "ol" => collect_list(node, true, blocks, unsupported),
-            "table" => blocks.push(PaperBlock::Table(parse_table(node, unsupported))),
+            "ul" => collect_list(
+                element_style(style, element),
+                node,
+                false,
+                depth + 1,
+                in_table_cell,
+                blocks,
+                unsupported,
+            ),
+            "ol" => collect_list(
+                element_style(style, element),
+                node,
+                true,
+                depth + 1,
+                in_table_cell,
+                blocks,
+                unsupported,
+            ),
+            "table" if in_table_cell => {
+                unsupported.push("暂不支持表格中嵌套表格".to_owned());
+            }
+            "table" => blocks.push(PaperBlock::Table(parse_table(
+                element_style(style, element),
+                node,
+                depth + 1,
+                unsupported,
+            ))),
             "script" | "style" | "iframe" | "object" | "embed" => {
                 unsupported.push(format!("不支持的 HTML 元素 <{}>", element.name()));
             }
             _ => {
                 let mut inlines = Vec::new();
-                collect_inlines(node, TextStyle::default(), &mut inlines, unsupported);
+                collect_inlines(node, style, depth + 1, &mut inlines, unsupported);
                 push_paragraph(blocks, inlines);
             }
         },
         _ => {
             for child in node.children() {
-                collect_blocks(child, blocks, unsupported);
+                collect_blocks(style, child, depth + 1, in_table_cell, blocks, unsupported);
             }
         }
     }
 }
 
 fn collect_list(
+    style: TextStyle,
     node: NodeRef<'_, Node>,
     ordered: bool,
+    depth: usize,
+    in_table_cell: bool,
     blocks: &mut Vec<PaperBlock>,
     unsupported: &mut Vec<String>,
 ) {
-    let mut index = 0usize;
+    if depth > MAX_HTML_NESTING_DEPTH {
+        record_depth_limit(unsupported);
+        return;
+    }
+    let Some(list) = node.value().as_element() else {
+        return;
+    };
+    let inherited = crate::rich_style::list_marker(list.attr("style"), list.attr("type"))
+        .unwrap_or(if ordered { "1" } else { "disc" });
+    let reversed = list.attr("reversed").is_some();
+    let mut index = list
+        .attr("start")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or_else(|| {
+            if reversed {
+                node.children()
+                    .filter(|c| c.value().as_element().is_some_and(|e| e.name() == "li"))
+                    .count() as i32
+            } else {
+                1
+            }
+        });
     for child in node.children() {
-        let Node::Element(element) = child.value() else {
+        let Some(element) = child.value().as_element().filter(|e| e.name() == "li") else {
             continue;
         };
-        if element.name() != "li" {
-            continue;
+        if let Some(value) = element.attr("value").and_then(|v| v.trim().parse().ok()) {
+            index = value;
         }
-        index += 1;
-        let mut inlines = vec![PaperInline::Text(PaperTextRun {
-            text: if ordered {
-                format!("{index}. ")
-            } else {
-                "• ".to_owned()
-            },
-            ..PaperTextRun::default()
-        })];
+        let marker = crate::rich_style::list_marker(element.attr("style"), element.attr("type"))
+            .unwrap_or(inherited);
+        let prefix = match marker {
+            "disc" => "• ".into(),
+            "circle" => "○ ".into(),
+            "square" => "▪ ".into(),
+            "none" => String::new(),
+            "1" | "01" | "a" | "A" | "i" | "I" => {
+                let fmt = match marker {
+                    "01" => "decimalZero",
+                    "a" => "lowerLetter",
+                    "A" => "upperLetter",
+                    "i" => "lowerRoman",
+                    "I" => "upperRoman",
+                    _ => "decimal",
+                };
+                format!(
+                    "{}. ",
+                    super::numbering::number(index, fmt).unwrap_or_else(|_| index.to_string())
+                )
+            }
+            _ => {
+                unsupported.push("暂不能还原此列表标记".into());
+                String::new()
+            }
+        };
+        index = index.saturating_add(if reversed { -1 } else { 1 });
+        let li_style = element_style(style, element);
+        let mut pending_prefix = Some(prefix);
+        let mut inlines: Vec<PaperInline> = Vec::new();
+        let flush_inlines = |pending_prefix: &mut Option<String>,
+                             inlines: &mut Vec<PaperInline>,
+                             blocks: &mut Vec<PaperBlock>| {
+            if !inlines.is_empty() {
+                let mut paragraph = Vec::with_capacity(inlines.len() + 1);
+                if let Some(prefix_text) = pending_prefix.take() {
+                    paragraph.push(PaperInline::Text(PaperTextRun {
+                        text: prefix_text,
+                        ..Default::default()
+                    }));
+                }
+                paragraph.append(inlines);
+                push_paragraph(blocks, paragraph);
+            }
+        };
         for grandchild in child.children() {
-            collect_inlines(grandchild, TextStyle::default(), &mut inlines, unsupported);
+            if let Some(child_el) = grandchild.value().as_element() {
+                if matches!(child_el.name(), "ol" | "ul") {
+                    flush_inlines(&mut pending_prefix, &mut inlines, blocks);
+                    if let Some(prefix_text) = pending_prefix.take()
+                        && !prefix_text.is_empty()
+                    {
+                        push_paragraph(
+                            blocks,
+                            vec![PaperInline::Text(PaperTextRun {
+                                text: prefix_text,
+                                ..Default::default()
+                            })],
+                        );
+                    }
+                    collect_list(
+                        element_style(li_style, child_el),
+                        grandchild,
+                        child_el.name() == "ol",
+                        depth + 1,
+                        in_table_cell,
+                        blocks,
+                        unsupported,
+                    );
+                } else if child_el.name() == "table" {
+                    if in_table_cell {
+                        unsupported.push("暂不支持表格中嵌套表格".to_owned());
+                        continue;
+                    }
+                    flush_inlines(&mut pending_prefix, &mut inlines, blocks);
+                    if let Some(prefix_text) = pending_prefix.take()
+                        && !prefix_text.is_empty()
+                    {
+                        push_paragraph(
+                            blocks,
+                            vec![PaperInline::Text(PaperTextRun {
+                                text: prefix_text,
+                                ..Default::default()
+                            })],
+                        );
+                    }
+                    blocks.push(PaperBlock::Table(parse_table(
+                        element_style(li_style, child_el),
+                        grandchild,
+                        depth + 1,
+                        unsupported,
+                    )));
+                } else if is_block_tag(child_el.name()) {
+                    flush_inlines(&mut pending_prefix, &mut inlines, blocks);
+                    let mut child_blocks = Vec::new();
+                    collect_blocks(
+                        li_style,
+                        grandchild,
+                        depth + 1,
+                        in_table_cell,
+                        &mut child_blocks,
+                        unsupported,
+                    );
+                    if let Some(prefix_text) = pending_prefix.take() {
+                        if let Some(PaperBlock::Paragraph(first_para)) = child_blocks.first_mut() {
+                            first_para.inlines.insert(
+                                0,
+                                PaperInline::Text(PaperTextRun {
+                                    text: prefix_text,
+                                    ..Default::default()
+                                }),
+                            );
+                        } else if !prefix_text.is_empty() {
+                            push_paragraph(
+                                blocks,
+                                vec![PaperInline::Text(PaperTextRun {
+                                    text: prefix_text,
+                                    ..Default::default()
+                                })],
+                            );
+                        }
+                    }
+                    blocks.extend(child_blocks);
+                } else {
+                    collect_inlines(grandchild, li_style, depth + 1, &mut inlines, unsupported);
+                }
+            } else if !matches!(grandchild.value(), Node::Text(t) if t.trim().is_empty() && inlines.is_empty())
+            {
+                collect_inlines(grandchild, li_style, depth + 1, &mut inlines, unsupported);
+            }
         }
-        push_paragraph(blocks, inlines);
+        flush_inlines(&mut pending_prefix, &mut inlines, blocks);
+        if let Some(prefix_text) = pending_prefix.take() {
+            push_paragraph(
+                blocks,
+                vec![PaperInline::Text(PaperTextRun {
+                    text: prefix_text,
+                    ..Default::default()
+                })],
+            );
+        }
     }
 }
 
-fn parse_table(node: NodeRef<'_, Node>, unsupported: &mut Vec<String>) -> PaperTable {
+fn parse_table(
+    style: TextStyle,
+    node: NodeRef<'_, Node>,
+    depth: usize,
+    unsupported: &mut Vec<String>,
+) -> PaperTable {
     let mut rows = Vec::new();
-    collect_table_rows(node, &mut rows, unsupported);
+    collect_table_rows(style, node, depth + 1, &mut rows, unsupported);
     let width_px = node.value().as_element().and_then(|element| {
         table_pixel_attribute(element.attr("data-table-width"))
             .or_else(|| pixel_style(element.attr("style"), "width"))
@@ -236,10 +514,16 @@ fn parse_table(node: NodeRef<'_, Node>, unsupported: &mut Vec<String>) -> PaperT
 }
 
 fn collect_table_rows(
+    style: TextStyle,
     node: NodeRef<'_, Node>,
+    depth: usize,
     rows: &mut Vec<PaperTableRow>,
     unsupported: &mut Vec<String>,
 ) {
+    if depth > MAX_HTML_NESTING_DEPTH {
+        record_depth_limit(unsupported);
+        return;
+    }
     for child in node.children() {
         let Some(element) = child.value().as_element() else {
             continue;
@@ -256,7 +540,14 @@ fn collect_table_rows(
                     }
                     let mut blocks = Vec::new();
                     for cell_child in cell_node.children() {
-                        collect_blocks(cell_child, &mut blocks, unsupported);
+                        collect_blocks(
+                            element_style(element_style(style, element), cell_element),
+                            cell_child,
+                            depth + 1,
+                            true,
+                            &mut blocks,
+                            unsupported,
+                        );
                     }
                     if blocks.is_empty() {
                         blocks.push(PaperBlock::Paragraph(PaperParagraph::default()));
@@ -280,7 +571,13 @@ fn collect_table_rows(
                 }
             }
             "table" => unsupported.push("暂不支持表格中嵌套表格".to_owned()),
-            _ => collect_table_rows(child, rows, unsupported),
+            _ => collect_table_rows(
+                element_style(style, element),
+                child,
+                depth + 1,
+                rows,
+                unsupported,
+            ),
         }
     }
 }
@@ -312,12 +609,49 @@ fn push_paragraph(blocks: &mut Vec<PaperBlock>, inlines: Vec<PaperInline>) {
     blocks.push(PaperBlock::Paragraph(PaperParagraph { inlines }));
 }
 
+fn element_style(mut style: TextStyle, element: &scraper::node::Element) -> TextStyle {
+    let decoration = crate::rich_style::text_decoration(element.name(), element.attr("style"));
+    if let Some(bold) = decoration.bold {
+        style.bold = bold;
+    }
+    if let Some(italic) = decoration.italic {
+        style.italic = italic;
+    }
+    if let Some(strike) = decoration.strike_explicit {
+        style.strike = strike;
+    }
+    if let Some(line) = decoration.underline {
+        style.underline = true;
+        style.underline_style = Some(line);
+    } else if decoration.underline_explicit {
+        style.underline = false;
+        style.underline_style = None;
+    }
+    match element.name() {
+        "sup" => {
+            style.superscript = true;
+            style.subscript = false;
+        }
+        "sub" => {
+            style.subscript = true;
+            style.superscript = false;
+        }
+        _ => {}
+    }
+    style
+}
+
 fn collect_inlines(
     node: NodeRef<'_, Node>,
     style: TextStyle,
+    depth: usize,
     output: &mut Vec<PaperInline>,
     unsupported: &mut Vec<String>,
 ) {
+    if depth > MAX_HTML_NESTING_DEPTH {
+        record_depth_limit(unsupported);
+        return;
+    }
     match node.value() {
         Node::Text(text) => push_text(output, text, style),
         Node::Element(element) => {
@@ -339,8 +673,11 @@ fn collect_inlines(
             match name {
                 "img" => match element.attr("data-resource-id").map(str::trim) {
                     Some(resource_id) if !resource_id.is_empty() => {
+                        let normalized_id = uuid::Uuid::parse_str(resource_id)
+                            .map(|parsed| parsed.to_string())
+                            .unwrap_or_else(|_| resource_id.to_ascii_lowercase());
                         output.push(PaperInline::Image(PaperImage {
-                            resource_id: resource_id.to_owned(),
+                            resource_id: normalized_id,
                             width_px: pixel_attribute(element.attr("width")),
                             height_px: pixel_attribute(element.attr("height")),
                             alt: element.attr("alt").unwrap_or("题目图片").to_owned(),
@@ -357,25 +694,16 @@ fn collect_inlines(
                     unsupported.push(format!("不允许导出的 HTML 元素 <{name}>"));
                 }
                 _ => {
-                    let mut nested = style;
-                    match name {
-                        "strong" | "b" => nested.bold = true,
-                        "em" | "i" => nested.italic = true,
-                        "u" => nested.underline = true,
-                        "s" | "strike" | "del" => nested.strike = true,
-                        "sup" => nested.superscript = true,
-                        "sub" => nested.subscript = true,
-                        _ => {}
-                    }
+                    let nested = element_style(style, element);
                     for child in node.children() {
-                        collect_inlines(child, nested, output, unsupported);
+                        collect_inlines(child, nested, depth + 1, output, unsupported);
                     }
                 }
             }
         }
         _ => {
             for child in node.children() {
-                collect_inlines(child, style, output, unsupported);
+                collect_inlines(child, style, depth + 1, output, unsupported);
             }
         }
     }
@@ -401,10 +729,26 @@ fn push_text(output: &mut Vec<PaperInline>, text: &str, style: TextStyle) {
     if text.is_empty() {
         return;
     }
+    if style.preserve_newlines && text.contains(['\n', '\r']) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut lines = normalized.split('\n').peekable();
+        let mut plain_style = style;
+        plain_style.preserve_newlines = false;
+        while let Some(line) = lines.next() {
+            if !line.is_empty() {
+                push_text(output, line, plain_style);
+            }
+            if lines.peek().is_some() {
+                output.push(PaperInline::LineBreak);
+            }
+        }
+        return;
+    }
     if let Some(PaperInline::Text(previous)) = output.last_mut()
         && previous.bold == style.bold
         && previous.italic == style.italic
         && previous.underline == style.underline
+        && previous.underline_style == style.underline_style
         && previous.strike == style.strike
         && previous.superscript == style.superscript
         && previous.subscript == style.subscript
@@ -417,6 +761,7 @@ fn push_text(output: &mut Vec<PaperInline>, text: &str, style: TextStyle) {
         bold: style.bold,
         italic: style.italic,
         underline: style.underline,
+        underline_style: style.underline_style,
         strike: style.strike,
         superscript: style.superscript,
         subscript: style.subscript,
@@ -426,6 +771,31 @@ fn push_text(output: &mut Vec<PaperInline>, text: &str, style: TextStyle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_marks_reach_exported_runs_in_paragraphs_lists_and_tables() {
+        let html = r#"<p style="text-decoration:underline double !important;text-decoration:none">标题</p><ul style="font-weight:bold"><li>列表</li></ul><table style="text-decoration:line-through"><tr><td>单元格</td></tr></table>"#;
+        let r = parse_rich_content(html, "");
+        let PaperBlock::Paragraph(p) = &r.content.blocks[0] else {
+            panic!("paragraph")
+        };
+        assert!(matches!(&p.inlines[0],PaperInline::Text(t) if t.underline_style==Some("double")));
+        let PaperBlock::Paragraph(p) = &r.content.blocks[1] else {
+            panic!("list")
+        };
+        assert!(
+            p.inlines
+                .iter()
+                .any(|i| matches!(i,PaperInline::Text(t) if t.text=="列表" && t.bold))
+        );
+        let PaperBlock::Table(table) = &r.content.blocks[2] else {
+            panic!("table")
+        };
+        let PaperBlock::Paragraph(p) = &table.rows[0].cells[0].blocks[0] else {
+            panic!("cell")
+        };
+        assert!(matches!(&p.inlines[0],PaperInline::Text(t) if t.strike));
+    }
 
     #[test]
     fn parses_formula_and_managed_image_dimensions() {
@@ -462,5 +832,58 @@ mod tests {
     fn rejects_unmanaged_image() {
         let parsed = parse_rich_content(r#"<p><img src="https://example.invalid/a.png"></p>"#, "");
         assert_eq!(parsed.unsupported, vec!["发现没有受管资源 ID 的图片"]);
+    }
+
+    #[test]
+    fn rejects_nested_tables_inside_table_cells_and_cell_lists() {
+        let direct = parse_rich_content(
+            "<table><tbody><tr><td><table><tr><td>inner</td></tr></table></td></tr></tbody></table>",
+            "",
+        );
+        assert!(
+            direct
+                .unsupported
+                .iter()
+                .any(|item| item == "暂不支持表格中嵌套表格"),
+            "<td> 内直接嵌套 <table> 必须被拒收：{:?}",
+            direct.unsupported
+        );
+        let PaperBlock::Table(table) = &direct.content.blocks[0] else {
+            panic!("outer table should exist");
+        };
+        assert!(
+            table.rows[0].cells[0]
+                .blocks
+                .iter()
+                .all(|block| !matches!(block, PaperBlock::Table(_))),
+            "单元格内不得残留嵌套 PaperBlock::Table"
+        );
+        assert!(matches!(
+            table.rows[0].cells[0].blocks.last(),
+            Some(PaperBlock::Paragraph(_))
+        ));
+
+        let via_list = parse_rich_content(
+            "<table><tbody><tr><td><ul><li><table><tr><td>inner</td></tr></table></li></ul></td></tr></tbody></table>",
+            "",
+        );
+        assert!(
+            via_list
+                .unsupported
+                .iter()
+                .any(|item| item == "暂不支持表格中嵌套表格"),
+            "<td><ul><li><table> 嵌套表格必须被拒收：{:?}",
+            via_list.unsupported
+        );
+        let PaperBlock::Table(list_table) = &via_list.content.blocks[0] else {
+            panic!("outer table should exist");
+        };
+        assert!(
+            list_table.rows[0].cells[0]
+                .blocks
+                .iter()
+                .all(|block| !matches!(block, PaperBlock::Table(_))),
+            "列表路径下的单元格同样不得残留嵌套 PaperBlock::Table"
+        );
     }
 }

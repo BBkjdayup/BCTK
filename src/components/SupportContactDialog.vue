@@ -52,14 +52,14 @@ async function copy(value: string, label: string) {
 
 <style scoped>
 .support-contact-content { display: flex; align-items: center; gap: 28px; }
-.support-contact-qr { width: 260px; flex: 0 0 260px; padding: 6px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; }
-.support-contact-qr img { display: block; width: 100%; height: auto; border-radius: 8px; }
+.support-contact-qr { width: 260px; flex: 0 0 260px; padding: 8px; background: var(--tk-paper-bg); border: 1px solid var(--tk-border-base); border-radius: var(--tk-radius-md); }
+.support-contact-qr img { display: block; width: 100%; height: auto; border-radius: var(--tk-radius-sm); }
 .support-contact-details { flex: 1; min-width: 0; }
-.support-contact-details h3 { margin: 0 0 24px; color: #1f2937; font-size: 19px; font-weight: 600; }
+.support-contact-details h3 { margin: 0 0 24px; color: var(--tk-ink-primary); font-size: 19px; font-weight: 600; }
 .support-contact-field { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; margin-bottom: 20px; }
-.support-contact-field > span { font-size: 12px; color: #64748b; }
-.support-contact-field strong { font-size: 14px; font-weight: 500; color: #1f2937; overflow-wrap: anywhere; user-select: text; }
-.support-contact-hint { margin: 4px 0 0; color: #64748b; font-size: 12px; line-height: 1.7; }
-.support-contact-error { margin-bottom: 16px; padding: 8px 12px; background: #fff7ed; color: #9a3412; font-size: 12px; border-radius: 6px; }
+.support-contact-field > span { font-size: var(--tk-text-xs); color: var(--tk-ink-muted); }
+.support-contact-field strong { font-size: var(--tk-text-base); font-weight: 600; color: var(--tk-ink-primary); overflow-wrap: anywhere; user-select: text; }
+.support-contact-hint { margin: 4px 0 0; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); line-height: 1.7; }
+.support-contact-error { margin-bottom: 16px; padding: 8px 12px; border: 1px solid var(--tk-warning-border); background: var(--tk-warning-soft); color: var(--tk-warning); font-size: var(--tk-text-xs); border-radius: var(--tk-radius-xs); }
 @media (max-width: 620px) { .support-contact-content { flex-direction: column; gap: 20px; } .support-contact-qr { width: 250px; flex-basis: auto; } .support-contact-details { width: 100%; } }
 </style>

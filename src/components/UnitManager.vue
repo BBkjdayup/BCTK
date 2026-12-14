@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
+import { useLifecycleGuard } from '../composables/useLifecycleGuard'
+import { useTaxonomyActions } from '../composables/useTaxonomyActions'
 import type { Chapter, Unit } from '../types/domain'
 import { useAppStore } from '../stores/app'
-import { askForName, normalizeName } from '../utils/taxonomyNamePrompt'
 import { buildTaxonomyOrderItems } from '../utils/taxonomyOrder'
 import { errorMessage } from '../services/errors'
 
@@ -13,36 +14,27 @@ const props = defineProps<{ chapter?: Chapter }>()
 const appStore = useAppStore()
 const list = ref<HTMLElement>()
 const busy = ref(false)
+const lifecycle = useLifecycleGuard()
+const { promptCreateUnit, promptRenameUnit, confirmDeleteUnit } = useTaxonomyActions({ busy, lifecycle })
 const units = computed(() => [...(props.chapter?.units ?? [])].sort((a, b) => a.sortOrder - b.sortOrder))
 let sortable: Sortable | null = null
 
 async function rename(unit?: Unit) {
   const chapter = props.chapter
-  if (!chapter || busy.value) return
-  const name = await askForName(unit ? '编辑单元' : `在“${chapter.name}”中新增单元`, unit?.name ?? '', 100)
-  if (!name || (unit && normalizeName(name) === normalizeName(unit.name))) return
-  if (chapter.units?.some((item) => item.id !== unit?.id && normalizeName(item.name) === normalizeName(name))) {
-    ElMessage.warning('该章节已经存在同名单元')
-    return
+  if (!chapter) return
+  if (unit) {
+    await promptRenameUnit(chapter, unit, {
+      promptTitle: '编辑单元',
+      successMessage: '单元已更新',
+      errorFallback: '保存单元失败',
+    })
+  } else {
+    await promptCreateUnit(chapter, { errorFallback: '保存单元失败' })
   }
-  busy.value = true
-  try {
-    if (unit) await appStore.updateUnit(unit.id, name)
-    else await appStore.createUnit(chapter.id, name)
-    ElMessage.success(unit ? '单元已更新' : '单元已新增')
-  } catch (reason) { ElMessage.error(errorMessage(reason, '保存单元失败')) }
-  finally { busy.value = false }
 }
 
 async function remove(unit: Unit) {
-  if (busy.value) return
-  if (unit.questionCount) { ElMessage.warning('请先移走单元中的题目'); return }
-  try { await ElMessageBox.confirm(`确定删除单元“${unit.name}”吗？`, '删除单元', { type: 'warning' }) }
-  catch { return }
-  busy.value = true
-  try { await appStore.deleteUnit(unit.id); ElMessage.success('单元已删除') }
-  catch (reason) { ElMessage.error(errorMessage(reason, '删除单元失败')) }
-  finally { busy.value = false }
+  await confirmDeleteUnit(unit, { warnWhenBlocked: true })
 }
 
 async function saveOrder() {
@@ -53,16 +45,19 @@ async function saveOrder() {
   const items = buildTaxonomyOrderItems(control.toArray(), original)
   if (!items) { control.sort(original); ElMessage.warning('单元列表已变化，请重新排序'); return }
   busy.value = true
-  try { await appStore.saveUnitOrder(chapter.id, items); ElMessage.success('单元顺序已保存') }
+  try { await appStore.saveUnitOrder(chapter.id, items); if (lifecycle.isActive()) ElMessage.success('单元顺序已保存') }
   catch (reason) {
-    if (props.chapter?.id === chapter.id) control.sort(original)
+    if (lifecycle.isActive() && props.chapter?.id === chapter.id && sortable === control) {
+      try { control.sort(original) } catch {}
+    }
     await appStore.refreshTaxonomy()
-    ElMessage.error(errorMessage(reason, '保存排序失败'))
+    if (lifecycle.isActive()) ElMessage.error(errorMessage(reason, '保存排序失败'))
   } finally { busy.value = false }
 }
 
 async function initializeSort() {
   await nextTick()
+  if (!lifecycle.isActive()) return
   sortable?.destroy()
   sortable = list.value ? new Sortable(list.value, {
     dataIdAttr: 'data-unit-id', animation: 180, draggable: '.unit-row', handle: '.unit-drag',
@@ -98,17 +93,17 @@ onBeforeUnmount(() => { sortable?.destroy(); sortable = null })
 
 <style scoped>
 .unit-panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.unit-heading { min-height: 75px; padding: 12px; display: flex; align-items: center; gap: 8px; justify-content: space-between; border-bottom: 1px solid var(--border); }
+.unit-heading { min-height: 75px; padding: 12px; display: flex; align-items: center; gap: 8px; justify-content: space-between; border-bottom: 1px solid var(--tk-border-subtle); }
 .unit-heading > div { min-width: 0; }
-.unit-heading h2 { margin: 0 0 5px; font-size: 15px; }
-.unit-heading span { display: block; color: #64748b; font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.unit-heading h2 { margin: 0 0 5px; color: var(--tk-ink-primary); font-size: 15px; }
+.unit-heading span { display: block; color: var(--tk-ink-muted); font-size: var(--tk-text-xs); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .unit-list { overflow: auto; }
-.unit-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 42px 68px; align-items: center; gap: 5px; padding: 13px 10px; border-bottom: 1px solid #edf1f5; font-size: 12px; }
-.unit-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.unit-drag { cursor: grab; color: #94a3b8; }
-.unit-count { font-size: 11px; color: #64748b; }
+.unit-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 42px 68px; align-items: center; gap: 5px; padding: 13px 10px; border-bottom: 1px solid var(--tk-border-subtle); color: var(--tk-ink-secondary); font-size: var(--tk-text-xs); }
+.unit-row strong { overflow: hidden; color: var(--tk-ink-primary); text-overflow: ellipsis; white-space: nowrap; }
+.unit-drag { cursor: grab; color: var(--tk-ink-subtle); }
+.unit-count { font-size: var(--tk-text-xs); color: var(--tk-ink-muted); font-variant-numeric: tabular-nums; }
 .unit-actions { display: flex; }
 .unit-actions .el-button + .el-button { margin-left: 6px; }
-.unit-empty { padding: 60px 20px; text-align: center; font-size: 12px; color: #64748b; line-height: 1.8; }
-.unit-note { margin: auto 12px 12px; padding-top: 16px; font-size: 11px; line-height: 1.8; color: #64748b; }
+.unit-empty { padding: 60px 20px; text-align: center; font-size: var(--tk-text-xs); color: var(--tk-ink-muted); line-height: 1.8; }
+.unit-note { margin: auto 12px 12px; padding-top: 16px; font-size: var(--tk-text-xs); line-height: 1.8; color: var(--tk-ink-muted); }
 </style>

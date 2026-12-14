@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   DocumentQuestionDraftPayload,
   Paper,
   QuestionDraft,
   QuestionFilters,
   RandomDrawUsageFilter,
+  RichContent,
   WordImportDraftPayload,
 } from '../types/domain'
 
@@ -53,6 +54,8 @@ const wordImportDraftPayload = (): WordImportDraftPayload => {
     }],
   }
 }
+
+beforeAll(async () => { await import('./mockBackend') }, 20000)
 
 beforeEach(() => {
   localStorage.clear()
@@ -258,6 +261,131 @@ describe('mockBackend', () => {
       contentVersion: first!.contentVersion + 1,
     })
     expect(updated?.tags.map((tag) => tag.id)).toEqual(['tag-thinking'])
+  })
+
+  it('keeps two different literal correct choices out of the exact duplicate group', async () => {
+    const { mockBackend } = await import('./mockBackend')
+    const rich = (text: string) => ({ schemaVersion: 1 as const, html: '<p>' + text + '</p>', plainText: text })
+    const q = (await mockBackend.getQuestion('question-1'))!
+    const draft: QuestionDraft = { type:'single_choice', subjectId:q.subjectId, chapterId:q.chapterId, tagIds:[],
+      stem:rich('选择给定的英文词组'), options:['AB CD','ABCD'].map((text,position) => ({id:crypto.randomUUID(),position,content:rich(text)})),
+      answer:rich('AB CD'), explanation:rich('') }
+    await mockBackend.saveQuestion(draft)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    expect((await mockBackend.checkQuestionDuplicate({...draft, answer:rich('ABCD')})).status).not.toBe('exact')
+  })
+
+  it.each(['stem','answer'] as const)('preserves case in the exact %s of a short-answer question', async field => {
+    const { mockBackend } = await import('./mockBackend')
+    const q=(await mockBackend.getQuestion('question-1'))!
+    const rich=(text:string)=>({schemaVersion:1 as const,html:'<p>'+text+'</p>',plainText:text})
+    const draft:QuestionDraft={type:'short_answer',subjectId:q.subjectId,chapterId:q.chapterId,tagIds:[],
+      stem:rich('请写出下列化学式的名称 Co'),answer:rich('Co'),options:[],explanation:rich('')}
+    await mockBackend.saveQuestion(draft)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    const changed={...draft,[field]:rich(draft[field].plainText.replace('Co','CO'))}
+    expect((await mockBackend.checkQuestionDuplicate(changed)).status).toBe('suspected')
+  })
+
+  it('compares option spelling across questions for an unchanged letter key', async () => {
+    const { mockBackend } = await import('./mockBackend')
+    const q = (await mockBackend.getQuestion('question-1'))!
+    const rich = (text: string) => ({ schemaVersion:1 as const, html:'<p>'+text+'</p>', plainText:text })
+    const draft: QuestionDraft = {type:'single_choice', subjectId:q.subjectId,chapterId:q.chapterId,tagIds:[],
+      stem:rich('请选择标签上的化学物质'),options:['Co','Cu'].map((v,position)=>({id:crypto.randomUUID(),position,content:rich(v)})),
+      answer:rich('A'),explanation:rich('')}
+    await mockBackend.saveQuestion(draft)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    draft.options[0]!.content = rich('CO')
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).not.toBe('exact')
+  })
+
+  it.each([['AB CD','ABCD'], ['NaCl','NACL']])('distinguishes a swapped answer A for %s and %s', async (first, second) => {
+    const { mockBackend } = await import('./mockBackend')
+    const q = (await mockBackend.getQuestion('question-1'))!
+    const rich = (text: string) => ({schemaVersion:1 as const, html:'<p>'+text+'</p>', plainText:text})
+    const draft: QuestionDraft = {type:'single_choice', subjectId:q.subjectId, chapterId:q.chapterId, tagIds:[],
+      stem:rich('选择标签所示的印刷名称'), answer:rich('A'), explanation:rich(''),
+      options:[first, second].map((text,position) => ({id:crypto.randomUUID(),position,content:rich(text)}))}
+    await mockBackend.saveQuestion(draft)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    const swapped = draft.options.map((o, i) => ({...o, content:draft.options[1-i]!.content}))
+    expect((await mockBackend.checkQuestionDuplicate({...draft, options:swapped})).status).toBe('suspected')
+  })
+
+  it('preserves mathematical signs in exact identities and validates explicit choice keys before saving', async () => {
+    const { mockBackend } = await import('./mockBackend')
+    const rich = (text: string) => ({ schemaVersion: 1 as const, html: '<p>' + text + '</p>', plainText: text })
+    const source = (await mockBackend.getQuestion('question-1'))!
+    const draft: QuestionDraft = { type:'single_choice', stem:rich('选择给定的数学量'),answer:rich('A'),explanation:rich(''),
+      subjectId:source.subjectId,chapterId:source.chapterId,tagIds:[],options:['x²','y'].map((text,position) =>
+        ({id:crypto.randomUUID(),position,content:rich(text)})) }
+    const saved = await mockBackend.saveQuestion(draft)
+    for (const text of ['x₂', 'x2', 'Ｘ²']) {
+      const other = structuredClone(draft)
+      other.options[0]!.content = rich(text)
+      expect((await mockBackend.checkQuestionDuplicate(other)).status).not.toBe('exact')
+    }
+    draft.options[0]!.content = rich('ｘ²')
+    expect((await mockBackend.checkQuestionDuplicate(draft)).candidate?.id).toBe(saved.id)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    draft.answer = rich('Ｃ')
+    await expect(mockBackend.saveQuestion(draft)).rejects.toMatchObject({ message:expect.stringContaining('不存在的选项') })
+    draft.answer = { ...rich('AB'), html:'<p><span data-latex="AB">AB</span></p>' }
+    await expect(mockBackend.saveQuestion(draft)).resolves.toMatchObject({ answer:{plainText:'AB'} })
+  })
+
+  it('preserves word boundaries, string prefixes and the start of numbered lists', async () => {
+    const { richContentIdentity } = await import('../utils/richContentIdentity')
+    const key = (html:string) => richContentIdentity({schemaVersion:1,html,plainText:''},()=>undefined).key
+    for (const [a,b] of [["len(r'a b')","len(r'ab')"],["len(F' a')","len(F'a')"],['now here','nowhere'],
+      ['<ol start="3"><li>步骤</li></ol>','<ol start="8"><li>步骤</li></ol>']]) {
+      expect(key(a!)).not.toBe(key(b!))
+    }
+    expect(key('<ol><li>x</li></ol>')).toBe(key('<ol start="1"><li>x</li></ol>'))
+  })
+
+  it('distinguishes quoted spacing in stems and reference answers across inline marks', async () => {
+    const {mockBackend} = await import('./mockBackend')
+    const rich = (text:string) => ({schemaVersion:1 as const,html:'<p>'+text+'</p>',plainText:text})
+    const source = (await mockBackend.getQuestion('question-1'))!
+    const draft: QuestionDraft = {type:'short_answer', subjectId:source.subjectId, chapterId:source.chapterId, tagIds:[],
+      stem:rich('解释调用 len("a b") 的输出。'), answer:rich('"A B"'), explanation:rich(''), options:[]}
+    await mockBackend.saveQuestion(draft)
+    const splitStem = (html: string) => ({...draft, stem:{...draft.stem, html}})
+    expect((await mockBackend.checkQuestionDuplicate(splitStem('<p>解释调用 len("a<span> b</span>") 的输出。</p>'))).status).toBe('exact')
+    expect((await mockBackend.checkQuestionDuplicate(splitStem('<p>解释调用 len("a<strong> b</strong>") 的输出。</p>'))).status).toBe('suspected')
+    for (const changes of [{stem:rich('解释调用 len("ab") 的输出。')},{answer:rich('"AB"')}]) {
+      expect((await mockBackend.checkQuestionDuplicate({...draft,...changes})).status).toBe('suspected')
+    }
+  })
+  it('uses editor JSON marks to distinguish superscript and subscript without HTML', async () => {
+    const {mockBackend} = await import('./mockBackend')
+    const source = (await mockBackend.getQuestion('question-1'))!
+    const marked = (type: string): RichContent => ({schemaVersion:2,editor:'tiptap',editorVersion:'3.31.0',html:'',plainText:'x2',
+      document:{type:'doc',content:[{type:'paragraph',content:[{type:'text',text:'x'},{type:'text',text:'2',marks:[{type}]}]}]}})
+    const draft: QuestionDraft = {type:'single_choice',subjectId:source.subjectId,chapterId:source.chapterId,tagIds:[],stem:source.stem,
+      answer:{schemaVersion:1,html:'<p>A</p>',plainText:'A'},explanation:source.explanation,
+      options:[{id:crypto.randomUUID(),position:0,content:marked('superscript')},{id:crypto.randomUUID(),position:1,content:source.stem}]}
+    const saved = await mockBackend.saveQuestion(draft)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).candidate?.id).toBe(saved.id)
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    draft.options[0]!.content.html = '   '
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    draft.options[0]!.content.html = ''
+    const reordered = {type:'doc',content:[{content:[{text:'x',type:'text'},{marks:[{type:'superscript'}],text:'2',type:'text'}],type:'paragraph'}]}
+    draft.options[0]!.content.document = reordered
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).toBe('exact')
+    reordered.content[0]!.content.reverse()
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).not.toBe('exact')
+    draft.options[0]!.content = marked('subscript')
+    expect((await mockBackend.checkQuestionDuplicate(draft)).status).not.toBe('exact')
+    const stale = structuredClone(draft)
+    stale.options[0]!.content = { ...marked('superscript'), html:'<p>x2</p>' }
+    await mockBackend.saveQuestion(stale)
+    stale.options[0]!.content = { ...marked('subscript'), html:'<p>x2</p>' }
+    expect((await mockBackend.checkQuestionDuplicate(stale)).status).toBe('suspected')
+
   })
 
   it('detects exact and suspected duplicates and excludes the question being edited', async () => {
@@ -1214,5 +1342,83 @@ describe('mockBackend', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('persists and conditionally clears browser preview paper recovery checkpoints', async () => {
+    const { backend } = await import('./backend')
+    const draftPaper: Paper = {
+      id: 'paper-recovery-preview',
+      title: '预览恢复测试试卷',
+      compositionMode: 'manual',
+      generationConfig: null,
+      status: 'draft',
+      exportContentMode: 'paper_only',
+      subjectSummaryText: '数学',
+      rowVersion: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      items: [],
+    }
+
+    expect(await backend.getPaperRecovery()).toBeNull()
+    const saved = await backend.savePaperRecovery(draftPaper)
+    expect(saved.paper.title).toBe('预览恢复测试试卷')
+    expect((await backend.getPaperRecovery())?.revision).toBe(saved.revision)
+
+    await backend.clearPaperRecovery('mismatch-revision')
+    expect((await backend.getPaperRecovery())?.revision).toBe(saved.revision)
+
+    await backend.clearPaperRecovery(saved.revision)
+    expect(await backend.getPaperRecovery()).toBeNull()
+  })
+
+  it('aligns restoreBuiltinTemplates default assignment and persistence with Rust backend (R-19)', async () => {
+    const { mockBackend } = await import('./mockBackend')
+    // 1. 初始空模板库调用恢复：补齐 2 套内置模板并因当前无默认模板而将 standard_exam 设为默认
+    const seeded = await mockBackend.restoreBuiltinTemplates()
+    expect(seeded.addedCount).toBe(2)
+    const seededExam = seeded.templates.find((item) => item.builtinKey === 'standard_exam')!
+    expect(seededExam.isDefault).toBe(true)
+    expect(seeded.templates.some((item) => item.builtinKey === 'classroom_quiz')).toBe(true)
+    expect((await mockBackend.getSettings()).defaultTemplateId).toBe(seededExam.id)
+
+    // 2. 内置模板已齐全（addedCount === 0）且当前无默认模板时，不强行覆盖 defaultTemplateId
+    const currentSettings = await mockBackend.getSettings()
+    await mockBackend.saveSettings({ ...currentSettings, defaultTemplateId: null })
+    const noOpRestore = await mockBackend.restoreBuiltinTemplates()
+    expect(noOpRestore.addedCount).toBe(0)
+    expect((await mockBackend.getSettings()).defaultTemplateId).toBeNull()
+    expect(noOpRestore.templates.some((item) => item.isDefault)).toBe(false)
+
+    // 3. 删除缺失内置模板且无默认模板时，恢复后补齐并将 standard_exam 设为默认并持久化
+    const standardExam = noOpRestore.templates.find((item) => item.builtinKey === 'standard_exam')!
+    await mockBackend.deleteTemplate(standardExam.id, standardExam.rowVersion)
+    const restored = await mockBackend.restoreBuiltinTemplates()
+    expect(restored.addedCount).toBe(1)
+    const restoredExam = restored.templates.find((item) => item.builtinKey === 'standard_exam')!
+    expect(restoredExam.isDefault).toBe(true)
+    expect((await mockBackend.getSettings()).defaultTemplateId).toBe(restoredExam.id)
+
+    // 重新加载模块验证已持久化到 localStorage
+    vi.resetModules()
+    const { mockBackend: reloaded } = await import('./mockBackend')
+    expect((await reloaded.getSettings()).defaultTemplateId).toBe(restoredExam.id)
+  })
+
+  it('rejects non-integer, null, or out-of-range settings in mockBackend.saveSettings (R-11)', async () => {
+    const { mockBackend } = await import('./mockBackend')
+    const base = await mockBackend.getSettings()
+    await expect(
+      mockBackend.saveSettings({ ...base, recentAddedDays: 3.5 }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(
+      mockBackend.saveSettings({ ...base, recycleRetentionDays: null as unknown as number }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(
+      mockBackend.saveSettings({ ...base, automaticBackupIntervalDays: 0 }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(
+      mockBackend.saveSettings({ ...base, automaticBackupRetentionCount: 51 }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 })

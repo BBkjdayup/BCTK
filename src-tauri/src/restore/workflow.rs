@@ -1,9 +1,8 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -21,13 +20,17 @@ use crate::{
     },
     backup::{self, BackupInspection, BackupLimits},
     db::Database,
+    infra::is_symlink_or_reparse_point,
+    restart_ops::{
+        self, RESTORE_DOMAIN, RESTORE_SWITCH_RETRY_DELAYS_MS,
+        retry_windows_sharing as retry_sharing, valid_sha256,
+    },
 };
 
 use super::{RestoreCandidateSummary, inspect_prepared_candidate, prepare_restore_candidate};
 
 const RESTORE_STATE_VERSION: u32 = 1;
 const RESTORE_PLAN_LIFETIME_MS: i64 = 30 * 60 * 1_000;
-const MAX_RESTORE_STATE_BYTES: u64 = 2 * 1024 * 1024;
 const COMPONENTS: [&str; 3] = ["database", "resources", "templates"];
 // Created before any rollback move and retained after it completes. Besides
 // preserving the rejected candidate, this directory records the rollback phase
@@ -47,6 +50,19 @@ struct RestorePlanFile {
     source_database_uuid: String,
     incoming_summary: RestoreCandidateSummary,
     incoming_tree_sha256_hex: String,
+    #[serde(
+        default,
+        deserialize_with = "present_rescue_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rescue_mode: Option<bool>,
+}
+
+// Older plans omitted the flag. An explicit null is not a legacy plan.
+fn present_rescue_mode<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,8 +76,18 @@ struct ActiveRestoreJournal {
     archive_sha256_hex: String,
     incoming_summary: RestoreCandidateSummary,
     incoming_tree_sha256_hex: String,
+    #[serde(default)]
+    original_database_sha256: Option<String>,
     pre_restore_backup: Option<BackupRecordApi>,
     rescue_mode: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreflightOwner {
+    version: u32,
+    operation_id: String,
+    created_at: i64,
 }
 
 struct OperationCleanup {
@@ -82,7 +108,7 @@ impl OperationCleanup {
 impl Drop for OperationCleanup {
     fn drop(&mut self) {
         if self.active {
-            let _ = fs::remove_dir_all(&self.path);
+            let _ = remove_preflight(&self.path);
         }
     }
 }
@@ -91,11 +117,21 @@ pub async fn prepare_restore(
     state: &AppState,
     backup_path: PathBuf,
 ) -> CommandResult<RestorePlanApi> {
+    state.ensure_location_confirmed()?;
     let original_inspection = inspect_archive(backup_path.clone()).await?;
+    state.ensure_location_confirmed()?;
     let operation_id = Uuid::now_v7().to_string();
     let restore_token = operation_id.clone();
     let operation_dir = create_operation_dir(state.data_root(), &operation_id)?;
     let mut cleanup = OperationCleanup::new(operation_dir.clone());
+    write_json_new(
+        &operation_dir.join("preparing.json"),
+        &PreflightOwner {
+            version: RESTORE_STATE_VERSION,
+            operation_id: operation_id.clone(),
+            created_at: now_millis()?,
+        },
+    )?;
     let controlled_archive = operation_dir.join("source.tqb");
     copy_controlled_archive(&backup_path, &controlled_archive, &original_inspection).await?;
     let controlled_inspection = inspect_archive(controlled_archive.clone()).await?;
@@ -138,6 +174,7 @@ pub async fn prepare_restore(
         Ok(database) => Some(database_summary(&database).await?),
         Err(_) => None,
     };
+    state.ensure_location_confirmed()?;
     let now = now_millis()?;
     let expires_at = now.saturating_add(RESTORE_PLAN_LIFETIME_MS);
     let plan = RestorePlanFile {
@@ -151,6 +188,7 @@ pub async fn prepare_restore(
         source_database_uuid: controlled_inspection.manifest.database_uuid.clone(),
         incoming_summary: incoming_summary.clone(),
         incoming_tree_sha256_hex,
+        rescue_mode: Some(current_summary.is_none()),
     };
     write_json_new(&operation_dir.join("plan.json"), &plan)?;
     cleanup.disarm();
@@ -181,9 +219,15 @@ pub async fn prepare_restore(
 }
 
 pub async fn cancel_restore(state: &AppState, restore_token: &str) -> CommandResult<()> {
+    state.ensure_location_confirmed()?;
     let operation_id = canonical_token(restore_token)?;
     let _maintenance = state.exclusive_maintenance_lease().await;
+    state.ensure_location_confirmed()?;
     let restore_root = ensure_restore_root(state.data_root())?;
+    if matches!(fs::symlink_metadata(restore_root.join(&operation_id)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
     let active_path = restore_root.join("active.json");
     if active_path.exists() {
         return Err(CommandError::new(
@@ -201,15 +245,25 @@ pub async fn cancel_restore(state: &AppState, restore_token: &str) -> CommandRes
             "恢复已经执行，保留的旧数据不能通过取消操作删除。",
         ));
     }
+    // A previous cancellation can have removed the last file while a directory
+    // handle still prevented removal of the now empty directory.
+    if fs::read_dir(&operation_dir)
+        .map_err(io_error("无法检查恢复工作目录"))?
+        .next()
+        .is_none()
+    {
+        return remove_preflight_path(|| fs::remove_dir(&operation_dir));
+    }
     let plan: RestorePlanFile = read_json(&operation_dir.join("plan.json"))?;
     validate_plan_identity(&plan, &operation_id)?;
-    remove_owned_operation_dir(&restore_root, &operation_dir)
+    remove_preflight(&operation_dir)
 }
 
 pub async fn schedule_restore(
     state: &AppState,
     request: &ScheduleRestoreRequestApi,
 ) -> CommandResult<RestoreScheduledApi> {
+    state.ensure_location_confirmed()?;
     if !request.confirmed_current_data_replacement {
         return Err(CommandError::validation(
             "必须明确确认当前题库数据将被备份内容替换。",
@@ -219,7 +273,8 @@ pub async fn schedule_restore(
     if !valid_sha256(&request.expected_archive_sha256_hex) {
         return Err(CommandError::validation("恢复确认中的归档 SHA-256 无效。"));
     }
-    let maintenance = state.restore_maintenance_lease().await;
+    let mut maintenance = state.restore_maintenance_lease().await;
+    state.ensure_location_confirmed()?;
     let restore_root = ensure_restore_root(state.data_root())?;
     if restore_root.join("last-result.json").exists() {
         return Err(CommandError::new(
@@ -278,8 +333,14 @@ pub async fn schedule_restore(
     }
 
     let timestamp = now_millis()?;
-    let rescue_mode = maintenance.database().is_none();
-    let pre_restore_backup = if let Some(database) = maintenance.database() {
+    let rescue_mode = plan.rescue_mode.unwrap_or(false);
+    let pre_restore_backup = if !rescue_mode {
+        let database = maintenance.database().ok_or_else(|| {
+            CommandError::new(
+                "DATABASE_UNAVAILABLE",
+                "当前数据库不可用，无法创建恢复前备份；请重新检查或改用救援恢复。",
+            )
+        })?;
         let filename = format!(
             "TK试题题库_恢复前_{}_{}.tqb",
             timestamp,
@@ -292,6 +353,14 @@ pub async fn schedule_restore(
                 .record,
         )
     } else {
+        // 救援恢复计划仅在数据库不可用时有效；若当前数据库已恢复健康，必须拒绝并要求重新预检，
+        // 以强制生成恢复前 .tqb 安全备份与原库磁盘摘要校验。
+        if maintenance.database().is_some() {
+            return Err(CommandError::new(
+                "RESTORE_PLAN_STATE_CHANGED",
+                "当前数据库已恢复健康，救援恢复计划已失效，请重新检查备份以创建恢复前安全备份。",
+            ));
+        }
         for name in COMPONENTS {
             let _ = direct_real_child(state.data_root(), name, "待救援的当前数据目录")?;
         }
@@ -300,6 +369,26 @@ pub async fn schedule_restore(
     let pre_restore_filename = pre_restore_backup
         .as_ref()
         .map(|record| record.display_filename.clone());
+    // 必须先完成 WAL 落盘并关闭 SQLite 连接池，再计算原库磁盘 SHA-256，
+    // 否则后续 checkpoint 会改写主库文件并导致重启或回滚核验时摘要失配。
+    let closed_db = state
+        .flush_and_close_for_maintenance(&mut maintenance)
+        .await?;
+    let original_database_sha256 = if rescue_mode {
+        None
+    } else {
+        match super::candidate::database_digest(state.data_root()).await {
+            Ok(digest) => Some(digest),
+            Err(error) => {
+                if closed_db {
+                    state
+                        .reopen_after_maintenance_failure(&mut maintenance)
+                        .await;
+                }
+                return Err(error);
+            }
+        }
+    };
     let journal = ActiveRestoreJournal {
         version: RESTORE_STATE_VERSION,
         operation_id: operation_id.clone(),
@@ -309,10 +398,18 @@ pub async fn schedule_restore(
         archive_sha256_hex: plan.archive_sha256_hex,
         incoming_summary: plan.incoming_summary,
         incoming_tree_sha256_hex: plan.incoming_tree_sha256_hex,
+        original_database_sha256,
         pre_restore_backup,
         rescue_mode,
     };
-    write_json_new(&active_path, &journal)?;
+    if let Err(error) = write_json_new(&active_path, &journal) {
+        if closed_db {
+            state
+                .reopen_after_maintenance_failure(&mut maintenance)
+                .await;
+        }
+        return Err(error);
+    }
     state
         .hold_restore_maintenance_until_restart(maintenance)
         .await;
@@ -323,16 +420,194 @@ pub async fn schedule_restore(
     })
 }
 
-pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<RestoreResultApi>> {
-    let restore_root = match existing_restore_root(data_root)? {
-        Some(path) => path,
-        None => return Ok(None),
+/// Reconcile completed restores made by a client that only understands v1
+/// locations, including a downgrade after we already bound a current UUID.
+pub(crate) async fn legacy_restored_uuid(
+    data_root: &Path,
+    since: i64,
+    base_uuid: &str,
+    owned: bool,
+    bound_record_id: Option<&str>,
+) -> CommandResult<Option<String>> {
+    let Some(root) = existing_restore_root(data_root)? else {
+        return Ok(None);
     };
-    let active_path = restore_root.join("active.json");
-    if !active_path.exists() {
+    let active: Option<ActiveRestoreJournal> = read_json_if_exists(&root.join("active.json"))?;
+    let now = now_millis()?;
+    let mut restores = Vec::new();
+    for entry in fs::read_dir(&root).map_err(io_error("无法读取恢复历史"))? {
+        let entry = entry.map_err(io_error("无法读取恢复历史"))?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|id| canonical_token(id).ok())
+        else {
+            continue;
+        };
+        // Both operation and bound location IDs are canonical UUIDv7. Older
+        // operations were already considered at registration. Do not depend
+        // on their historical files still being readable.
+        if bound_record_id.is_some_and(|bound| id.as_str() <= bound)
+            || active
+                .as_ref()
+                .is_some_and(|journal| journal.operation_id == id)
+        {
+            continue;
+        }
+        let dir = checked_operation_dir(&root, &id)?;
+        let Some(result) = read_json_if_exists::<RestoreResultApi>(&dir.join("terminal.json"))?
+        else {
+            continue;
+        };
+        if result.operation_id != id || result.outcome != "success" {
+            continue;
+        }
+        let plan: RestorePlanFile = read_json(&dir.join("plan.json"))?;
+        validate_plan_identity(&plan, &id)?;
+        if plan.created_at < since
+            || (bound_record_id.is_some() && (plan.created_at == since || plan.created_at > now))
+            || result.restored_database_uuid.as_deref() != Some(&plan.source_database_uuid)
+            || plan.incoming_summary.database_uuid != plan.source_database_uuid
+        {
+            continue;
+        }
+        let backed_up = plan.rescue_mode != Some(true)
+            && result.pre_restore_backup_filename.is_some()
+            && result.summary.as_ref().is_some_and(|summary| {
+                summary.database_uuid == plan.source_database_uuid
+                    && summary.database_schema_version
+                        == plan.incoming_summary.database_schema_version
+            });
+        restores.push((plan.created_at, id, plan.source_database_uuid, backed_up));
+    }
+    restores.sort();
+    if bound_record_id.is_none() && owned {
+        return Ok(restores.pop().map(|(_, _, uuid, _)| uuid));
+    }
+    if restores.is_empty()
+        || (bound_record_id.is_some()
+            && restores
+                .last()
+                .is_some_and(|(_, _, uuid, _)| uuid == base_uuid))
+    {
         return Ok(None);
     }
-    let journal: ActiveRestoreJournal = read_json(&active_path)?;
+    // A directory marker alone cannot supersede an already bound identity.
+    // Also require the full chain when the original migration has no marker.
+    let mut previous = base_uuid.to_owned();
+    for (_, id, incoming, backed_up) in restores {
+        if bound_record_id.is_some() {
+            if incoming == previous {
+                continue;
+            }
+            if !backed_up {
+                return Err(CommandError::new(
+                    "RESTORE_ORIGINAL_UNCONFIRMED",
+                    "旧版本的恢复记录不足以核对已登记的题库身份。",
+                ));
+            }
+        }
+        let operation = checked_operation_dir(&root, &id)?;
+        let old = direct_real_child(&operation, "old", "历史恢复的原题库目录")?;
+        direct_real_child(&old, "database", "历史恢复的原数据库目录")?;
+        if !matches!(super::candidate::existing_database_uuid(&old).await, Ok(actual) if actual == previous)
+        {
+            return Err(CommandError::new(
+                "RESTORE_ORIGINAL_UNCONFIRMED",
+                "无法核对历史恢复和迁移原库的归属。",
+            ));
+        }
+        previous = incoming;
+    }
+    Ok(Some(previous))
+}
+
+/// Only an authenticated switch in progress may account for a gap in the
+/// configured root. Validate ownership before considering any retained path.
+pub(crate) fn retained_original(data_root: &Path) -> CommandResult<Option<PathBuf>> {
+    let Some(root) = existing_restore_root(data_root)? else {
+        return Ok(None);
+    };
+    let Some(journal) = read_json_if_exists::<ActiveRestoreJournal>(&root.join("active.json"))?
+    else {
+        return Ok(None);
+    };
+    let retained = retained_for_journal(&root, &journal)?;
+    if retained.is_some()
+        && read_json_if_exists::<RestoreResultApi>(
+            &root.join(&journal.operation_id).join("terminal.json"),
+        )?
+        .is_some()
+    {
+        // A terminal operation can replay its result, but must have a complete
+        // live library. Its old/ tree is no longer a rollback authorization.
+        return Ok(None);
+    }
+    Ok(retained)
+}
+
+fn retained_for_journal(
+    root: &Path,
+    journal: &ActiveRestoreJournal,
+) -> CommandResult<Option<PathBuf>> {
+    let id = canonical_token(&journal.operation_id)?;
+    if journal.version != RESTORE_STATE_VERSION || journal.restore_token != id {
+        return Err(CommandError::new(
+            "RESTORE_JOURNAL_INVALID",
+            "恢复状态或操作身份无效。",
+        ));
+    }
+    if matches!(fs::symlink_metadata(root.join(&id)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let dir = checked_operation_dir(root, &id)?;
+    if !interrupted_restore_needs_rollback(&dir)? {
+        return Ok(None);
+    }
+    validate_plan_for_journal(&dir, journal, true)?;
+    let old = direct_real_child(&dir, "old", "原数据保留目录")?;
+    for component in COMPONENTS {
+        if !matches!(fs::symlink_metadata(old.join(component)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            direct_real_child(&old, component, "恢复保留的原题库子目录")?;
+        }
+    }
+    Ok(Some(old))
+}
+
+pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<RestoreResultApi>> {
+    apply_configured_restore(data_root, None, |_| Ok(())).await
+}
+
+/// With a configured UUID, returning None guarantees the unchanged database
+/// passed read-only identity inspection, even if .restore does not exist.
+pub(crate) async fn apply_configured_restore(
+    data_root: &Path,
+    expected_uuid: Option<&str>,
+    commit_identity: impl FnOnce(&str) -> CommandResult<()>,
+) -> CommandResult<Option<RestoreResultApi>> {
+    let root = existing_restore_root(data_root)?;
+    let pending = match &root {
+        Some(dir) => read_json_if_exists::<ActiveRestoreJournal>(&dir.join("active.json"))?,
+        None => None,
+    };
+    let (Some(restore_root), Some(journal)) = (root.as_deref(), pending) else {
+        if let Some(expected) = expected_uuid
+            && super::candidate::existing_database_uuid(data_root).await? != expected
+        {
+            return Err(CommandError::new(
+                "DATA_LOCATION_IDENTITY_MISMATCH",
+                "当前目录中的题库与登记的题库身份不符，请检查原磁盘及目录。",
+            ));
+        }
+        if let Some(dir) = root {
+            prune_verification_dirs(&dir)?;
+            prune_expired_preflights(&dir, None)?;
+        }
+        return Ok(None);
+    };
+    let active_path = restore_root.join("active.json");
     if journal.version != RESTORE_STATE_VERSION {
         return Err(CommandError::new(
             "RESTORE_JOURNAL_VERSION_UNSUPPORTED",
@@ -346,7 +621,90 @@ pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<Res
             "待执行恢复的身份字段不一致。",
         ));
     }
-    let operation_dir = checked_operation_dir(&restore_root, &operation_id)?;
+    if let Some(expected) = expected_uuid {
+        let original = retained_for_journal(restore_root, &journal)?;
+        let previous = match original.as_deref() {
+            Some(old)
+                if old
+                    .join("database")
+                    .try_exists()
+                    .map_err(io_error("无法检查原数据库目录"))? =>
+            {
+                direct_real_child(old, "database", "保留的原数据库目录")?;
+                old
+            }
+            _ => data_root,
+        };
+        let replaying_success = journal.source_database_uuid == expected
+            && original.is_some()
+            && read_json_if_exists::<RestoreResultApi>(
+                &checked_operation_dir(restore_root, &operation_id)?.join("terminal.json"),
+            )?
+            .is_some_and(|result| {
+                result.operation_id == operation_id && result.outcome == "success"
+            });
+        if !replaying_success {
+            match (&journal.pre_restore_backup, journal.rescue_mode) {
+                (Some(record), false) if record.source_database_uuid == expected => {
+                    if super::candidate::existing_database_uuid(previous).await? != expected {
+                        return Err(CommandError::new(
+                            "RESTORE_ORIGINAL_UNCONFIRMED",
+                            "恢复前题库与登记身份不符。",
+                        ));
+                    }
+                }
+                (None, true) => {
+                    // Rescue can start with an unreadable original, but must
+                    // never replace another healthy library at the same path.
+                    match super::candidate::existing_database_uuid(previous).await {
+                        Ok(actual) if actual == expected => {}
+                        Err(error) if error.code == "DATABASE_ERROR" => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => {
+                            return Err(CommandError::new(
+                                "RESTORE_ORIGINAL_UNCONFIRMED",
+                                "待救援题库与登记身份不符。",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        "RESTORE_ORIGINAL_UNCONFIRMED",
+                        "恢复操作与登记的原题库身份不符。",
+                    ));
+                }
+            }
+        }
+    }
+    prune_verification_dirs(restore_root)?;
+    let operation_missing = match fs::symlink_metadata(restore_root.join(&operation_id)) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(io_error("无法检查恢复工作目录")(error)),
+    };
+    if operation_missing {
+        let original = journal
+            .pre_restore_backup
+            .as_ref()
+            .filter(|_| !journal.rescue_mode)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "RESTORE_ORIGINAL_UNCONFIRMED",
+                    "恢复工作目录缺失，无法确认原库。",
+                )
+            })?;
+        let archive = verify_pre_restore_backup(data_root, original).await?;
+        for component in COMPONENTS {
+            direct_real_child(data_root, component, "原题库组件")?;
+        }
+        verify_original_contents(data_root, &journal, original).await?;
+        super::candidate::verify_original_archive_files(data_root, archive.manifest).await?;
+        // Only recreate the journal directory after proving every original component.
+        create_operation_dir(data_root, &operation_id)?;
+    }
+    let operation_dir = checked_operation_dir(restore_root, &operation_id)?;
+    prune_expired_preflights(restore_root, Some(&operation_id))?;
     let terminal_path = operation_dir.join("terminal.json");
     if terminal_path.exists() {
         let result: RestoreResultApi = read_json(&terminal_path)?;
@@ -356,13 +714,74 @@ pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<Res
                 "恢复终态记录与待执行恢复身份不一致。",
             ));
         }
-        persist_last_restore_result(&restore_root, &result)?;
+        match result.outcome.as_str() {
+            "rolled_back" => {
+                verify_rolled_back_original(
+                    data_root,
+                    &journal,
+                    interrupted_restore_needs_rollback(&operation_dir)?,
+                )
+                .await?
+            }
+            "success" => {
+                let installed = super::candidate::inspect_installed_at_schema(
+                    data_root,
+                    &journal.source_database_uuid,
+                    journal.incoming_summary.database_schema_version,
+                )
+                .await?;
+                if let Some(record) = &journal.pre_restore_backup {
+                    verify_pre_restore_backup(data_root, record).await?;
+                }
+                if installed != journal.incoming_summary
+                    || result.restored_database_uuid.as_deref()
+                        != Some(&journal.source_database_uuid)
+                {
+                    return Err(CommandError::new(
+                        "RESTORE_CANDIDATE_CHANGED",
+                        "恢复后的题库与预约内容不一致，已保留恢复现场。",
+                    ));
+                }
+                let fingerprint = operation_dir.join("installed-database.json");
+                if !fingerprint
+                    .try_exists()
+                    .map_err(io_error("无法检查安装指纹"))?
+                {
+                    super::candidate::verify_legacy_install(
+                        data_root,
+                        &operation_dir.join("source.tqb"),
+                        &journal.archive_sha256_hex,
+                        &journal.source_database_uuid,
+                        journal.pre_restore_backup.as_ref(),
+                        &operation_id,
+                    )
+                    .await?;
+                } else if read_json::<String>(&fingerprint)?
+                    != super::candidate::database_digest(data_root).await?
+                {
+                    return Err(CommandError::new(
+                        "RESTORE_CANDIDATE_CHANGED",
+                        "恢复后的数据库内容已发生变化。",
+                    ));
+                }
+            }
+            _ => {
+                return Err(CommandError::new(
+                    "RESTORE_TERMINAL_INVALID",
+                    "恢复终态未知，已保留恢复现场。",
+                ));
+            }
+        }
+        persist_last_restore_result(restore_root, &result)?;
+        if result.outcome == "success" {
+            commit_identity(&journal.source_database_uuid)?;
+        }
         remove_file_if_exists(&active_path, "无法清除已完成的恢复标记")?;
         return Ok(Some(result));
     }
     if interrupted_restore_needs_rollback(&operation_dir)? {
         let started_at = now_millis()?;
-        rollback_operation(data_root, &operation_dir).map_err(|rollback_error| {
+        rollback_and_verify(data_root, &operation_dir, &journal).await.map_err(|rollback_error| {
             CommandError::new(
                 "RESTORE_INTERRUPTED_ROLLBACK_FAILED",
                 format!(
@@ -385,11 +804,41 @@ pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<Res
             error_message: Some("恢复过程被异常关机或进程中断，未启用备份中的数据。".to_owned()),
         };
         write_json_new(&terminal_path, &result)?;
-        persist_last_restore_result(&restore_root, &result)?;
+        persist_last_restore_result(restore_root, &result)?;
         remove_file_if_exists(&active_path, "无法清除已回滚的恢复标记")?;
         return Ok(Some(result));
     }
-    validate_active_restore(data_root, &operation_dir, &journal).await?;
+    if let Err(error) = validate_active_restore(data_root, &operation_dir, &journal).await {
+        // No component has moved. Only resume the installed database after
+        // independently checking its identity, integrity and managed files.
+        let Some(record) = journal
+            .pre_restore_backup
+            .as_ref()
+            .filter(|_| !journal.rescue_mode)
+        else {
+            return Err(error);
+        };
+        for component in COMPONENTS {
+            direct_real_child(data_root, component, "原题库组件")?;
+        }
+        if !operation_missing {
+            verify_original_contents(data_root, &journal, record).await?;
+        }
+        let result = RestoreResultApi {
+            operation_id: operation_id.clone(),
+            outcome: "rolled_back".to_owned(),
+            restored_database_uuid: None,
+            pre_restore_backup_filename: Some(record.display_filename.clone()),
+            summary: None,
+            duration_ms: 0,
+            warnings: vec!["恢复预检失败，已核验并继续使用切换前的原题库。".to_owned()],
+            error_message: Some(error.message),
+        };
+        write_json_new(&terminal_path, &result)?;
+        persist_last_restore_result(restore_root, &result)?;
+        remove_file_if_exists(&active_path, "无法清除已结束的恢复标记")?;
+        return Ok(Some(result));
+    }
     let started_at = now_millis()?;
     let switch_result = switch_operation(data_root, &operation_dir, &journal).await;
     let duration_ms = now_millis()?.saturating_sub(started_at);
@@ -427,7 +876,7 @@ pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<Res
             }
         }
         Err(error) => {
-            let rollback = rollback_operation(data_root, &operation_dir);
+            let rollback = rollback_and_verify(data_root, &operation_dir, &journal).await;
             match rollback {
                 Ok(()) => RestoreResultApi {
                     operation_id: operation_id.clone(),
@@ -458,8 +907,20 @@ pub async fn apply_pending_restore(data_root: &Path) -> CommandResult<Option<Res
             }
         }
     };
+    if result.outcome == "success" {
+        if let Some(record) = &journal.pre_restore_backup {
+            verify_pre_restore_backup(data_root, record).await?;
+        }
+        write_json_new(
+            &operation_dir.join("installed-database.json"),
+            &super::candidate::database_digest(data_root).await?,
+        )?;
+    }
     write_json_new(&terminal_path, &result)?;
-    persist_last_restore_result(&restore_root, &result)?;
+    persist_last_restore_result(restore_root, &result)?;
+    if result.outcome == "success" {
+        commit_identity(&journal.source_database_uuid)?;
+    }
     remove_file_if_exists(&active_path, "恢复已经结束，但无法清除待执行标记")?;
     Ok(Some(result))
 }
@@ -469,10 +930,7 @@ pub fn get_last_restore_result(data_root: &Path) -> CommandResult<Option<Restore
         return Ok(None);
     };
     let path = root.join("last-result.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    read_json(&path).map(Some)
+    read_json_if_exists(&path)
 }
 
 pub fn acknowledge_restore_result(data_root: &Path, operation_id: &str) -> CommandResult<()> {
@@ -481,32 +939,48 @@ pub fn acknowledge_restore_result(data_root: &Path, operation_id: &str) -> Comma
         return Ok(());
     };
     let path = root.join("last-result.json");
-    if !path.exists() {
+    let Some(result) = read_json_if_exists::<RestoreResultApi>(&path)? else {
         return Ok(());
-    }
-    let result: RestoreResultApi = read_json(&path)?;
+    };
     if result.operation_id != operation_id {
         return Err(CommandError::validation("恢复结果身份与确认请求不一致。"));
     }
-    fs::remove_file(path).map_err(|error| {
-        CommandError::new(
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        // 并发或重复确认时结果文件已被移除，按幂等成功处理。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CommandError::new(
             "RESTORE_RESULT_CLEANUP_FAILED",
             format!("无法清除已经确认的恢复结果：{error}"),
-        )
-    })
+        )),
+    }
 }
 
-async fn validate_active_restore(
-    data_root: &Path,
+fn validate_plan_for_journal(
     operation_dir: &Path,
     journal: &ActiveRestoreJournal,
+    interrupted: bool,
 ) -> CommandResult<()> {
     let plan: RestorePlanFile = read_json(&operation_dir.join("plan.json"))?;
     validate_plan_identity(&plan, &journal.operation_id)?;
+    // Through schema 41 (before 1407d6c), only the journal recorded rescue mode.
+    // This exception can return retained files, never authorize an installation.
+    let legacy_rollback = interrupted
+        && plan.rescue_mode.is_none()
+        && journal.rescue_mode
+        && journal.pre_restore_backup.is_none()
+        && journal.original_database_sha256.is_none()
+        && (1..=41).contains(&journal.incoming_summary.database_schema_version)
+        && journal.incoming_summary.database_uuid == journal.source_database_uuid
+        && read_json_if_exists::<RestoreResultApi>(&operation_dir.join("terminal.json"))?
+            .is_none_or(|result| {
+                result.operation_id == journal.operation_id && result.outcome == "rolled_back"
+            });
     if plan.archive_sha256_hex != journal.archive_sha256_hex
         || plan.source_database_uuid != journal.source_database_uuid
         || plan.incoming_summary != journal.incoming_summary
         || plan.incoming_tree_sha256_hex != journal.incoming_tree_sha256_hex
+        || (plan.rescue_mode.unwrap_or(false) != journal.rescue_mode && !legacy_rollback)
     {
         return Err(CommandError::new(
             "RESTORE_JOURNAL_MISMATCH",
@@ -514,6 +988,15 @@ async fn validate_active_restore(
         ));
     }
 
+    Ok(())
+}
+
+async fn validate_active_restore(
+    data_root: &Path,
+    operation_dir: &Path,
+    journal: &ActiveRestoreJournal,
+) -> CommandResult<()> {
+    validate_plan_for_journal(operation_dir, journal, false)?;
     let controlled = inspect_archive(operation_dir.join("source.tqb")).await?;
     if controlled.archive_sha256_hex != journal.archive_sha256_hex
         || controlled.manifest.database_uuid != journal.source_database_uuid
@@ -540,7 +1023,9 @@ async fn validate_active_restore(
         ));
     }
     match (&journal.pre_restore_backup, journal.rescue_mode) {
-        (Some(record), false) => verify_pre_restore_backup(data_root, record).await,
+        (Some(record), false) => verify_pre_restore_backup(data_root, record)
+            .await
+            .map(|_| ()),
         (None, true) => {
             for name in COMPONENTS {
                 let _ = direct_real_child(data_root, name, "待救援的当前数据目录")?;
@@ -562,7 +1047,7 @@ async fn register_pre_restore_backup(
     let record = journal.pre_restore_backup.as_ref().ok_or_else(|| {
         CommandError::new("RESTORE_BACKUP_RECORD_MISSING", "恢复前备份记录不存在。")
     })?;
-    let database = Database::open(data_root.to_path_buf(), &record.source_app_version)
+    let database = crate::api::open_database(data_root.to_path_buf(), &record.source_app_version)
         .await
         .map_err(CommandError::database)?;
     let result =
@@ -574,7 +1059,7 @@ async fn register_pre_restore_backup(
 async fn verify_pre_restore_backup(
     data_root: &Path,
     record: &BackupRecordApi,
-) -> CommandResult<()> {
+) -> CommandResult<BackupInspection> {
     if record.backup_kind != "pre_restore"
         || record.status != "ready"
         || record.file_available != Some(true)
@@ -603,7 +1088,7 @@ async fn verify_pre_restore_backup(
             format!("恢复前安全备份不存在：{error}"),
         )
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
         return Err(CommandError::new(
             "RESTORE_SAFETY_BACKUP_INVALID",
             "恢复前安全备份不是安全的普通文件。",
@@ -634,13 +1119,21 @@ async fn verify_pre_restore_backup(
             "恢复前安全备份与创建完成时的摘要不一致，已停止数据切换。",
         ));
     }
-    Ok(())
+    Ok(inspection)
 }
 
 fn persist_last_restore_result(root: &Path, result: &RestoreResultApi) -> CommandResult<()> {
     let path = root.join("last-result.json");
     if path.exists() {
-        let existing: RestoreResultApi = read_json(&path)?;
+        let existing: RestoreResultApi = match read_json(&path) {
+            Ok(result) => result,
+            Err(error) if error.code == "RESTORE_JSON_INVALID" => {
+                let retained = root.join(format!("last-result.invalid-{}.json", Uuid::now_v7()));
+                rename_with_retry(&path, &retained)?;
+                return write_json_new(&path, result);
+            }
+            Err(error) => return Err(error),
+        };
         if existing.operation_id == result.operation_id && existing.outcome == result.outcome {
             return Ok(());
         }
@@ -773,6 +1266,57 @@ async fn switch_operation(
     inspect_prepared_candidate(data_root, &journal.source_database_uuid).await
 }
 
+async fn verify_original_contents(
+    root: &Path,
+    journal: &ActiveRestoreJournal,
+    record: &BackupRecordApi,
+) -> CommandResult<()> {
+    super::candidate::verify_original(root, record).await?;
+    if let Some(expected) = &journal.original_database_sha256 {
+        if super::candidate::database_digest(root).await? == *expected {
+            return Ok(());
+        }
+        return Err(CommandError::new(
+            "RESTORE_ORIGINAL_UNCONFIRMED",
+            "现存原库内容与预约恢复时的数据库快照不一致。",
+        ));
+    }
+    // Journals written before the content digest can still use their verified safety archive.
+    verify_pre_restore_backup(root, record).await?;
+    super::candidate::compare_archived_original(root, record).await
+}
+
+async fn verify_rolled_back_original(
+    data_root: &Path,
+    journal: &ActiveRestoreJournal,
+    switched: bool,
+) -> CommandResult<()> {
+    if journal.rescue_mode {
+        return Ok(());
+    }
+    let record = journal.pre_restore_backup.as_ref().ok_or_else(|| {
+        CommandError::new(
+            "RESTORE_ORIGINAL_UNCONFIRMED",
+            "缺少恢复前备份记录，无法核验原库。",
+        )
+    })?;
+    verify_original_contents(data_root, journal, record).await?;
+    if switched {
+        let archive = verify_pre_restore_backup(data_root, record).await?;
+        super::candidate::verify_original_archive_files(data_root, archive.manifest).await?;
+    }
+    Ok(())
+}
+
+async fn rollback_and_verify(
+    data_root: &Path,
+    operation_dir: &Path,
+    journal: &ActiveRestoreJournal,
+) -> CommandResult<()> {
+    rollback_operation(data_root, operation_dir)?;
+    verify_rolled_back_original(data_root, journal, true).await
+}
+
 fn rollback_operation(data_root: &Path, operation_dir: &Path) -> CommandResult<()> {
     let old_path = operation_dir.join("old");
     if !old_path.exists() {
@@ -894,19 +1438,24 @@ async fn copy_controlled_archive(
                 "恢复受控副本位置意外已存在。",
             ));
         }
-        fs::copy(&source, &partial).map_err(|error| {
-            CommandError::new(
+        if let Err(error) = fs::copy(&source, &partial) {
+            let _ = fs::remove_file(&partial);
+            return Err(CommandError::new(
                 "RESTORE_ARCHIVE_COPY_FAILED",
                 format!("无法复制备份到安全暂存区：{error}"),
-            )
-        })?;
-        sync_file(&partial)?;
-        fs::rename(&partial, &worker_destination).map_err(|error| {
-            CommandError::new(
+            ));
+        }
+        if let Err(error) = sync_file(&partial) {
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&partial, &worker_destination) {
+            let _ = fs::remove_file(&partial);
+            return Err(CommandError::new(
                 "RESTORE_ARCHIVE_COPY_FAILED",
                 format!("无法提交备份受控副本：{error}"),
-            )
-        })?;
+            ));
+        }
         Ok(())
     })
     .await
@@ -963,7 +1512,7 @@ fn hash_candidate_tree_blocking(root: &Path) -> CommandResult<String> {
         }
         let before =
             fs::symlink_metadata(&entry.absolute_path).map_err(io_error("无法检查恢复候选文件"))?;
-        if before.file_type().is_symlink() || !before.is_file() {
+        if is_symlink_or_reparse_point(&before) || !before.is_file() {
             return Err(CommandError::new(
                 "RESTORE_CANDIDATE_FILE_INVALID",
                 "恢复候选摘要中出现了非普通文件。",
@@ -983,7 +1532,7 @@ fn hash_candidate_tree_blocking(root: &Path) -> CommandResult<String> {
         }
         let after =
             fs::symlink_metadata(&entry.absolute_path).map_err(io_error("无法复检恢复候选文件"))?;
-        if after.file_type().is_symlink() || !after.is_file() || after.len() != before.len() {
+        if is_symlink_or_reparse_point(&after) || !after.is_file() || after.len() != before.len() {
             return Err(CommandError::new(
                 "RESTORE_CANDIDATE_CHANGED",
                 "恢复候选文件在生成摘要时发生变化。",
@@ -1007,7 +1556,7 @@ fn collect_candidate_tree(
     for child in children {
         let path = child.path();
         let metadata = fs::symlink_metadata(&path).map_err(io_error("无法检查恢复候选条目"))?;
-        if metadata.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&metadata) {
             return Err(CommandError::new(
                 "RESTORE_CANDIDATE_SYMLINK_REJECTED",
                 "恢复候选目录包含符号链接或重解析路径。",
@@ -1055,34 +1604,20 @@ fn collect_candidate_tree(
 }
 
 fn create_operation_dir(data_root: &Path, operation_id: &str) -> CommandResult<PathBuf> {
-    let restore_root = ensure_restore_root(data_root)?;
-    let operation_dir = restore_root.join(operation_id);
-    fs::create_dir(&operation_dir).map_err(|error| {
-        CommandError::new(
-            "RESTORE_OPERATION_CREATE_FAILED",
-            format!("无法创建恢复工作目录：{error}"),
-        )
-    })?;
-    require_real_directory(&operation_dir, "恢复工作目录")?;
-    Ok(operation_dir)
+    RESTORE_DOMAIN.create_operation_dir(data_root, operation_id)
 }
 
-fn ensure_restore_root(data_root: &Path) -> CommandResult<PathBuf> {
-    let root = data_root.join(".restore");
-    fs::create_dir_all(&root).map_err(|error| {
-        CommandError::new(
-            "RESTORE_ROOT_CREATE_FAILED",
-            format!("无法创建恢复维护目录：{error}"),
-        )
-    })?;
-    require_real_directory(&root, "恢复维护目录")?;
-    Ok(root)
+pub(super) fn ensure_restore_root(data_root: &Path) -> CommandResult<PathBuf> {
+    RESTORE_DOMAIN.ensure_maintenance_root(data_root)
 }
 
 fn existing_restore_root(data_root: &Path) -> CommandResult<Option<PathBuf>> {
     let root = data_root.join(".restore");
     match fs::symlink_metadata(&root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(Some(root)),
+        Ok(metadata) if metadata.is_dir() => {
+            require_real_directory(&root, "恢复维护目录")?;
+            Ok(Some(root))
+        }
         Ok(_) => Err(CommandError::new(
             "RESTORE_ROOT_INVALID",
             "恢复维护路径不是安全的真实目录。",
@@ -1095,36 +1630,187 @@ fn existing_restore_root(data_root: &Path) -> CommandResult<Option<PathBuf>> {
     }
 }
 
-fn checked_operation_dir(root: &Path, operation_id: &str) -> CommandResult<PathBuf> {
-    let path = root.join(operation_id);
-    require_real_directory(&path, "恢复工作目录")?;
-    let canonical_root = fs::canonicalize(root).map_err(io_error("无法规范化恢复维护目录"))?;
-    let canonical_path = fs::canonicalize(&path).map_err(io_error("无法规范化恢复工作目录"))?;
-    if canonical_path.parent() != Some(canonical_root.as_path()) {
-        return Err(CommandError::new(
-            "RESTORE_OPERATION_PATH_INVALID",
-            "恢复工作目录超出受控维护目录。",
-        ));
+// Verification snapshots are created under this data root. An OS lock protects
+// live work, including a second application process performing preflight.
+pub(super) fn prune_verification_dirs(root: &Path) -> CommandResult<()> {
+    for entry in fs::read_dir(root).map_err(io_error("无法检查恢复核验目录"))? {
+        let entry = entry.map_err(io_error("无法检查恢复核验目录"))?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix("verify-")) else {
+            continue;
+        };
+        if suffix.len() != 16 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path()).map_err(io_error("无法检查恢复临时目录"))?;
+        if !meta.is_dir()
+            || is_symlink_or_reparse_point(&meta)
+            || meta
+                .modified()
+                .ok()
+                .and_then(|v| v.elapsed().ok())
+                .is_none_or(|age| age < Duration::from_secs(86400))
+        {
+            continue;
+        }
+        let dir = checked_operation_dir(root, name.to_str().unwrap())?;
+        let lease = dir.join("active.lock");
+        match fs::symlink_metadata(&lease) {
+            Ok(m) if m.is_file() && !is_symlink_or_reparse_point(&m) => {
+                let guard = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lease)
+                    .map_err(io_error("无法检查核验锁"))?;
+                if guard.try_lock().is_err() {
+                    continue;
+                }
+                // The random directory name is never reused. Release our own file handle before removal.
+                drop(guard);
+                retry_sharing(|| fs::remove_dir_all(&dir))
+                    .map_err(io_error("无法回收过期的核验副本"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir(&dir);
+            }
+            _ => {}
+        }
     }
-    Ok(canonical_path)
+    Ok(())
 }
 
-fn remove_owned_operation_dir(root: &Path, operation_dir: &Path) -> CommandResult<()> {
-    let canonical_root = fs::canonicalize(root).map_err(io_error("无法规范化恢复维护目录"))?;
-    let canonical_operation =
-        fs::canonicalize(operation_dir).map_err(io_error("无法规范化恢复工作目录"))?;
-    if canonical_operation.parent() != Some(canonical_root.as_path()) {
-        return Err(CommandError::new(
-            "RESTORE_OPERATION_PATH_INVALID",
-            "拒绝删除受控恢复目录之外的路径。",
-        ));
-    }
-    fs::remove_dir_all(canonical_operation).map_err(|error| {
-        CommandError::new(
+fn checked_operation_dir(root: &Path, operation_id: &str) -> CommandResult<PathBuf> {
+    RESTORE_DOMAIN.checked_operation_dir(root, operation_id)
+}
+
+fn remove_preflight_path(remove: impl FnMut() -> std::io::Result<()>) -> CommandResult<()> {
+    match retry_sharing(remove) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CommandError::new(
             "RESTORE_OPERATION_CLEANUP_FAILED",
             format!("无法清理恢复暂存数据：{error}"),
-        )
-    })
+        )),
+    }
+}
+
+// The caller has verified this canonical direct child and the identity in its plan.
+// Refuse rollback, terminal and unknown entries; keep the plan until payload removal succeeds.
+fn is_state_temp(name: &str) -> bool {
+    name.strip_prefix(".restore-state-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn remove_preflight(dir: &Path) -> CommandResult<()> {
+    let mut state_temps = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_error("无法检查恢复目录"))? {
+        let entry = entry.map_err(io_error("无法检查恢复文件"))?;
+        let kind = entry
+            .file_type()
+            .map_err(io_error("无法检查恢复文件类型"))?;
+        match entry.file_name().to_str() {
+            Some("incoming") if kind.is_dir() => {
+                direct_real_child(dir, "incoming", "候选题库目录")?;
+            }
+            Some("source.tqb" | "source.partial" | "plan.json" | "preparing.json")
+                if kind.is_file() => {}
+            Some(name) if kind.is_file() && is_state_temp(name) => state_temps.push(entry.path()),
+            _ => {
+                return Err(CommandError::new(
+                    "RESTORE_OPERATION_PATH_INVALID",
+                    "恢复目录包含其他数据，已保留。",
+                ));
+            }
+        }
+    }
+    remove_preflight_path(|| fs::remove_dir_all(dir.join("incoming")))?;
+    remove_preflight_path(|| fs::remove_file(dir.join("source.tqb")))?;
+    remove_preflight_path(|| fs::remove_file(dir.join("source.partial")))?;
+    for path in state_temps {
+        remove_preflight_path(|| fs::remove_file(&path))?;
+    }
+    remove_preflight_path(|| fs::remove_file(dir.join("preparing.json")))?;
+    remove_preflight_path(|| fs::remove_file(dir.join("plan.json")))?;
+    remove_preflight_path(|| fs::remove_dir(dir))
+}
+
+fn prune_expired_preflights(root: &Path, active: Option<&str>) -> CommandResult<()> {
+    let now = now_millis()?;
+    for entry in fs::read_dir(root).map_err(io_error("无法检查恢复维护目录"))? {
+        let entry = entry.map_err(io_error("无法检查恢复暂存目录"))?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| canonical_token(name).ok())
+        else {
+            continue;
+        };
+        if active == Some(id.as_str()) {
+            continue;
+        }
+        let Ok(dir) = checked_operation_dir(root, &id) else {
+            continue;
+        };
+        // A locked directory can survive the final cancellation step with no files.
+        // remove_dir is atomic and cannot remove a payload or a newly written marker.
+        if fs::metadata(&dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|age| {
+                age.as_millis()
+                    .saturating_add(RESTORE_PLAN_LIFETIME_MS as u128)
+                    < now as u128
+            })
+            && fs::remove_dir(&dir).is_ok()
+        {
+            continue;
+        }
+        let plan_path = dir.join("plan.json");
+        let expired = match fs::symlink_metadata(&plan_path) {
+            Ok(_) => read_json::<RestorePlanFile>(&plan_path).is_ok_and(|plan| {
+                plan.expires_at < now && validate_plan_identity(&plan, &id).is_ok()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let expired_owner = |path: &Path| {
+                    read_json::<PreflightOwner>(path).is_ok_and(|owner| {
+                        owner.version == RESTORE_STATE_VERSION
+                            && owner.operation_id == id
+                            && owner.created_at > 0
+                            && owner.created_at.saturating_add(RESTORE_PLAN_LIFETIME_MS) < now
+                    })
+                };
+                let owner = dir.join("preparing.json");
+                if owner.exists() {
+                    expired_owner(&owner)
+                } else {
+                    // Only the first atomic owner write can precede all other files.
+                    // A cancelled or locked sibling is disposable cleanup work.
+                    // Keep startup available and let a later maintenance pass retry.
+                    let Ok(mut entries) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    if let Some(Ok(entry)) = entries.next()
+                        && entries.next().is_none()
+                        && entry.file_type().is_ok_and(|t| t.is_file())
+                        && entry.file_name().to_str().is_some_and(is_state_temp)
+                        && expired_owner(&entry.path())
+                    {
+                        let _ = remove_preflight_path(|| fs::remove_file(entry.path()));
+                        let _ = fs::remove_dir(&dir);
+                    }
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if expired {
+            // A locked disposable copy can be retried at the next start.
+            let _ = remove_preflight(&dir);
+        }
+    }
+    Ok(())
 }
 
 fn validate_plan_identity(plan: &RestorePlanFile, operation_id: &str) -> CommandResult<()> {
@@ -1141,22 +1827,7 @@ fn validate_plan_identity(plan: &RestorePlanFile, operation_id: &str) -> Command
 }
 
 fn canonical_token(value: &str) -> CommandResult<String> {
-    let parsed = Uuid::parse_str(value)
-        .map_err(|_| CommandError::validation("恢复令牌不是有效的规范 UUID。"))?;
-    let canonical = parsed.to_string();
-    if canonical != value {
-        return Err(CommandError::validation(
-            "恢复令牌必须使用规范小写 UUID 格式。",
-        ));
-    }
-    Ok(canonical)
-}
-
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    RESTORE_DOMAIN.canonical_token(value)
 }
 
 fn display_filename(path: &Path) -> CommandResult<String> {
@@ -1168,19 +1839,7 @@ fn display_filename(path: &Path) -> CommandResult<String> {
 }
 
 fn require_real_directory(path: &Path, label: &str) -> CommandResult<()> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        CommandError::new(
-            "RESTORE_DIRECTORY_INVALID",
-            format!("无法检查{label}：{error}"),
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CommandError::new(
-            "RESTORE_DIRECTORY_INVALID",
-            format!("{label}不是安全的真实目录。"),
-        ));
-    }
-    Ok(())
+    RESTORE_DOMAIN.require_real_directory(path, label)
 }
 
 fn direct_real_child(parent: &Path, name: &str, label: &str) -> CommandResult<PathBuf> {
@@ -1205,124 +1864,31 @@ fn direct_real_child(parent: &Path, name: &str, label: &str) -> CommandResult<Pa
 }
 
 fn rename_with_retry(source: &Path, destination: &Path) -> CommandResult<()> {
-    if destination.exists() {
-        return Err(CommandError::new(
-            "RESTORE_RENAME_TARGET_EXISTS",
-            format!("恢复切换目标已存在：{}", destination.display()),
-        ));
-    }
-    let mut last_error = None;
-    for attempt in 0..8 {
-        match fs::rename(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt < 7 {
-                    thread::sleep(Duration::from_millis(125));
-                }
-            }
-        }
-    }
-    Err(CommandError::new(
+    restart_ops::rename_into_new_target(
+        source,
+        destination,
+        &RESTORE_SWITCH_RETRY_DELAYS_MS,
+        "RESTORE_RENAME_TARGET_EXISTS",
+        "恢复切换目标已存在",
         "RESTORE_RENAME_FAILED",
-        format!(
-            "无法切换“{}”到“{}”：{}",
-            source.display(),
-            destination.display(),
-            last_error
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "未知文件系统错误".to_owned())
-        ),
-    ))
+    )
 }
 
 fn write_json_new<T: Serialize>(path: &Path, value: &T) -> CommandResult<()> {
-    if path.exists() {
-        return Err(CommandError::new(
-            "RESTORE_STATE_EXISTS",
-            format!("恢复状态文件已存在：{}", path.display()),
-        ));
-    }
-    write_json_atomic(path, value, false)
+    RESTORE_DOMAIN.write_json_new(path, value)
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, replace: bool) -> CommandResult<()> {
-    let bytes = serde_json::to_vec(value).map_err(|error| {
-        CommandError::new(
-            "RESTORE_STATE_SERIALIZE_FAILED",
-            format!("无法生成恢复状态：{error}"),
-        )
-    })?;
-    if bytes.len() as u64 > MAX_RESTORE_STATE_BYTES {
-        return Err(CommandError::new(
-            "RESTORE_STATE_TOO_LARGE",
-            "恢复状态超过 2 MB 安全上限。",
-        ));
-    }
-    let parent = path.parent().ok_or_else(|| {
-        CommandError::new("RESTORE_STATE_PATH_INVALID", "恢复状态路径缺少父目录。")
-    })?;
-    require_real_directory(parent, "恢复状态父目录")?;
-    let temporary = parent.join(format!(".restore-state-{}.tmp", Uuid::now_v7().simple()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(io_error("无法创建恢复状态临时文件"))?;
-    let write_result = file
-        .write_all(&bytes)
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_all());
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(CommandError::new(
-            "RESTORE_STATE_WRITE_FAILED",
-            format!("无法写入恢复状态：{error}"),
-        ));
-    }
-    drop(file);
-    if replace && path.exists() {
-        fs::remove_file(path).map_err(io_error("无法替换旧恢复状态"))?;
-    }
-    fs::rename(&temporary, path).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        CommandError::new(
-            "RESTORE_STATE_COMMIT_FAILED",
-            format!("无法提交恢复状态：{error}"),
-        )
-    })
+/// 若恢复状态文件存在则安全校验并反序列化；若文件不存在（含并发删除）则返回 `Ok(None)`。
+fn read_json_if_exists<T: DeserializeOwned>(path: &Path) -> CommandResult<Option<T>> {
+    RESTORE_DOMAIN.read_json_if_exists(path)
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> CommandResult<T> {
-    let metadata = fs::symlink_metadata(path).map_err(io_error("无法检查恢复状态"))?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > MAX_RESTORE_STATE_BYTES
-    {
-        return Err(CommandError::new(
-            "RESTORE_STATE_INVALID",
-            "恢复状态不是安全的普通文件或超过大小上限。",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
-        .map_err(io_error("无法读取恢复状态"))?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        CommandError::new(
-            "RESTORE_STATE_INVALID",
-            format!("恢复状态无法解析：{error}"),
-        )
-    })
+    RESTORE_DOMAIN.read_json(path)
 }
 
 fn sync_file(path: &Path) -> CommandResult<()> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io_error("无法将恢复文件安全写入磁盘"))
+    crate::infra::sync_file(path).map_err(io_error("无法将恢复文件安全写入磁盘"))
 }
 
 fn summary_api(summary: RestoreCandidateSummary) -> RestoreDataSummaryApi {
@@ -1352,23 +1918,15 @@ fn inspection_api(inspection: &BackupInspection) -> BackupInspectionApi {
 }
 
 fn backup_error(error: backup::BackupError) -> CommandError {
-    CommandError::new("RESTORE_ARCHIVE_REJECTED", error.to_string())
+    RESTORE_DOMAIN.backup_error(error)
 }
 
 fn io_error(context: &'static str) -> impl FnOnce(std::io::Error) -> CommandError {
-    move |error| CommandError::new("RESTORE_IO_ERROR", format!("{context}：{error}"))
+    RESTORE_DOMAIN.io_error(context)
 }
 
 fn now_millis() -> CommandResult<i64> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            CommandError::new(
-                "RESTORE_CLOCK_INVALID",
-                format!("系统时间无法用于恢复流程：{error}"),
-            )
-        })?;
-    Ok(elapsed.as_millis().min(i64::MAX as u128) as i64)
+    RESTORE_DOMAIN.now_millis()
 }
 
 #[cfg(test)]
@@ -1391,5 +1949,151 @@ mod tests {
         assert!(valid_sha256(&"ab".repeat(32)));
         assert!(!valid_sha256(&"AB".repeat(32)));
         assert!(!valid_sha256("abcd"));
+    }
+
+    #[tokio::test]
+    async fn rescue_plan_is_rejected_when_database_becomes_healthy() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-restore-rescue-healthy-{}",
+            Uuid::now_v7().simple()
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let source_root = root.join("source");
+        let source = crate::api::open_database(&source_root, "test")
+            .await
+            .unwrap();
+        let archive = root.join("source.tqb");
+        backups::create_manual_backup(&source, archive.clone(), "test")
+            .await
+            .unwrap();
+        source.close().await;
+        drop(source);
+
+        // 先初始化一个健康目录，再以不可用状态创建救援恢复计划，最后换回健康态调度以模拟数据库恢复健康。
+        let live_root = root.join("live");
+        let seed_state = AppState::initialize(live_root.clone(), "test".into()).await;
+        seed_state.database().await.unwrap().close().await;
+        drop(seed_state);
+
+        let broken_state = AppState::unavailable(
+            live_root.clone(),
+            "test".into(),
+            "simulated unavailable".into(),
+        );
+        let plan = prepare_restore(&broken_state, archive).await.unwrap();
+        assert!(!plan.current_database_healthy);
+        assert!(!plan.automatic_pre_restore_backup_required);
+
+        let healthy_state = AppState::initialize(live_root.clone(), "test".into()).await;
+        let err = schedule_restore(
+            &healthy_state,
+            &ScheduleRestoreRequestApi {
+                restore_token: plan.restore_token,
+                expected_archive_sha256_hex: plan.archive_inspection.archive_sha256_hex,
+                confirmed_current_data_replacement: true,
+            },
+        )
+        .await
+        .expect_err("rescue plan must be rejected once database becomes healthy");
+        assert_eq!(err.code, "RESTORE_PLAN_STATE_CHANGED");
+        assert!(!live_root.join(".restore/active.json").exists());
+        assert!(healthy_state.database().await.is_ok());
+
+        healthy_state.database().await.unwrap().close().await;
+        drop(healthy_state);
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[tokio::test]
+    async fn copy_controlled_archive_failure_and_remove_preflight_clean_source_partial() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-restore-partial-cleanup-{}",
+            Uuid::now_v7().simple()
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let source_root = root.join("source");
+        let source = crate::api::open_database(&source_root, "test")
+            .await
+            .unwrap();
+        let archive = root.join("source.tqb");
+        backups::create_manual_backup(&source, archive.clone(), "test")
+            .await
+            .unwrap();
+        source.close().await;
+        drop(source);
+
+        let expected = inspect_archive(archive).await.unwrap();
+        let op_dir = root.join("op-copy-fail");
+        fs::create_dir(&op_dir).unwrap();
+        let destination = op_dir.join("source.tqb");
+        let missing_source = root.join("missing.tqb");
+        let copy_err = copy_controlled_archive(&missing_source, &destination, &expected)
+            .await
+            .expect_err("copying a missing archive must fail");
+        assert_eq!(copy_err.code, "RESTORE_ARCHIVE_COPY_FAILED");
+        assert!(!destination.with_extension("partial").exists());
+
+        // 模拟进程异常中断遗留 source.partial 与 preparing.json，验证 remove_preflight 放行并彻底回收。
+        let preflight_dir = root.join("op-preflight-partial");
+        fs::create_dir(&preflight_dir).unwrap();
+        let op_id = Uuid::now_v7().to_string();
+        write_json_new(
+            &preflight_dir.join("preparing.json"),
+            &PreflightOwner {
+                version: RESTORE_STATE_VERSION,
+                operation_id: op_id,
+                created_at: now_millis().unwrap(),
+            },
+        )
+        .unwrap();
+        fs::write(preflight_dir.join("source.partial"), b"truncated-archive").unwrap();
+        remove_preflight(&preflight_dir).unwrap();
+        assert!(!preflight_dir.exists());
+
+        crate::db::remove_test_root(&root).await;
+    }
+
+    #[test]
+    fn acknowledge_restore_result_is_idempotent_when_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-restore-ack-idempotent-{}",
+            Uuid::now_v7().simple()
+        ));
+        fs::create_dir(&root).unwrap();
+        let restore_root = ensure_restore_root(&root).unwrap();
+        let operation_id = Uuid::now_v7().to_string();
+        let other_id = Uuid::now_v7().to_string();
+
+        let result = RestoreResultApi {
+            operation_id: operation_id.clone(),
+            outcome: "success".to_owned(),
+            restored_database_uuid: Some(Uuid::now_v7().to_string()),
+            pre_restore_backup_filename: Some("safety.tqb".to_owned()),
+            summary: None,
+            duration_ms: 12,
+            warnings: Vec::new(),
+            error_message: None,
+        };
+        write_json_new(&restore_root.join("last-result.json"), &result).unwrap();
+
+        assert_eq!(
+            get_last_restore_result(&root)
+                .unwrap()
+                .map(|item| item.operation_id),
+            Some(operation_id.clone())
+        );
+
+        let mismatch = acknowledge_restore_result(&root, &other_id)
+            .expect_err("mismatched operation_id must still be rejected");
+        assert_eq!(mismatch.code, "VALIDATION_ERROR");
+
+        acknowledge_restore_result(&root, &operation_id).unwrap();
+        assert!(get_last_restore_result(&root).unwrap().is_none());
+        // 重复确认或并发移除后应幂等返回 Ok(())
+        acknowledge_restore_result(&root, &operation_id).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

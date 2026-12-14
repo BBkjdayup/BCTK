@@ -53,6 +53,10 @@ fn push_scope(
     usage_constraint: UsageConstraint,
 ) {
     builder.push(" AND q.deleted_at_ms IS NULL");
+    // 统一过滤已停用题型，确保统计分析与按总题量抽题均不包含停用题型题目。
+    builder.push(
+        " AND EXISTS (SELECT 1 FROM question_types draw_qt_def WHERE draw_qt_def.code = q.question_type AND draw_qt_def.is_enabled = 1)",
+    );
     if !scope.subject_ids.is_empty() {
         builder.push(" AND q.subject_id IN (");
         let mut separated = builder.separated(", ");
@@ -238,4 +242,170 @@ pub async fn draw(
         }
     }
     load_questions_by_ids(pool, &ordered_ids).await
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use crate::db::remove_test_root;
+
+    use super::{
+        super::{
+            models::{
+                QuestionDraftApi, RandomDrawRequestApi, RandomDrawScopeApi, RichContentApi,
+                SaveQuestionTypeRequestApi,
+            },
+            question_types, questions, taxonomy,
+        },
+        analyze, draw,
+    };
+
+    fn rich(text: &str) -> RichContentApi {
+        RichContentApi {
+            schema_version: 1,
+            editor: None,
+            editor_version: None,
+            document: None,
+            html: format!("<p>{text}</p>"),
+            plain_text: text.to_owned(),
+            source_ooxml: None,
+        }
+    }
+
+    fn draft_for_type(
+        question_type: &str,
+        stem: &str,
+        answer: &str,
+        subject_id: &str,
+        chapter_id: &str,
+    ) -> QuestionDraftApi {
+        QuestionDraftApi {
+            unit_id: None,
+            answer_review_required: false,
+            id: None,
+            question_id: None,
+            question_type: question_type.to_owned(),
+            stem: rich(stem),
+            options: Vec::new(),
+            answer: rich(answer),
+            explanation: rich(""),
+            subject_id: subject_id.to_owned(),
+            chapter_id: chapter_id.to_owned(),
+            tag_ids: Vec::new(),
+            resource_refs: Vec::new(),
+            base_content_version: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_question_type_is_excluded_from_analyze_and_total_draw() {
+        let root = std::env::temp_dir().join(format!(
+            "zhitiku-random-draw-disabled-type-{}",
+            Uuid::now_v7().simple()
+        ));
+        let database = crate::api::open_database(&root, "test").await.unwrap();
+        let pool = database.pool();
+
+        let subject_id = taxonomy::create_subject(pool, "抽题测试学科", "test")
+            .await
+            .unwrap();
+        let chapter_id = taxonomy::create_chapter(pool, &subject_id, "抽题测试章节", "test")
+            .await
+            .unwrap();
+
+        let active_q = questions::save_question(
+            pool,
+            &draft_for_type(
+                "short_answer",
+                "启用题型简答题",
+                "答案1",
+                &subject_id,
+                &chapter_id,
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+        questions::save_question(
+            pool,
+            &draft_for_type(
+                "fill_blank",
+                "待停用填空题一",
+                "填空1",
+                &subject_id,
+                &chapter_id,
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+        questions::save_question(
+            pool,
+            &draft_for_type(
+                "fill_blank",
+                "待停用填空题二",
+                "填空2",
+                &subject_id,
+                &chapter_id,
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+
+        let fill_blank = question_types::list(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.code == "fill_blank")
+            .expect("built-in fill_blank type must exist");
+        question_types::save(
+            pool,
+            &SaveQuestionTypeRequestApi {
+                code: Some(fill_blank.code),
+                name: fill_blank.name,
+                behavior: fill_blank.behavior,
+                aliases: fill_blank.aliases,
+                default_options: fill_blank.default_options,
+                is_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let scope = RandomDrawScopeApi {
+            subject_ids: vec![subject_id],
+            chapter_ids: vec![chapter_id],
+            unit_ids: Vec::new(),
+            tag_ids: Vec::new(),
+            tag_match_mode: "any".to_owned(),
+            usage: "all".to_owned(),
+            excluded_question_ids: Vec::new(),
+        };
+
+        let analysis = analyze(pool, &scope).await.unwrap();
+        assert_eq!(analysis.available_total, 1);
+        assert_eq!(analysis.available_by_type.get("short_answer"), Some(&1));
+        assert!(!analysis.available_by_type.contains_key("fill_blank"));
+
+        let drawn = draw(
+            pool,
+            &RandomDrawRequestApi {
+                scope,
+                count_mode: "total".to_owned(),
+                total_count: 10,
+                question_type_counts: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].id, active_q.id);
+        assert_eq!(drawn[0].question_type, "short_answer");
+
+        database.close().await;
+        drop(database);
+        remove_test_root(&root).await;
+    }
 }

@@ -1,0 +1,10 @@
+/* 首屏同步底色，防止柔暗护眼模式冷启动白屏闪烁；采用外链样式表避免触发 Tauri style-src nonce 导致运行时动态样式被拦截 */
+:root {
+  background-color: #f4f6fb;
+  color: #131c2e;
+}
+
+:root[data-theme="dark"] {
+  background-color: #0f131b;
+  color: #eef2f9;
+}

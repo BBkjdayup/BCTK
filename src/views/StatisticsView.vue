@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { DataBoard, Histogram, PieChart, PriceTag } from '@element-plus/icons-vue'
 import { backend } from '../services/backend'
 import { errorMessage } from '../services/errors'
 import { useAppStore } from '../stores/app'
-import type { Question, QuestionType } from '../types/domain'
+import type { QuestionSummary, QuestionType } from '../types/domain'
+import { readAllPages } from '../utils/boundedPages'
 import { effectiveQuestionTypes } from '../utils/questionTypes'
+import { questionTypeChartColor } from '../utils/questionTypeTone'
 
 type StatisticsSection = 'overview' | 'types' | 'subjects' | 'tags'
 type Period = 'settings' | '30' | '90' | 'all'
@@ -32,17 +35,31 @@ interface TagStatistics {
 
 const PAGE_SIZE = 100
 const MAX_PAGES = 10_000
-const DISTRIBUTION_COLORS = ['#2f68e8', '#18a6a3', '#f59e0b', '#7c3aed', '#e85d75', '#0f9f62']
+const MAX_ITEMS = PAGE_SIZE * MAX_PAGES
+const DISTRIBUTION_COLORS = [
+  'var(--tk-chart-1)',
+  'var(--tk-chart-3)',
+  'var(--tk-chart-2)',
+  'var(--tk-chart-4)',
+  'var(--tk-chart-6)',
+  'var(--tk-chart-5)',
+]
+const DONUT_RADIUS = 68
+const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS
+const hoveredSubjectId = ref<string | null>(null)
 const appStore = useAppStore()
 const activeSection = ref<StatisticsSection>('overview')
 const period = ref<Period>('settings')
 const recentAddedDays = ref(30)
 const recentUsedDays = ref(30)
-const questions = ref<Question[]>([])
+const questions = ref<QuestionSummary[]>([])
 const loading = ref(false)
 const loadError = ref<string | null>(null)
 let loadSequence = 0
 let disposed = false
+
+/** 统计页卸载或触发新一轮加载时用于短路中止旧分页读取 */
+class StaleStatisticsLoadError extends Error {}
 
 function isCurrentLoad(sequence: number) {
   return !disposed && sequence === loadSequence
@@ -54,57 +71,41 @@ async function loadQuestions() {
   loadError.value = null
 
   try {
-    const loaded: Question[] = []
-    const seenIds = new Set<string>()
-    let expectedTotal: number | null = null
-
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const result = await backend.listQuestions({
-        keyword: '',
-        tagIds: [],
-        tagMatchMode: 'all',
-        usage: 'all',
-        deleted: false,
-        page,
-        pageSize: PAGE_SIZE,
-      })
-
-      if (!isCurrentLoad(sequence)) return
-      if (!Number.isSafeInteger(result.total) || result.total < 0) {
-        throw new Error('题库返回了无效的题目总数。')
-      }
-      if (result.items.length > PAGE_SIZE) {
-        throw new Error('题库单页返回数量超过请求上限。')
-      }
-      if (expectedTotal === null) expectedTotal = result.total
-      if (result.total !== expectedTotal) {
-        throw new Error('统计期间题库内容发生了变化，请重新加载。')
-      }
-
-      for (const question of result.items) {
-        if (seenIds.has(question.id)) {
-          throw new Error('题库分页返回了重复题目，请重新加载。')
+    // 使用轻量摘要接口分页拉取全部未删除题目，避免水合选项/答案/解析与富文本 JSON
+    const loaded = await readAllPages(
+      async (page, pageSize) => {
+        if (!isCurrentLoad(sequence)) throw new StaleStatisticsLoadError()
+        const result = await backend.listQuestionSummaries({
+          keyword: '',
+          tagIds: [],
+          tagMatchMode: 'all',
+          usage: 'all',
+          deleted: false,
+          page,
+          pageSize,
+        })
+        if (!isCurrentLoad(sequence)) throw new StaleStatisticsLoadError()
+        return result
+      },
+      { pageSize: PAGE_SIZE, maxPages: MAX_PAGES, maxItems: MAX_ITEMS },
+      {},
+      (_code, reason, { maxItems, maxPages }) => {
+        const messages = {
+          parameters: '题库统计分页参数无效。',
+          response: '题库返回了无效的分页数据，请重新加载。',
+          limit: `题目数量超过单次统计安全上限（${maxItems.toLocaleString('zh-CN')} 道或 ${maxPages.toLocaleString('zh-CN')} 页），请先清理题库后重试。`,
+          total: '统计期间题库内容发生了变化，请重新加载。',
+          duplicate: '题库分页返回了重复题目，请重新加载。',
+          incomplete: '题库分页提前结束或题目数量与总数不一致，请重新加载。',
+          pages: `题目分页超过 ${maxPages.toLocaleString('zh-CN')} 页，已停止加载以避免无限请求。`,
         }
-        seenIds.add(question.id)
-        loaded.push(question)
-      }
-
-      if (loaded.length >= expectedTotal) {
-        if (loaded.length !== expectedTotal) {
-          throw new Error('题目数量与题库总数不一致，请重新加载。')
-        }
-        if (isCurrentLoad(sequence)) questions.value = loaded
-        return
-      }
-
-      if (result.items.length === 0) {
-        throw new Error('题库分页提前结束，尚未取得全部题目。')
-      }
-    }
-
-    throw new Error(`题目分页超过 ${MAX_PAGES.toLocaleString('zh-CN')} 页，已停止加载以避免无限请求。`)
-  } catch (reason) {
+        return new Error(messages[reason])
+      },
+    )
     if (!isCurrentLoad(sequence)) return
+    questions.value = loaded
+  } catch (reason) {
+    if (reason instanceof StaleStatisticsLoadError || !isCurrentLoad(sequence)) return
     questions.value = []
     loadError.value = errorMessage(reason, '统计数据加载失败。')
   } finally {
@@ -161,7 +162,7 @@ const typeData = computed<DistributionItem[]>(() => {
     id: definition.code,
     label: definition.name,
     value: counts.get(definition.code) ?? 0,
-    color: DISTRIBUTION_COLORS[index % DISTRIBUTION_COLORS.length],
+    color: questionTypeChartColor(definition.code, definitions, index),
   }))
 })
 
@@ -190,7 +191,7 @@ const subjectData = computed<DistributionItem[]>(() => {
       id: '__uncategorized__',
       label: '未分类学科',
       value: uncategorizedCount,
-      color: '#94a3b8',
+      color: 'var(--tk-chart-8)',
     })
   }
   return data
@@ -273,25 +274,45 @@ function relativeHeight(value: number, maximum: number) {
   return maximum <= 0 ? 0 : (value / maximum) * 100
 }
 
+function chartBarHeight(value: number, maximum: number) {
+  if (maximum <= 0 || value <= 0) return 0
+  // 预留顶部 14% 呼吸空间，避免最高柱顶死参考线
+  return Math.max(4, (value / maximum) * 86)
+}
+
 function percentage(value: number, total: number) {
   return total <= 0 ? '0.0' : ((value / total) * 100).toFixed(1)
 }
 
-const donutStyle = computed(() => {
-  if (totalQuestions.value === 0 || subjectData.value.length === 0) return { background: '#e2e8f0' }
-  let cursor = 0
-  const stops = subjectData.value.map((item) => {
-    const start = cursor
-    cursor += (item.value / totalQuestions.value) * 100
-    return `${item.color} ${start}% ${cursor}%`
+const donutSegments = computed(() => {
+  if (totalQuestions.value === 0 || subjectData.value.length === 0) return []
+  let offset = 0
+  return subjectData.value.map((item) => {
+    const ratio = item.value / totalQuestions.value
+    const length = ratio * DONUT_CIRCUMFERENCE
+    const segment = {
+      ...item,
+      length,
+      offset,
+      percent: (ratio * 100).toFixed(1),
+    }
+    offset += length
+    return segment
   })
-  return { background: `conic-gradient(${stops.join(', ')})` }
+})
+
+const activeDonutLabel = computed(() => {
+  if (!hoveredSubjectId.value) return { value: totalQuestions.value, caption: '题目总数' }
+  const target = donutSegments.value.find((item) => item.id === hoveredSubjectId.value)
+  return target
+    ? { value: target.value, caption: `${target.label} · ${target.percent}%` }
+    : { value: totalQuestions.value, caption: '题目总数' }
 })
 
 const metrics = computed(() => [
   { label: '题目总数', value: totalQuestions.value, note: '当前全部未删除题目', tone: 'primary' },
-  { label: '期间新增', value: newlyAddedCount.value, note: metricPeriodLabel('added'), tone: 'dark' },
-  { label: '期间使用', value: usedInPeriodCount.value, note: `${metricPeriodLabel('used')}内最近使用过`, tone: 'dark' },
+  { label: '期间新增', value: newlyAddedCount.value, note: metricPeriodLabel('added'), tone: 'success' },
+  { label: '期间使用', value: usedInPeriodCount.value, note: `${metricPeriodLabel('used')}内最近使用过`, tone: 'violet' },
   { label: '从未使用', value: neverUsedCount.value, note: `占题库 ${neverUsedPercent.value.toFixed(1)}%`, tone: 'warning' },
 ])
 
@@ -303,16 +324,16 @@ const metrics = computed(() => [
       <div class="sidebar-title">题库统计</div>
       <nav class="sidebar-menu" aria-label="统计页面导航">
         <button type="button" class="sidebar-menu__item" :class="{ 'is-active': activeSection === 'overview' }" :aria-current="activeSection === 'overview' ? 'page' : undefined" @click="activeSection = 'overview'">
-          <span class="nav-icon" aria-hidden="true" />总览
+          <el-icon><DataBoard /></el-icon><span>总览</span>
         </button>
         <button type="button" class="sidebar-menu__item" :class="{ 'is-active': activeSection === 'types' }" :aria-current="activeSection === 'types' ? 'page' : undefined" @click="activeSection = 'types'">
-          <span class="nav-icon" aria-hidden="true" />题型分析
+          <el-icon><Histogram /></el-icon><span>题型分析</span>
         </button>
         <button type="button" class="sidebar-menu__item" :class="{ 'is-active': activeSection === 'subjects' }" :aria-current="activeSection === 'subjects' ? 'page' : undefined" @click="activeSection = 'subjects'">
-          <span class="nav-icon" aria-hidden="true" />分类统计
+          <el-icon><PieChart /></el-icon><span>分类统计</span>
         </button>
         <button type="button" class="sidebar-menu__item" :class="{ 'is-active': activeSection === 'tags' }" :aria-current="activeSection === 'tags' ? 'page' : undefined" @click="activeSection = 'tags'">
-          <span class="nav-icon" aria-hidden="true" />标签使用
+          <el-icon><PriceTag /></el-icon><span>标签使用</span>
         </button>
       </nav>
     </aside>
@@ -347,7 +368,7 @@ const metrics = computed(() => [
 
       <template v-else>
         <div class="metric-grid" aria-label="题库统计摘要">
-          <article v-for="item in metrics" :key="item.label" class="surface metric-card">
+          <article v-for="item in metrics" :key="item.label" class="surface metric-card" :class="`metric-card--${item.tone}`">
             <span>{{ item.label }}</span>
             <strong :class="`is-${item.tone}`">{{ item.value }}</strong>
             <small :class="`is-${item.tone}`">{{ item.note }}</small>
@@ -365,18 +386,50 @@ const metrics = computed(() => [
             <div class="vertical-bars" aria-hidden="true">
               <div v-for="item in typeData" :key="item.id" class="vertical-bar">
                 <strong>{{ item.value }}</strong>
-                <div class="bar-track"><i :style="{ height: `${relativeHeight(item.value, maxTypeValue)}%`, background: item.color }" /></div>
+                <div class="bar-track"><i :class="{ 'is-empty': item.value === 0 }" :style="{ height: `${chartBarHeight(item.value, maxTypeValue)}%`, background: item.color }" /></div>
                 <span>{{ item.label.replace('题', '') }}</span>
               </div>
             </div>
           </article>
 
-          <article class="surface chart-card subject-chart-card" role="img" :aria-label="`学科分布，共 ${totalQuestions} 道题`">
-            <header><h2>学科分布</h2><p>按题目数量统计</p></header>
-            <div class="donut-wrap" aria-hidden="true">
-              <div class="donut" :style="donutStyle"><div><strong>{{ totalQuestions }}</strong><span>题目总数</span></div></div>
+          <article class="surface chart-card subject-chart-card" :aria-label="`学科分布，共 ${totalQuestions} 道题`">
+            <header><h2>学科分布</h2><p>悬停或聚焦图例可查看单项占比</p></header>
+            <div class="donut-wrap" @mouseleave="hoveredSubjectId = null">
+              <div class="svg-donut">
+                <svg viewBox="0 0 180 180" aria-hidden="true">
+                  <circle class="svg-donut__track" cx="90" cy="90" :r="DONUT_RADIUS" />
+                  <circle
+                    v-for="seg in donutSegments"
+                    :key="seg.id"
+                    class="svg-donut__seg"
+                    :class="{ 'is-dimmed': hoveredSubjectId && hoveredSubjectId !== seg.id }"
+                    cx="90"
+                    cy="90"
+                    :r="DONUT_RADIUS"
+                    :style="{ stroke: seg.color }"
+                    :stroke-dasharray="`${donutSegments.length > 1 ? Math.max(0, seg.length - 1.5) : seg.length} ${DONUT_CIRCUMFERENCE}`"
+                    :stroke-dashoffset="-seg.offset"
+                    @mouseenter="hoveredSubjectId = seg.id"
+                    @mouseleave="hoveredSubjectId = null"
+                  />
+                </svg>
+                <div class="svg-donut__center" aria-live="polite">
+                  <strong class="tabular-nums">{{ activeDonutLabel.value }}</strong>
+                  <span>{{ activeDonutLabel.caption }}</span>
+                </div>
+              </div>
               <div class="legend">
-                <span v-for="item in subjectData" :key="item.id"><i :style="{ background: item.color }" />{{ item.label }}（{{ item.value }}）</span>
+                <button
+                  v-for="item in subjectData"
+                  :key="item.id"
+                  type="button"
+                  class="legend-item"
+                  :class="{ 'is-active': hoveredSubjectId === item.id }"
+                  @mouseenter="hoveredSubjectId = item.id"
+                  @mouseleave="hoveredSubjectId = null"
+                  @focus="hoveredSubjectId = item.id"
+                  @blur="hoveredSubjectId = null"
+                ><i :style="{ background: item.color }" />{{ item.label }}（{{ item.value }}）</button>
               </div>
             </div>
           </article>
@@ -414,13 +467,45 @@ const metrics = computed(() => [
         <div v-else-if="activeSection === 'subjects'" class="subject-detail-grid">
           <article class="surface detail-card subject-detail">
             <header class="detail-card__header"><div><h2>学科题量</h2><p>题目按所属学科统计</p></div></header>
-            <div class="donut-wrap donut-wrap--large">
-              <div class="donut donut--large" :style="donutStyle" role="img" :aria-label="`学科分布，共 ${totalQuestions} 道题`"><div><strong>{{ totalQuestions }}</strong><span>总题量</span></div></div>
-              <div class="subject-legend">
-                <div v-for="item in subjectData" :key="item.id">
-                  <span><i :style="{ background: item.color }" />{{ item.label }}</span>
-                  <strong>{{ item.value }} 题</strong>
+            <div class="donut-wrap donut-wrap--large" @mouseleave="hoveredSubjectId = null">
+              <div class="svg-donut svg-donut--large" :aria-label="`学科分布，共 ${totalQuestions} 道题`">
+                <svg viewBox="0 0 180 180" aria-hidden="true">
+                  <circle class="svg-donut__track" cx="90" cy="90" :r="DONUT_RADIUS" />
+                  <circle
+                    v-for="seg in donutSegments"
+                    :key="seg.id"
+                    class="svg-donut__seg"
+                    :class="{ 'is-dimmed': hoveredSubjectId && hoveredSubjectId !== seg.id }"
+                    cx="90"
+                    cy="90"
+                    :r="DONUT_RADIUS"
+                    :style="{ stroke: seg.color }"
+                    :stroke-dasharray="`${donutSegments.length > 1 ? Math.max(0, seg.length - 1.5) : seg.length} ${DONUT_CIRCUMFERENCE}`"
+                    :stroke-dashoffset="-seg.offset"
+                    @mouseenter="hoveredSubjectId = seg.id"
+                    @mouseleave="hoveredSubjectId = null"
+                  />
+                </svg>
+                <div class="svg-donut__center" aria-live="polite">
+                  <strong class="tabular-nums">{{ activeDonutLabel.value }}</strong>
+                  <span>{{ activeDonutLabel.caption }}</span>
                 </div>
+              </div>
+              <div class="subject-legend">
+                <button
+                  v-for="item in subjectData"
+                  :key="item.id"
+                  type="button"
+                  class="subject-legend__item"
+                  :class="{ 'is-active': hoveredSubjectId === item.id }"
+                  @mouseenter="hoveredSubjectId = item.id"
+                  @mouseleave="hoveredSubjectId = null"
+                  @focus="hoveredSubjectId = item.id"
+                  @blur="hoveredSubjectId = null"
+                >
+                  <span><i :style="{ background: item.color }" />{{ item.label }}</span>
+                  <strong class="tabular-nums">{{ item.value }} 题</strong>
+                </button>
               </div>
             </div>
           </article>
@@ -467,15 +552,8 @@ const metrics = computed(() => [
   padding-top: 2px;
 }
 
-.nav-icon {
-  width: 18px;
-  height: 18px;
-  border: 1.5px solid #94a3b8;
-  border-radius: 5px;
-}
-
-.sidebar-menu__item.is-active .nav-icon {
-  border-color: #3b82f6;
+.statistics-sidebar .sidebar-menu__item .el-icon {
+  font-size: 16px;
 }
 
 .statistics-page {
@@ -484,83 +562,117 @@ const metrics = computed(() => [
 }
 
 .statistics-toolbar {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   display: flex;
   justify-content: flex-end;
 }
 
 .period-switch {
-  display: flex;
-  overflow: hidden;
-  border: 1px solid #d8e0ea;
-  border-radius: 8px;
-  background: #fff;
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: 10px;
+  background: var(--tk-bg-subtle);
 }
 
 .period-switch button {
-  min-height: 34px;
-  padding: 0 12px;
+  min-height: 32px;
+  padding: 0 14px;
   border: 0;
-  border-right: 1px solid #e2e8f0;
+  border-radius: 7px;
   background: transparent;
-  color: #64748b;
+  color: var(--tk-ink-muted);
   cursor: pointer;
-  font-size: 11px;
-}
-
-.period-switch button:last-child {
-  border-right: 0;
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease, box-shadow var(--tk-dur-fast) ease;
 }
 
 .period-switch button:hover,
 .period-switch button:focus-visible {
-  background: #eff6ff;
-  color: #2563eb;
+  color: var(--tk-ink-primary);
 }
 
 .period-switch button.is-active {
-  background: #2563eb;
-  color: #fff;
+  background: var(--tk-bg-surface);
+  color: var(--tk-brand-600);
+  font-weight: 600;
+  box-shadow: var(--tk-shadow-xs);
 }
 
 .metric-grid {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 13px;
+  gap: 14px;
 }
 
 .metric-card {
-  min-height: 110px;
-  padding: 18px;
+  position: relative;
+  min-height: 118px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.metric-card::before {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 3px;
+  background: var(--tk-border-subtle);
+  content: '';
+}
+
+.metric-card--primary::before {
+  background: linear-gradient(90deg, var(--tk-brand-600), var(--tk-brand-400));
+}
+
+.metric-card--success::before {
+  background: linear-gradient(90deg, var(--tk-success), #22c55e);
+}
+
+.metric-card--violet::before {
+  background: linear-gradient(90deg, var(--tk-violet), #8b5cf6);
+}
+
+.metric-card--warning::before {
+  background: linear-gradient(90deg, var(--tk-warning), #f59e0b);
 }
 
 .metric-card > span {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
+  font-weight: 500;
 }
 
 .metric-card strong {
-  margin-top: 8px;
-  color: #111827;
-  font-size: 27px;
-  line-height: 1;
+  margin-top: 10px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-xl);
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
 }
 
 .metric-card small {
-  margin-top: 7px;
-  color: #475569;
-  font-size: 10px;
+  margin-top: 8px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
-.metric-card .is-primary { color: #2563eb; }
-.metric-card small.is-warning { color: #d97706; }
+.metric-card .is-primary { color: var(--tk-brand-600); }
+.metric-card strong.is-success { color: var(--tk-success); }
+.metric-card strong.is-violet { color: var(--tk-violet); }
+.metric-card small.is-warning { color: var(--tk-warning); font-weight: 500; }
 
 .state-card {
   min-height: 320px;
-  padding: 30px;
+  padding: 32px;
 }
 
 .state-card--error,
@@ -573,7 +685,7 @@ const metrics = computed(() => [
 
 .state-card--error strong,
 .empty-card strong {
-  color: #1e293b;
+  color: var(--tk-ink-primary);
   font-size: 17px;
 }
 
@@ -581,49 +693,60 @@ const metrics = computed(() => [
 .empty-card p {
   max-width: 560px;
   margin: 8px 0 18px;
-  color: #64748b;
-  font-size: 12px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-sm);
 }
 
 .overview-grid {
   min-height: 430px;
   flex: 1;
   display: grid;
-  grid-template-columns: 1.3fr 1fr .85fr;
-  gap: 13px;
+  grid-template-columns: 1.28fr 1.02fr 0.88fr;
+  gap: 14px;
 }
 
 .chart-card,
 .detail-card {
-  padding: 18px;
+  padding: 20px;
 }
 
 .chart-card header h2,
 .detail-card__header h2 {
   margin: 0;
-  color: #111827;
-  font-size: 15px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-md);
+  font-weight: 700;
 }
 
 .chart-card header p,
 .detail-card__header p {
   margin: 4px 0 0;
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .vertical-bars {
-  height: 290px;
-  margin-top: 24px;
-  padding: 10px 18px 0;
+  height: 296px;
+  margin-top: 22px;
+  padding: 10px 14px 0;
   display: flex;
   align-items: flex-end;
   justify-content: space-around;
-  border-bottom: 1px solid #dfe5ed;
+  gap: 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--tk-border-base);
+  background-image: repeating-linear-gradient(
+    to top,
+    transparent 0,
+    transparent 58px,
+    var(--tk-border-subtle) 58px,
+    var(--tk-border-subtle) 59px
+  );
 }
 
 .vertical-bar {
-  width: 13%;
+  flex: 1 0 46px;
+  max-width: 72px;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -631,35 +754,44 @@ const metrics = computed(() => [
 }
 
 .vertical-bar strong {
-  margin-bottom: 5px;
-  color: #64748b;
-  font-size: 9px;
-  opacity: 0;
-  transition: opacity .15s ease;
-}
-
-.vertical-bar:hover strong {
-  opacity: 1;
+  margin-bottom: 6px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .bar-track {
   min-height: 0;
   flex: 1;
-  width: 34px;
+  width: 28px;
   display: flex;
   align-items: flex-end;
 }
 
 .bar-track i {
   width: 100%;
-  min-height: 2px;
-  border-radius: 5px 5px 0 0;
+  min-height: 4px;
+  border-radius: 6px 6px 2px 2px;
+  opacity: 0.92;
+  transition: transform var(--tk-dur-fast) var(--tk-ease-out), opacity var(--tk-dur-fast) ease;
+}
+
+.bar-track i.is-empty {
+  min-height: 0;
+  opacity: 0;
+}
+
+.vertical-bar:hover .bar-track i {
+  opacity: 1;
+  transform: translateY(-2px);
 }
 
 .vertical-bar span {
   padding: 10px 0 0;
-  color: #475569;
-  font-size: 10px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+  font-weight: 500;
   white-space: nowrap;
 }
 
@@ -671,48 +803,106 @@ const metrics = computed(() => [
   justify-content: center;
 }
 
-.donut {
-  width: 170px;
-  height: 170px;
-  padding: 34px;
-  border-radius: 50%;
+.svg-donut {
+  position: relative;
+  width: 184px;
+  height: 184px;
+  flex: 0 0 auto;
 }
 
-.donut > div {
+.svg-donut--large {
+  width: 210px;
+  height: 210px;
+}
+
+.svg-donut svg {
   width: 100%;
   height: 100%;
+  transform: rotate(-90deg);
+}
+
+.svg-donut__track {
+  fill: none;
+  stroke: var(--tk-bg-subtle);
+  stroke-width: 22;
+}
+
+.svg-donut__seg {
+  fill: none;
+  stroke-width: 22;
+  cursor: pointer;
+  transition: opacity var(--tk-dur-fast) ease, stroke-width var(--tk-dur-fast) ease;
+}
+
+.svg-donut__seg:hover {
+  stroke-width: 25;
+}
+
+.svg-donut__seg.is-dimmed {
+  opacity: 0.32;
+}
+
+.svg-donut__center {
+  position: absolute;
+  inset: 28px;
   display: grid;
   place-items: center;
   align-content: center;
-  border-radius: 50%;
-  background: #fff;
+  text-align: center;
+  pointer-events: none;
 }
 
-.donut strong {
-  font-size: 24px;
+.svg-donut__center strong {
+  color: var(--tk-ink-primary);
+  font-size: 26px;
+  font-weight: 750;
+  line-height: 1.1;
 }
 
-.donut span {
-  margin-top: 3px;
-  color: #64748b;
-  font-size: 10px;
+.svg-donut__center span {
+  max-width: 110px;
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .legend {
-  margin-top: 28px;
+  margin-top: 22px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 12px;
-  color: #475569;
-  font-size: 9px;
+  gap: 8px 12px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-xs);
+}
+
+.legend-item {
+  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  border-radius: var(--tk-radius-pill);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
+}
+
+.legend-item:hover,
+.legend-item:focus-visible,
+.legend-item.is-active {
+  background: var(--tk-bg-hover);
+  color: var(--tk-ink-primary);
 }
 
 .legend i,
 .subject-legend i {
-  width: 7px;
-  height: 7px;
-  margin-right: 4px;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
   display: inline-block;
   border-radius: 50%;
 }
@@ -722,22 +912,26 @@ const metrics = computed(() => [
 }
 
 .chapter-list > div {
-  margin-bottom: 17px;
+  margin-bottom: 18px;
 }
 
 .chapter-list p {
-  margin: 0 0 7px;
+  margin: 0 0 8px;
   display: flex;
   justify-content: space-between;
   gap: 10px;
-  color: #334155;
-  font-size: 10px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .chapter-list p span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chapter-list p strong {
+  font-variant-numeric: tabular-nums;
 }
 
 .detail-card {
@@ -752,92 +946,136 @@ const metrics = computed(() => [
 }
 
 .horizontal-bars {
-  margin-bottom: 25px;
+  margin-bottom: 26px;
   display: grid;
   gap: 14px;
 }
 
 .horizontal-bar {
   display: grid;
-  grid-template-columns: 110px minmax(200px, 1fr) 70px;
+  grid-template-columns: 120px minmax(200px, 1fr) 76px;
   align-items: center;
-  gap: 13px;
-  color: #334155;
-  font-size: 11px;
+  gap: 14px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .horizontal-bar > div {
   height: 10px;
   overflow: hidden;
-  border-radius: 6px;
-  background: #eef2f7;
+  border-radius: var(--tk-radius-pill);
+  background: var(--tk-bg-subtle);
 }
 
 .horizontal-bar i {
   height: 100%;
   display: block;
-  border-radius: 6px;
+  border-radius: var(--tk-radius-pill);
 }
 
 .horizontal-bar strong {
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .statistics-table {
-  border-top: 1px solid #edf1f5;
+  border-top: 1px solid var(--tk-border-subtle);
 }
 
 .subject-detail-grid {
   display: grid;
   grid-template-columns: 1fr 1.2fr;
-  gap: 13px;
+  gap: 14px;
 }
 
 .donut-wrap--large {
   min-height: 0;
   flex-direction: row;
-  gap: 42px;
-}
-
-.donut--large {
-  width: 200px;
-  height: 200px;
-  flex: 0 0 200px;
+  gap: 36px;
 }
 
 .subject-legend {
   min-width: 190px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.subject-legend > div {
-  padding: 10px 0;
+.subject-legend__item {
+  position: relative;
+  width: 100%;
+  padding: 10px 8px;
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  border-bottom: 1px solid #edf1f5;
-  color: #475569;
-  font-size: 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
+}
+
+.subject-legend__item:not(:last-child)::after {
+  position: absolute;
+  right: 8px;
+  bottom: -1px;
+  left: 8px;
+  height: 1px;
+  background: var(--tk-border-subtle);
+  content: '';
+  pointer-events: none;
+}
+
+.subject-legend__item:hover::after,
+.subject-legend__item:focus-visible::after,
+.subject-legend__item.is-active::after {
+  opacity: 0;
+}
+
+.subject-legend__item > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subject-legend__item strong {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.subject-legend__item:hover,
+.subject-legend__item:focus-visible,
+.subject-legend__item.is-active {
+  background: var(--tk-bg-hover);
+  color: var(--tk-ink-primary);
 }
 
 .rank-list > div {
   padding: 12px 0;
   display: grid;
-  grid-template-columns: 28px 1fr auto;
+  grid-template-columns: 30px 1fr auto;
   align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid #edf1f5;
+  gap: 12px;
+  border-bottom: 1px solid var(--tk-border-subtle);
 }
 
 .rank {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
-  background: #eff6ff;
-  color: #2563eb;
-  font-size: 10px;
+  border-radius: var(--tk-radius-xs);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-600);
+  font-size: var(--tk-text-xs);
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .rank-list strong,
@@ -846,17 +1084,20 @@ const metrics = computed(() => [
 }
 
 .rank-list strong {
-  font-size: 11px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .rank-list small {
   margin-top: 3px;
-  color: #94a3b8;
-  font-size: 9px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .rank-list b {
-  font-size: 11px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
+  font-variant-numeric: tabular-nums;
 }
 
 .tag-grid {
@@ -867,35 +1108,36 @@ const metrics = computed(() => [
 }
 
 .tag-stat {
-  padding: 18px;
+  padding: 16px 18px;
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 8px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: #fbfdff;
-  color: #334155;
+  border: 1px solid var(--tk-border-subtle);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-sidebar);
+  color: var(--tk-ink-primary);
 }
 
 .tag-stat span {
-  font-size: 12px;
+  font-size: var(--tk-text-sm);
   font-weight: 600;
 }
 
 .tag-stat strong {
-  color: #2563eb;
-  font-size: 18px;
+  color: var(--tk-brand-600);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
 }
 
 .tag-stat small {
   grid-column: 1 / -1;
-  color: #64748b;
-  font-size: 9px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
 }
 
 .inline-empty {
   padding: 36px;
-  color: #64748b;
+  color: var(--tk-ink-muted);
   text-align: center;
 }
 
@@ -910,17 +1152,43 @@ const metrics = computed(() => [
   border: 0;
 }
 
-@media (max-width: 1280px) {
+@media (max-width: 1320px) {
+  .donut-wrap--large {
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .subject-legend {
+    width: 100%;
+  }
+}
+
+@media (max-width: 1200px) {
   .overview-grid {
-    grid-template-columns: 1.15fr .9fr .8fr;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .chapter-card {
+    grid-column: 1 / -1;
   }
 
   .metric-card {
-    padding: 15px;
+    padding: 16px;
   }
 
   .tag-grid {
     grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (max-width: 1020px) {
+  .metric-grid,
+  .subject-detail-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .subject-detail-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

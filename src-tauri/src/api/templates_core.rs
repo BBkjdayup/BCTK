@@ -16,9 +16,13 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::docx::{
-    Diagnostic, DocxError, DocxLimits, PackageKind, TemplateAnchor, TemplatePackageAnalysis,
-    analyze_template_package_with_requirements, prepare_template_source, read_mathtype_from_docx,
+use crate::{
+    docx::{
+        Diagnostic, DocxError, DocxLimits, PackageKind, TemplateAnchor, TemplatePackageAnalysis,
+        analyze_template_package_with_requirements, prepare_template_source,
+        verify_and_sanitize_template_mathtype,
+    },
+    infra::lower_hex,
 };
 
 pub(crate) const TEMPLATE_ANALYSIS_SCHEMA_VERSION: u32 = 1;
@@ -62,12 +66,6 @@ pub(crate) struct ManagedTemplateConfigurationResult {
     pub diagnostics: Vec<Diagnostic>,
     pub analysis_schema_version: u32,
     pub parser_version: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ManagedTemplateTombstone {
-    original_file_name: String,
-    tombstone_file_name: String,
 }
 
 #[derive(Debug)]
@@ -138,6 +136,22 @@ impl Error for ManagedTemplateError {
 impl From<DocxError> for ManagedTemplateError {
     fn from(error: DocxError) -> Self {
         Self::Docx(error)
+    }
+}
+
+fn map_template_mathtype_error(error: DocxError) -> ManagedTemplateError {
+    if matches!(&error, DocxError::Xml { part_name, .. }
+        if part_name == "MathType Equation Native"
+            || part_name.starts_with("word/embeddings/"))
+    {
+        ManagedTemplateError::InvalidSource {
+            code: "TEMPLATE_EMBEDDED_OBJECT_UNSUPPORTED",
+            message: format!(
+                "模板包含无法安全处理的嵌入对象。模板导入只支持能够完整解析的 MathType 公式：{error}"
+            ),
+        }
+    } else {
+        ManagedTemplateError::Docx(error)
     }
 }
 
@@ -238,39 +252,69 @@ pub(crate) fn import_managed_template(
 
     // General package/anchor errors must be reported before MathType extraction,
     // otherwise ordinary DOCX problems are mislabeled as embedded-object errors.
-    let mathtype_formula_count = if limits.allow_mathtype_ole {
-        read_mathtype_from_docx(Cursor::new(&bytes), limits)
-            .map_err(|error| {
-                if matches!(&error, DocxError::Xml { part_name, .. }
-                    if part_name == "MathType Equation Native"
-                        || part_name.starts_with("word/embeddings/"))
-                {
-                    ManagedTemplateError::InvalidSource {
-                        code: "TEMPLATE_EMBEDDED_OBJECT_UNSUPPORTED",
-                        message: format!(
-                            "模板包含无法安全处理的嵌入对象。模板导入只支持能够完整解析的 MathType 公式：{error}"
-                        ),
-                    }
-                } else {
-                    ManagedTemplateError::Docx(error)
-                }
-            })?
-            .len()
+    let (bytes, mathtype_formula_count, body_has_mathtype) = if limits.allow_mathtype_ole {
+        verify_and_sanitize_template_mathtype(bytes, limits).map_err(map_template_mathtype_error)?
     } else {
-        0
+        (bytes, 0, false)
     };
-    if mathtype_formula_count > 0 {
+    if mathtype_formula_count > 0 || body_has_mathtype {
+        let display_count = mathtype_formula_count.max(1);
+        if expected_kind == PackageKind::Template {
+            analysis.diagnostics.push(Diagnostic::error(
+                "TEMPLATE_DOTX_MATHTYPE_UNSUPPORTED",
+                Some("word/document.xml"),
+                format!(
+                    "检测到 {display_count} 个正文 MathType 公式。Word 模板文件（.dotx）不支持在线区域配置清理公式，请在 Word 中另存为 .docx 或先删除正文中的 MathType 公式后再导入。"
+                ),
+            ));
+            return Ok(rejected_import(original_file_name, analysis));
+        }
         analysis.diagnostics.push(Diagnostic::warning(
             "TEMPLATE_MATHTYPE_REQUIRES_CONFIGURATION",
             Some("word/document.xml"),
             format!(
-                "检测到 {mathtype_formula_count} 个 MathType 公式。请在“调整区域”中完整选择试题范围；保存正式模板时会删除这些 OLE 对象。"
+                "检测到 {display_count} 个 MathType 公式。请在“调整区域”中完整选择试题范围；保存正式模板时会删除这些 OLE 对象。"
             ),
         ));
+    } else if limits.allow_mathtype_ole {
+        // 无正文 MathType（可能标为 ready 入库）时，使用严格无 OLE 策略复检最终包，
+        // 并基于净化后的实际字节重算 archive_bytes、part_count 与 total_uncompressed_bytes。
+        let strict_limits = DocxLimits {
+            allow_mathtype_ole: false,
+            ..limits.clone()
+        };
+        let mut strict_analysis = analyze_template_package_with_requirements(
+            Cursor::new(&bytes),
+            required_anchor_names,
+            &strict_limits,
+        )?;
+        if detached_template {
+            strict_analysis.diagnostics.push(Diagnostic::warning(
+                "TEMPLATE_ATTACHED_TEMPLATE_REMOVED",
+                Some("word/settings.xml"),
+                "已解除旧 Word 模板关联，保留文档现有内容和样式；原文件未修改。",
+            ));
+        }
+        if strict_analysis.package_kind != PackageKind::Unknown
+            && strict_analysis.package_kind != expected_kind
+        {
+            strict_analysis.diagnostics.push(Diagnostic::error(
+                "DOCX_TEMPLATE_EXTENSION_MISMATCH",
+                None::<String>,
+                format!(
+                    "file extension '.{source_extension}' does not match package kind {:?}",
+                    strict_analysis.package_kind
+                ),
+            ));
+        }
+        if !strict_analysis.is_acceptable() {
+            return Ok(rejected_import(original_file_name, strict_analysis));
+        }
+        analysis = strict_analysis;
     }
 
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    let digest_hex = bytes_to_lower_hex(&digest);
+    let digest_hex = lower_hex(&digest);
     let canonical_templates_dir = prepare_templates_dir(templates_dir)?;
     let managed_file_name = format!("{}.{}", uuid::Uuid::now_v7(), source_extension);
     debug_assert!(is_managed_template_file_name(&managed_file_name));
@@ -333,7 +377,7 @@ pub(crate) fn store_configured_managed_template(
         }));
     }
     let digest: [u8; 32] = Sha256::digest(bytes).into();
-    let digest_hex = bytes_to_lower_hex(&digest);
+    let digest_hex = lower_hex(&digest);
     let canonical_templates_dir = prepare_templates_dir(templates_dir)?;
     let managed_file_name = format!("{}.docx", uuid::Uuid::now_v7());
     let final_path = canonical_templates_dir.join(&managed_file_name);
@@ -367,17 +411,43 @@ pub(crate) fn store_configured_managed_template(
     })
 }
 
-/// Deletes only a single backend-generated file directly inside the canonical
-/// managed templates directory. Client-provided paths are never accepted.
+/// 仅删除受管模板目录内由后端生成的单个常规模板文件；客户端路径或符号链接一律拒绝。
 pub(crate) fn delete_managed_template_file(
     templates_dir: &Path,
     managed_file_name: &str,
 ) -> Result<bool, ManagedTemplateError> {
-    let Some(tombstone) = stage_managed_template_delete(templates_dir, managed_file_name)? else {
-        return Ok(false);
+    if !is_managed_template_file_name(managed_file_name) {
+        return Err(ManagedTemplateError::UnsafeManagedFileName(
+            managed_file_name.to_owned(),
+        ));
+    }
+    let canonical_templates_dir = canonical_templates_dir(templates_dir)?;
+    let candidate = canonical_templates_dir.join(managed_file_name);
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ManagedTemplateError::io(
+                "read managed template metadata",
+                candidate,
+                error,
+            ));
+        }
     };
-    finalize_managed_template_delete(templates_dir, &tombstone)?;
-    Ok(true)
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ManagedTemplateError::UnsafeManagedFileName(
+            managed_file_name.to_owned(),
+        ));
+    }
+    match fs::remove_file(&candidate) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ManagedTemplateError::io(
+            "delete managed template file",
+            candidate,
+            error,
+        )),
+    }
 }
 
 /// Reads a catalogue-owned template only from the private templates directory
@@ -449,97 +519,6 @@ pub(crate) fn read_verified_managed_template(
     Ok(bytes)
 }
 
-/// Atomically hides a managed template before its SQLite row is deleted. If
-/// the database transaction fails, call [`restore_managed_template_delete`].
-pub(crate) fn stage_managed_template_delete(
-    templates_dir: &Path,
-    managed_file_name: &str,
-) -> Result<Option<ManagedTemplateTombstone>, ManagedTemplateError> {
-    if !is_managed_template_file_name(managed_file_name) {
-        return Err(ManagedTemplateError::UnsafeManagedFileName(
-            managed_file_name.to_owned(),
-        ));
-    }
-    let canonical_templates_dir = canonical_templates_dir(templates_dir)?;
-    let candidate = canonical_templates_dir.join(managed_file_name);
-    let metadata = match fs::symlink_metadata(&candidate) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(ManagedTemplateError::io(
-                "read managed template metadata",
-                candidate,
-                error,
-            ));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ManagedTemplateError::UnsafeManagedFileName(
-            managed_file_name.to_owned(),
-        ));
-    }
-    let tombstone_file_name = format!(".zt-delete-{}.tombstone", uuid::Uuid::now_v7());
-    let tombstone_path = canonical_templates_dir.join(&tombstone_file_name);
-    if path_entry_exists(&tombstone_path).map_err(|error| {
-        ManagedTemplateError::io("check template tombstone", &tombstone_path, error)
-    })? {
-        return Err(ManagedTemplateError::InvalidSource {
-            code: "TEMPLATE_TOMBSTONE_COLLISION",
-            message: "generated template tombstone already exists".to_owned(),
-        });
-    }
-    fs::rename(&candidate, &tombstone_path).map_err(|error| {
-        ManagedTemplateError::io("stage managed template deletion", &candidate, error)
-    })?;
-    Ok(Some(ManagedTemplateTombstone {
-        original_file_name: managed_file_name.to_owned(),
-        tombstone_file_name,
-    }))
-}
-
-pub(crate) fn restore_managed_template_delete(
-    templates_dir: &Path,
-    tombstone: &ManagedTemplateTombstone,
-) -> Result<(), ManagedTemplateError> {
-    validate_tombstone(tombstone)?;
-    let canonical_templates_dir = canonical_templates_dir(templates_dir)?;
-    let tombstone_path = canonical_templates_dir.join(&tombstone.tombstone_file_name);
-    let original_path = canonical_templates_dir.join(&tombstone.original_file_name);
-    if path_entry_exists(&original_path).map_err(|error| {
-        ManagedTemplateError::io("check template restore destination", &original_path, error)
-    })? {
-        return Err(ManagedTemplateError::InvalidSource {
-            code: "TEMPLATE_RESTORE_DESTINATION_EXISTS",
-            message: "managed template destination already exists during restore".to_owned(),
-        });
-    }
-    fs::rename(&tombstone_path, &original_path).map_err(|error| {
-        ManagedTemplateError::io("restore managed template deletion", tombstone_path, error)
-    })?;
-    Ok(())
-}
-
-pub(crate) fn finalize_managed_template_delete(
-    templates_dir: &Path,
-    tombstone: &ManagedTemplateTombstone,
-) -> Result<(), ManagedTemplateError> {
-    validate_tombstone(tombstone)?;
-    let canonical_templates_dir = canonical_templates_dir(templates_dir)?;
-    let tombstone_path = canonical_templates_dir.join(&tombstone.tombstone_file_name);
-    let metadata = fs::symlink_metadata(&tombstone_path).map_err(|error| {
-        ManagedTemplateError::io("read template tombstone metadata", &tombstone_path, error)
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ManagedTemplateError::UnsafeManagedFileName(
-            tombstone.tombstone_file_name.clone(),
-        ));
-    }
-    fs::remove_file(&tombstone_path).map_err(|error| {
-        ManagedTemplateError::io("finalize managed template deletion", tombstone_path, error)
-    })?;
-    Ok(())
-}
-
 pub(crate) fn is_managed_template_file_name(name: &str) -> bool {
     let path = Path::new(name);
     let mut components = path.components();
@@ -575,27 +554,6 @@ fn source_extension(path: &Path) -> Result<&str, ManagedTemplateError> {
             message: "template must use a .docx or .dotx extension".to_owned(),
         })
     }
-}
-
-fn validate_tombstone(tombstone: &ManagedTemplateTombstone) -> Result<(), ManagedTemplateError> {
-    if !is_managed_template_file_name(&tombstone.original_file_name)
-        || !is_tombstone_file_name(&tombstone.tombstone_file_name)
-    {
-        return Err(ManagedTemplateError::UnsafeManagedFileName(
-            tombstone.tombstone_file_name.clone(),
-        ));
-    }
-    Ok(())
-}
-
-fn is_tombstone_file_name(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix(".zt-delete-")
-        .and_then(|value| value.strip_suffix(".tombstone"))
-    else {
-        return false;
-    };
-    is_lowercase_uuid_v7(stem)
 }
 
 fn read_bounded_source(
@@ -720,16 +678,6 @@ fn path_entry_exists(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    result
 }
 
 fn is_lowercase_uuid_v7(stem: &str) -> bool {
@@ -1209,28 +1157,6 @@ mod tests {
     }
 
     #[test]
-    fn staged_deletion_can_be_restored_or_finalized() {
-        let workspace = TestWorkspace::new();
-        let templates = workspace.0.join("templates");
-        fs::create_dir(&templates).unwrap();
-        let name = format!("{}.docx", uuid::Uuid::now_v7());
-        fs::write(templates.join(&name), b"managed").unwrap();
-
-        let tombstone = stage_managed_template_delete(&templates, &name)
-            .unwrap()
-            .expect("file should be staged");
-        assert!(!templates.join(&name).exists());
-        restore_managed_template_delete(&templates, &tombstone).unwrap();
-        assert_eq!(fs::read(templates.join(&name)).unwrap(), b"managed");
-
-        let tombstone = stage_managed_template_delete(&templates, &name)
-            .unwrap()
-            .expect("restored file should be staged again");
-        finalize_managed_template_delete(&templates, &tombstone).unwrap();
-        assert!(!templates.join(&name).exists());
-    }
-
-    #[test]
     fn verified_reader_rejects_changed_content_and_unsafe_names() {
         let workspace = TestWorkspace::new();
         let templates = workspace.0.join("templates");
@@ -1297,5 +1223,215 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code(), "TEMPLATE_MANAGED_FILE_UNSAFE");
+    }
+
+    #[test]
+    fn sanitized_non_body_mathtype_template_recomputes_package_metadata_and_passes_strict_check() {
+        let mut ole_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut ole_cursor).unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; 28];
+            payload[0] = 28;
+            payload
+                .extend_from_slice(&[5, 1, 0, 7, 0, b'T', 0, 1, 1, 0, 2, 0, 0x81, b'x', 0, 0, 0]);
+            stream.write_all(&payload).unwrap();
+        }
+        let ole_bytes = ole_cursor.into_inner();
+
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>{{ZT_QUESTIONS}}</w:t></w:r></w:p></w:body>
+</w:document>"#;
+        let header_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:p><w:r><w:pict><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rHdrEq"/></w:pict></w:r></w:p>
+</w:hdr>"#;
+        let header_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rHdrEq" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+
+        let mut source_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut source_cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("word/document.xml", doc_xml.as_bytes()),
+                ("word/header1.xml", header_xml.as_bytes()),
+                ("word/_rels/header1.xml.rels", header_rels.as_bytes()),
+                ("word/embeddings/oleObject1.bin", ole_bytes.as_slice()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let source_bytes = source_cursor.into_inner();
+
+        let workspace = TestWorkspace::new();
+        let source = workspace.0.join("header-mathtype.docx");
+        let templates = workspace.0.join("templates");
+        fs::write(&source, &source_bytes).unwrap();
+
+        let result = import_managed_template(&source, &templates, &[], &mathtype_limits()).unwrap();
+        assert!(result.imported, "{:?}", result.diagnostics);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|item| item.code == "TEMPLATE_MATHTYPE_REQUIRES_CONFIGURATION")
+        );
+
+        let file_meta = result.file.expect("净化后的模板应生成托管文件");
+        let stored_bytes = fs::read(templates.join(&file_meta.managed_file_name)).unwrap();
+        // 验证最终元数据与净化落盘后的实际包一致（非净化前原始包数据）
+        assert_eq!(result.archive_bytes, file_meta.file_byte_size);
+        assert_eq!(result.archive_bytes, stored_bytes.len() as u64);
+        assert_eq!(
+            result.part_count, 5,
+            "word/embeddings/oleObject1.bin 移除后应剩余 5 个部件"
+        );
+        let strict = analyze_template_package_with_requirements(
+            Cursor::new(&stored_bytes),
+            &[],
+            &DocxLimits::default(),
+        )
+        .unwrap();
+        assert!(strict.is_acceptable(), "{:?}", strict.diagnostics);
+        assert_eq!(result.part_count, strict.part_count);
+        assert_eq!(
+            result.total_uncompressed_bytes,
+            strict.total_uncompressed_bytes
+        );
+    }
+
+    #[test]
+    fn rejects_dotx_with_body_mathtype_at_import_and_allows_non_body_sanitized_dotx() {
+        let mut ole_cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut ole_cursor).unwrap();
+            let mut stream = comp.create_stream("/Equation Native").unwrap();
+            let mut payload = vec![0u8; 28];
+            payload[0] = 28;
+            payload
+                .extend_from_slice(&[5, 1, 0, 7, 0, b'T', 0, 1, 1, 0, 2, 0, 0x81, b'x', 0, 0, 0]);
+            stream.write_all(&payload).unwrap();
+        }
+        let ole_bytes = ole_cursor.into_inner();
+
+        let template_content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+        // 1. 含正文 MathType 的 .dotx 必须在导入阶段直接拒收，绝不入库
+        let body_mt_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rBodyEq"/></w:object></w:r></w:p>
+    <w:p><w:r><w:t>{{ZT_QUESTIONS}}</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let body_mt_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rBodyEq" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+        let mut body_dotx_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut body_dotx_cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("[Content_Types].xml", template_content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("word/document.xml", body_mt_doc.as_bytes()),
+                ("word/_rels/document.xml.rels", body_mt_rels.as_bytes()),
+                ("word/embeddings/oleObject1.bin", ole_bytes.as_slice()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let workspace = TestWorkspace::new();
+        let body_dotx = workspace.0.join("body-mathtype.dotx");
+        let templates = workspace.0.join("templates");
+        fs::write(&body_dotx, body_dotx_cursor.into_inner()).unwrap();
+        let rejected =
+            import_managed_template(&body_dotx, &templates, &[], &mathtype_limits()).unwrap();
+        assert!(!rejected.imported, "含正文 MathType 的 .dotx 必须直接拒收");
+        assert!(rejected.file.is_none());
+        assert!(!templates.exists());
+        assert!(
+            rejected
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "TEMPLATE_DOTX_MATHTYPE_UNSUPPORTED"),
+            "{:?}",
+            rejected.diagnostics
+        );
+
+        // 2. 仅页眉含 MathType、正文干净的 .dotx 自动净化后可安全入库
+        let clean_doc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>{{ZT_QUESTIONS}}</w:t></w:r></w:p></w:body>
+</w:document>"#;
+        let header_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:o="urn:schemas-microsoft-com:office:office"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:p><w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rHdrEq"/></w:object></w:r></w:p>
+</w:hdr>"#;
+        let header_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rHdrEq" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>
+</Relationships>"#;
+        let mut header_dotx_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut header_dotx_cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("[Content_Types].xml", template_content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("word/document.xml", clean_doc.as_bytes()),
+                ("word/header1.xml", header_xml.as_bytes()),
+                ("word/_rels/header1.xml.rels", header_rels.as_bytes()),
+                ("word/embeddings/oleObject1.bin", ole_bytes.as_slice()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let header_dotx = workspace.0.join("header-mathtype.dotx");
+        fs::write(&header_dotx, header_dotx_cursor.into_inner()).unwrap();
+        let accepted =
+            import_managed_template(&header_dotx, &templates, &[], &mathtype_limits()).unwrap();
+        assert!(accepted.imported, "{:?}", accepted.diagnostics);
+        assert_eq!(accepted.package_kind, PackageKind::Template);
     }
 }

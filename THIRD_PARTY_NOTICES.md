@@ -16,7 +16,7 @@
 - Tauri：Apache License 2.0 / MIT License。
 - Reqwest、Hyper 与 Rustls：Apache License 2.0 / MIT License，用于通过 HTTPS 连接自建云服务，不收取按用户或按请求费用。
 - SQLite：Public Domain。
-- Calamine 0.36.1：MIT License，用于在本机安全读取 `.xlsx` 题库文件；软件不会执行工作簿公式，也不依赖 Microsoft Office、WPS Office 或云服务。
+- Calamine 0.38.0：MIT License，用于在本机安全读取 `.xlsx` 题库文件；软件不会执行工作簿公式，也不依赖 Microsoft Office、WPS Office 或云服务。
 - Rust 依赖的具体版本与许可证以 `src-tauri/Cargo.lock` 和各 crate 随附许可证为准。
 
 锁文件审计还包含少量 MPL-2.0 组件：前端构建链中的 `lightningcss`，以及 Tauri 依赖树中的 `cssparser`、`cssparser-macros`、`dtoa-short`、`option-ext` 和 `selectors`。本项目未修改这些组件；其对应源代码可按 `pnpm-lock.yaml` 或 `src-tauri/Cargo.lock` 中的精确版本从 npm、crates.io 及各项目主页免费取得。MPL-2.0 不收取商用版权费，但如果以后修改这些 MPL 文件并分发，修改后的对应文件仍需按 MPL-2.0 提供源代码。

@@ -6,6 +6,7 @@ import type {
   RichContent,
 } from '../types/domain'
 import { clonePlain } from './clonePlain'
+import { editorDocumentHtml } from './tiptapSchema'
 
 export const DEFAULT_DOCUMENT_ENTRY_TEMPLATE_ID = 'labeled_fields_v1'
 
@@ -143,6 +144,7 @@ function primaryMarkerReplacement(
   line: string,
   from: DocumentEntryTemplateConfig,
   to: DocumentEntryTemplateConfig,
+  allowQuestionSeparator = true,
 ): PrefixReplacement | null {
   const indentationLength = leadingWhitespaceLength(line)
   const body = line.slice(indentationLength)
@@ -167,7 +169,7 @@ function primaryMarkerReplacement(
       replacement: `${line.slice(0, indentationLength)}${optionMarker(to.optionStyle, option.letter)}`,
     }
   }
-  if (from.questionSeparator && body.trim() === from.questionSeparator) {
+  if (allowQuestionSeparator && from.questionSeparator && body.trim() === from.questionSeparator) {
     return {
       consumed: line.length,
       replacement: to.questionSeparator,
@@ -206,13 +208,96 @@ function replaceLineText(
   return { text, count }
 }
 
+function escapePlainHtml(value: string) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/** 允许递归转换子块标记的容器块类型（表格结构不直接拆解以免破坏 schema 或误改单元格数据） */
+const CONTAINER_BLOCK_TYPES = new Set([
+  'blockquote',
+  'bulletList',
+  'orderedList',
+  'listItem',
+])
+
+const NON_CONVERTIBLE_BLOCK_TYPES = new Set([
+  'table',
+  'tableRow',
+  'tableCell',
+  'tableHeader',
+  'horizontalRule',
+])
+
+/** 比较两个 Tiptap 文本节点的 `marks` 序列是否等价，用于安全合并因换行拆分出的相邻文本段 */
+function hasSameMarks(left: JSONContent, right: JSONContent): boolean {
+  const leftMarks = left.marks
+  const rightMarks = right.marks
+  if (!leftMarks?.length && !rightMarks?.length) return true
+  if (!leftMarks || !rightMarks || leftMarks.length !== rightMarks.length) return false
+  return JSON.stringify(leftMarks) === JSON.stringify(rightMarks)
+}
+
+/** 从转换后的 Tiptap 文档结构同构提取纯文本，保证 `plainText` 与 `document`/`html` 完全一致 */
+function extractDocumentPlainText(doc: JSONContent, delimitMath = false): string {
+  const readInline = (node: JSONContent): string => {
+    if (node.type === 'text') return node.text ?? ''
+    if (node.type === 'hardBreak') return '\n'
+    if (node.type === 'mathNode') {
+      const latex = String(node.attrs?.latex ?? '').trim()
+      if (!latex) return ''
+      return delimitMath ? `\\(${latex}\\)` : latex
+    }
+    if (node.type === 'image') return String(node.attrs?.alt ?? '')
+    if (node.type === 'horizontalRule') return '---'
+    return (node.content ?? []).map(readInline).join('')
+  }
+
+  const readBlock = (node: JSONContent): string => {
+    if (node.type === 'horizontalRule') return '---'
+    if (
+      node.type === 'doc'
+      || node.type === 'blockquote'
+      || node.type === 'bulletList'
+      || node.type === 'orderedList'
+      || node.type === 'listItem'
+      || node.type === 'table'
+      || node.type === 'tableCell'
+      || node.type === 'tableHeader'
+    ) {
+      return (node.content ?? []).map(readBlock).join('\n')
+    }
+    if (node.type === 'tableRow') {
+      return (node.content ?? []).map(readBlock).join('\t')
+    }
+    return (node.content ?? []).map(readInline).join('')
+  }
+
+  return readBlock(doc)
+}
+
+function leadingPureText(nodes: JSONContent[]): string {
+  let prefix = ''
+  for (const node of nodes) {
+    if (node.type !== 'text') break
+    prefix += node.text ?? ''
+  }
+  return prefix
+}
+
 function convertInlineLine(
   nodes: JSONContent[],
   from: DocumentEntryTemplateConfig,
   to: DocumentEntryTemplateConfig,
 ) {
-  const text = nodes.map((node) => node.type === 'text' ? node.text ?? '' : '').join('')
-  const replacement = primaryMarkerReplacement(text, from, to)
+  // 仅当整行全部由文本节点构成（不含 mathNode/image 等非文本节点）时，才允许匹配题目分隔线
+  const onlyTextNodes = nodes.every((node) => node.type === 'text')
+  const text = leadingPureText(nodes)
+  const replacement = primaryMarkerReplacement(text, from, to, onlyTextNodes)
   if (!replacement) return { nodes, count: 0 }
 
   let remaining = replacement.consumed
@@ -221,15 +306,20 @@ function convertInlineLine(
     if (node.type !== 'text' || remaining <= 0) return [node]
     const current = node.text ?? ''
     const removed = Math.min(current.length, remaining)
+    // 跳过行首空文本节点 `{ type: 'text', text: '' }`，确保新标记继承真实标记节点的 marks
+    if (removed === 0) return []
     remaining -= removed
     const suffix = current.slice(removed)
     if (!inserted) {
       inserted = true
-      return [{ ...node, text: replacement.replacement + suffix }]
+      const nextText = replacement.replacement + suffix
+      return nextText.length > 0 ? [{ ...node, text: nextText }] : []
     }
     return suffix ? [{ ...node, text: suffix }] : []
   })
-  if (!inserted) converted.unshift({ type: 'text', text: replacement.replacement })
+  if (!inserted && replacement.replacement) {
+    converted.unshift({ type: 'text', text: replacement.replacement })
+  }
   return { nodes: converted, count: 1 }
 }
 
@@ -237,35 +327,81 @@ function convertBlock(
   block: JSONContent,
   from: DocumentEntryTemplateConfig,
   to: DocumentEntryTemplateConfig,
-) {
+): { block: JSONContent; count: number } {
   const cloned = clonePlain(block)
-  if (!cloned.content?.length) return { block: cloned, count: 0 }
+  if (!cloned.content?.length || NON_CONVERTIBLE_BLOCK_TYPES.has(cloned.type ?? '')) {
+    return { block: cloned, count: 0 }
+  }
+  if (CONTAINER_BLOCK_TYPES.has(cloned.type ?? '')) {
+    let count = 0
+    cloned.content = cloned.content.map((child) => {
+      const converted = convertBlock(child, from, to)
+      count += converted.count
+      return converted.block
+    })
+    return { block: cloned, count }
+  }
+
   const result: JSONContent[] = []
   let line: JSONContent[] = []
   let count = 0
+  let mergeNextTextIntoResult = false
+
+  /** 向结果列表追加节点；仅在文本换行拼接边界合并同 marks 的相邻文本段 */
+  const appendResultNode = (node: JSONContent, allowMergeWithPrevious: boolean) => {
+    if (node.type === 'text') {
+      if (!node.text) return
+      const prev = result[result.length - 1]
+      if (allowMergeWithPrevious && prev?.type === 'text' && hasSameMarks(prev, node)) {
+        prev.text = `${prev.text ?? ''}${node.text}`
+        return
+      }
+    }
+    result.push(node)
+  }
+
   const flush = () => {
     const converted = convertInlineLine(line, from, to)
-    result.push(...converted.nodes)
+    for (let idx = 0; idx < converted.nodes.length; idx += 1) {
+      const node = converted.nodes[idx]!
+      appendResultNode(node, idx === 0 && mergeNextTextIntoResult)
+      if (idx === 0) mergeNextTextIntoResult = false
+    }
     count += converted.count
     line = []
   }
+
   for (const child of cloned.content) {
     if (child.type === 'hardBreak') {
       flush()
+      mergeNextTextIntoResult = false
       result.push(child)
       continue
     }
     if (child.type === 'text' && /\r|\n/u.test(child.text ?? '')) {
-      flush()
-      const converted = replaceLineText(child.text ?? '', from, to)
-      result.push({ ...child, text: converted.text })
-      count += converted.count
+      // 按换行拆分为多个文本段并保留原 marks：首段并入当前行、中间段独立转换、尾段留待与后续同段节点拼接
+      const parts = (child.text ?? '').split(/\r\n|\r|\n/u)
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        const part = parts[idx]!
+        if (part.length > 0) {
+          line.push({ ...clonePlain(child), text: part })
+        }
+        if (idx < parts.length - 1) {
+          flush()
+          appendResultNode({ ...clonePlain(child), text: '\n' }, true)
+          mergeNextTextIntoResult = true
+        }
+      }
       continue
     }
     line.push(child)
   }
   flush()
-  cloned.content = result
+  if (result.length > 0) {
+    cloned.content = result
+  } else {
+    delete cloned.content
+  }
   return { block: cloned, count }
 }
 
@@ -280,25 +416,50 @@ export function convertDocumentEntryMarkers(
     || source.document?.type !== 'doc'
   ) {
     const converted = replaceLineText(source.plainText, from, to)
+    if (converted.count === 0) {
+      return {
+        source: clonePlain(source),
+        replacementCount: 0,
+      }
+    }
+    const nextHtml = source.html.trim()
+      ? converted.text.split(/\r?\n/u).map(line => `<p>${escapePlainHtml(line)}</p>`).join('')
+      : source.html
     return {
-      source: { ...clonePlain(source), plainText: converted.text },
+      source: { ...clonePlain(source), html: nextHtml, plainText: converted.text },
       replacementCount: converted.count,
     }
   }
 
   let replacementCount = 0
-  const document = clonePlain(source.document) as JSONContent
+  const sourceDocument = source.document as JSONContent
+  const document = clonePlain(sourceDocument)
   document.content = (document.content ?? []).map((block) => {
     const converted = convertBlock(block, from, to)
     replacementCount += converted.count
     return converted.block
   })
-  const convertedPlainText = replaceLineText(source.plainText, from, to)
+  if (replacementCount === 0) {
+    return {
+      source: clonePlain(source),
+      replacementCount: 0,
+    }
+  }
+  const nextHtml = editorDocumentHtml(document)
+  const normalizePlainText = (value: string) => value.replace(/\r\n|\r/gu, '\n').trim()
+  // 按转换后的 Tiptap 文档结构同构推导 plainText，容忍首尾空白与 CRLF/LF 差异以准确保留公式定界符
+  const preserveMathDelimiters = normalizePlainText(extractDocumentPlainText(sourceDocument, true))
+    === normalizePlainText(source.plainText)
+  let nextPlainText = extractDocumentPlainText(document, preserveMathDelimiters)
+  if (source.plainText === source.plainText.trim()) {
+    nextPlainText = nextPlainText.trim()
+  }
   return {
     source: {
       ...clonePlain(source),
       document,
-      plainText: convertedPlainText.text,
+      html: nextHtml,
+      plainText: nextPlainText,
     },
     replacementCount,
   }

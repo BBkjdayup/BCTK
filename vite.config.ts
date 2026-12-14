@@ -6,12 +6,22 @@ import packageInfo from "./package.json";
 import type { Plugin } from "vite";
 
 function rejectPreviewBackend(): Plugin {
+  const forbiddenSuffixes = [
+    "/src/services/mockBackend.ts",
+    "/src/stores/miniProgram.ts",
+  ];
   return {
     name: "desktop-excludes-preview-backend",
     generateBundle(_options, bundle) {
       for (const entry of Object.values(bundle)) {
-        if (entry.type === "chunk" && Object.keys(entry.modules).some((id) => id.replaceAll("\\", "/").endsWith("/src/services/mockBackend.ts"))) {
-          this.error("Desktop builds must not include the browser preview backend.");
+        if (
+          entry.type === "chunk" &&
+          Object.keys(entry.modules).some((id) => {
+            const normalized = id.replaceAll("\\", "/");
+            return forbiddenSuffixes.some((suffix) => normalized.endsWith(suffix));
+          })
+        ) {
+          this.error("Desktop builds must not include the browser preview backend or demo stores.");
         }
       }
     },

@@ -5,9 +5,14 @@ use std::{
 };
 
 use uuid::Uuid;
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+#[cfg(test)]
+use zip::ZipArchive;
+use zip::{ZipWriter, write::SimpleFileOptions};
 
-use crate::db::Database;
+use crate::{
+    db::Database,
+    infra::{excel_column_label, is_symlink_or_reparse_point},
+};
 
 use super::{
     models::{CommandError, CommandResult, QuestionApi, QuestionBankExportResultApi},
@@ -133,24 +138,26 @@ fn validate_output_path(raw: &str, format: QuestionBankExportFormat) -> CommandR
     let parent = requested
         .parent()
         .ok_or_else(|| CommandError::validation("导出路径缺少保存目录。"))?;
+    // 必须先对未解析的原始目录执行 symlink_metadata 与重解析点校验，再 canonicalize，
+    // 否则 canonicalize 会提前解引用符号链接或 Windows 目录联接点导致安全校验失效。
+    let metadata = fs::symlink_metadata(parent).map_err(|error| {
+        CommandError::new(
+            "QUESTION_BANK_EXPORT_DIRECTORY_UNAVAILABLE",
+            format!("导出目录不存在或无法访问：{error}"),
+        )
+    })?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(CommandError::new(
+            "QUESTION_BANK_EXPORT_DIRECTORY_UNSAFE",
+            "所选导出位置不是安全的真实目录。",
+        ));
+    }
     let parent = fs::canonicalize(parent).map_err(|error| {
         CommandError::new(
             "QUESTION_BANK_EXPORT_DIRECTORY_UNAVAILABLE",
             format!("导出目录不存在或无法访问：{error}"),
         )
     })?;
-    let metadata = fs::symlink_metadata(&parent).map_err(|error| {
-        CommandError::new(
-            "QUESTION_BANK_EXPORT_DIRECTORY_UNAVAILABLE",
-            format!("无法检查导出目录：{error}"),
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CommandError::new(
-            "QUESTION_BANK_EXPORT_DIRECTORY_UNSAFE",
-            "所选导出位置不是安全的真实目录。",
-        ));
-    }
     let normalized = parent.join(file_name);
     if fs::symlink_metadata(&normalized).is_ok() {
         return Err(CommandError::new(
@@ -264,26 +271,42 @@ pub(super) fn write_xlsx_archive(
     questions: &[QuestionApi],
     limit: u64,
 ) -> CommandResult<u64> {
-    let headers = [
-        "序号",
-        "题型",
-        "学科",
-        "章节",
-        "题干",
-        "选项",
-        "答案",
-        "解析",
-        "标签",
-        "最近使用",
-        "创建时间",
-        "更新时间",
-        "题目ID",
-        "单元",
-    ];
+    let option_count = questions
+        .iter()
+        .map(|q| q.options.len())
+        .max()
+        .unwrap_or(0)
+        .max(2);
+    if option_count > 26 {
+        return Err(CommandError::validation(
+            "题目超过 26 个选项，无法用 A–Z 标号完整导出。",
+        ));
+    }
+    let mut headers: Vec<String> = ["序号", "题型", "学科", "章节", "题干"]
+        .map(String::from)
+        .into();
+    headers.extend((0..option_count).map(|i| format!("选项{}", option_label(i))));
+    headers.extend(
+        [
+            "答案",
+            "解析",
+            super::excel_import::TAG_LIST_HEADER,
+            "最近使用",
+            "创建时间",
+            "更新时间",
+            "题目ID",
+            "单元",
+        ]
+        .map(String::from),
+    );
+    let end_column = excel_column_label(headers.len());
+    let wide_end = 7 + option_count;
+    let meta_start = wide_end + 1;
+    let meta_end = headers.len();
     let last_row = questions.len() + 1;
 
     const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#;
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="txt" ContentType="text/plain"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#;
     const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#;
     const WORKBOOK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -295,8 +318,9 @@ pub(super) fn write_xlsx_archive(
     const CORE: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>TK试题题库导出</dc:title><dc:creator>TK试题题库</dc:creator></cp:coreProperties>"#;
     const APP: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>TK试题题库</Application></Properties>"#;
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>TK试题题库 (lossless-2)</Application></Properties>"#;
 
+    let mut literals = std::collections::BTreeSet::new();
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for (name, content) in [
@@ -317,8 +341,8 @@ pub(super) fn write_xlsx_archive(
     let prefix = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
-         <dimension ref=\"A1:N{last_row}\"/><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>\n\
-         <cols><col min=\"1\" max=\"1\" width=\"8\" customWidth=\"1\"/><col min=\"2\" max=\"4\" width=\"18\" customWidth=\"1\"/><col min=\"5\" max=\"8\" width=\"42\" customWidth=\"1\"/><col min=\"9\" max=\"9\" width=\"22\" customWidth=\"1\"/><col min=\"10\" max=\"12\" width=\"20\" customWidth=\"1\"/><col min=\"13\" max=\"13\" width=\"38\" customWidth=\"1\"/><col min=\"14\" max=\"14\" width=\"20\" customWidth=\"1\"/></cols><sheetData>"
+         <dimension ref=\"A1:{end_column}{last_row}\"/><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>\n\
+         <cols><col min=\"1\" max=\"1\" width=\"8\" customWidth=\"1\"/><col min=\"2\" max=\"4\" width=\"18\" customWidth=\"1\"/><col min=\"5\" max=\"{wide_end}\" width=\"42\" customWidth=\"1\"/><col min=\"{meta_start}\" max=\"{meta_end}\" width=\"24\" customWidth=\"1\"/></cols><sheetData>"
     );
     write_xlsx_chunk(&mut writer, prefix.as_bytes(), limit)?;
 
@@ -331,26 +355,13 @@ pub(super) fn write_xlsx_archive(
 
     for (index, question) in questions.iter().enumerate() {
         let row = index + 2;
-        let option_text = question
-            .options
-            .iter()
-            .enumerate()
-            .map(|(option_index, option)| {
-                format!(
-                    "{}. {}",
-                    option_label(option_index),
-                    option.content.plain_text.trim()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tags = question
+        let tag_names = question
             .tags
             .iter()
             .map(|tag| tag.name.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        let values = [
+            .collect::<Vec<_>>();
+        let tags = serde_json::to_string(&tag_names).map_err(CommandError::database)?;
+        let mut values = vec![
             (index + 1).to_string(),
             question
                 .question_type_name
@@ -358,10 +369,34 @@ pub(super) fn write_xlsx_archive(
                 .unwrap_or_else(|| question.question_type.clone()),
             question.subject_name.clone(),
             question.chapter_name.clone(),
-            question.stem.plain_text.trim().to_owned(),
-            option_text,
-            question.answer.plain_text.trim().to_owned(),
-            question.explanation.plain_text.trim().to_owned(),
+            super::content_identity::excel_text(&question.stem),
+        ];
+        let mut visible_options = std::collections::HashMap::new();
+        for (index, option) in question.options.iter().enumerate() {
+            let text = super::content_identity::excel_text(&option.content);
+            if !text.trim().is_empty()
+                && let Some(previous) = visible_options.insert(text.trim().to_owned(), index)
+            {
+                return Err(CommandError::validation(format!(
+                    "Excel 第 {row} 行选项{}与{}导出文本相同，请核对原题。",
+                    option_label(previous),
+                    option_label(index)
+                )));
+            }
+            if text.encode_utf16().count() > MAX_EXCEL_CELL_CHARS
+                || !text.chars().all(valid_xml_char)
+            {
+                return Err(CommandError::validation(format!(
+                    "Excel 第 {row} 行选项{}含超长文本或不支持的字符，无法完整导出。",
+                    option_label(index)
+                )));
+            }
+            values.push(text);
+        }
+        values.resize_with(5 + option_count, String::new);
+        values.extend([
+            super::content_identity::excel_text(&question.answer),
+            super::content_identity::excel_text(&question.explanation),
             tags,
             question
                 .last_used_at
@@ -371,19 +406,47 @@ pub(super) fn write_xlsx_archive(
             format_unix_millis(question.updated_at),
             question.id.clone(),
             question.unit_name.clone().unwrap_or_default(),
-        ];
+        ]);
         row_xml.clear();
         row_xml.push_str(&format!("<row r=\"{row}\">"));
         for (column, value) in values.iter().enumerate() {
+            if value.encode_utf16().count() > MAX_EXCEL_CELL_CHARS
+                || !value.chars().all(valid_xml_char)
+            {
+                return Err(CommandError::validation(format!(
+                    "Excel 第 {row} 行「{}」含超长文本或不支持的字符，无法完整导出。",
+                    headers[column]
+                )));
+            }
+            if let Some(digest) = super::excel_import::truncation_literal_digest(
+                "题库",
+                row,
+                column + 1,
+                &question.id,
+                &headers[column],
+                value,
+            ) {
+                literals.insert(digest);
+            }
             push_inline_cell(&mut row_xml, column + 1, row, value, 2);
         }
         row_xml.push_str("</row>");
         write_xlsx_chunk(&mut writer, row_xml.as_bytes(), limit)?;
     }
     let suffix = format!(
-        "</sheetData><autoFilter ref=\"A1:N{last_row}\"/><pageMargins left=\"0.3\" right=\"0.3\" top=\"0.5\" bottom=\"0.5\" header=\"0.2\" footer=\"0.2\"/></worksheet>"
+        "</sheetData><autoFilter ref=\"A1:{end_column}{last_row}\"/><pageMargins left=\"0.3\" right=\"0.3\" top=\"0.5\" bottom=\"0.5\" header=\"0.2\" footer=\"0.2\"/></worksheet>"
     );
     write_xlsx_chunk(&mut writer, suffix.as_bytes(), limit)?;
+    if !literals.is_empty() {
+        let text = literals.into_iter().collect::<Vec<_>>().join("\n");
+        write_xlsx_part(
+            &mut writer,
+            options,
+            super::excel_import::LITERAL_DIGESTS,
+            text.as_bytes(),
+            limit,
+        )?;
+    }
 
     let file = writer.finish().map_err(xlsx_zip_error)?;
     file.sync_all().map_err(|error| {
@@ -414,7 +477,8 @@ fn verify_xlsx(path: &Path) -> CommandResult<()> {
             format!("无法重新打开 Excel 临时文件进行校验：{error}"),
         )
     })?;
-    let mut archive = ZipArchive::new(file).map_err(xlsx_zip_error)?;
+    let mut archive =
+        crate::zip_guard::open_zip_archive_known_zero(file).map_err(xlsx_zip_error)?;
     for name in [
         "[Content_Types].xml",
         "_rels/.rels",
@@ -453,22 +517,11 @@ fn xlsx_zip_error(error: zip::result::ZipError) -> CommandError {
 }
 
 fn push_inline_cell(output: &mut String, column: usize, row: usize, value: &str, style: usize) {
-    let reference = format!("{}{}", column_label(column), row);
-    let value = truncate_excel_cell(value);
+    let reference = format!("{}{}", excel_column_label(column), row);
     output.push_str(&format!(
         "<c r=\"{reference}\" t=\"inlineStr\" s=\"{style}\"><is><t xml:space=\"preserve\">{}</t></is></c>",
-        escape_xml(&value)
+        escape_xml(value)
     ));
-}
-
-fn column_label(mut column: usize) -> String {
-    let mut label = String::new();
-    while column > 0 {
-        column -= 1;
-        label.push(char::from(b'A' + (column % 26) as u8));
-        column /= 26;
-    }
-    label.chars().rev().collect()
 }
 
 fn option_label(index: usize) -> String {
@@ -479,35 +532,32 @@ fn option_label(index: usize) -> String {
     }
 }
 
-fn truncate_excel_cell(value: &str) -> String {
-    let sanitized = sanitize_xml_text(value);
-    if sanitized.chars().count() <= MAX_EXCEL_CELL_CHARS {
-        return sanitized;
-    }
-    let suffix = "…（内容已截断）";
-    let keep = MAX_EXCEL_CELL_CHARS.saturating_sub(suffix.chars().count());
-    let mut result = sanitized.chars().take(keep).collect::<String>();
-    result.push_str(suffix);
-    result
-}
-
-fn sanitize_xml_text(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| {
-            matches!(*character, '\t' | '\n' | '\r')
-                || (*character >= '\u{20}' && *character != '\u{fffe}' && *character != '\u{ffff}')
-        })
-        .collect()
+fn valid_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && ch != '\u{fffe}' && ch != '\u{ffff}')
 }
 
 fn escape_xml(value: &str) -> String {
-    value
+    // SpreadsheetML treats literal _xHHHH_ text as a character escape.
+    let mut escaped = String::with_capacity(value.len());
+    let mut start = 0;
+    for (index, _) in value.match_indices("_x") {
+        if let Some(token) = value.as_bytes().get(index..index + 7)
+            && token[6] == b'_'
+            && token[2..6].iter().all(u8::is_ascii_hexdigit)
+        {
+            escaped.push_str(&value[start..index]);
+            escaped.push_str("_x005F_");
+            start = index + 1;
+        }
+    }
+    escaped.push_str(&value[start..]);
+    escaped
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+        .replace('\r', "_x000D_")
 }
 
 fn format_unix_millis(millis: i64) -> String {
@@ -539,7 +589,6 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::{thread, time::Duration};
 
     use super::*;
     use crate::api::models::{QuestionDraftApi, QuestionOptionApi, RichContentApi, TagApi};
@@ -637,6 +686,31 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_round_trip_keeps_editor_option_order_when_text_caches_are_swapped() {
+        use super::super::{excel_import::prepare_import, models::ExcelImportRequestApi};
+        let mut q = question();
+        q.answer = rich("B");
+        q.options = [("NaCl", "KCl"), ("KCl", "NaCl")].into_iter().enumerate().map(|(position, (editor, stale))| {
+            let mut content = rich(stale);
+            content.schema_version = 2;
+            content.document = Some(serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":editor}]}]}));
+            QuestionOptionApi { id:Uuid::now_v7().to_string(), position:position as u32, content }
+        }).collect();
+        let path = temporary_xlsx_path("stale-options");
+        export_xlsx(&path, &[q]).unwrap();
+        let result = prepare_import(ExcelImportRequestApi {
+            input_path: path.to_str().unwrap().to_owned(),
+            sheet_name: None,
+        })
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        let row = &result.analysis.rows[0];
+        assert_eq!(row.options, ["NaCl", "KCl"]);
+        assert_eq!(row.answer, "B");
+        assert!(!row.option_review_required);
+    }
+
+    #[test]
     fn xlsx_size_limit_stops_streaming_without_a_large_memory_buffer() {
         let path = temporary_xlsx_path("limit");
         let file = OpenOptions::new()
@@ -647,6 +721,30 @@ mod tests {
         let error = write_xlsx_archive(file, &[question()], 128).unwrap_err();
         assert_eq!(error.code, "QUESTION_BANK_XLSX_TOO_LARGE");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn xlsx_refuses_unrepresentable_options_without_leaving_a_partial_file() {
+        let directory = std::env::temp_dir().join(format!("tkup-option-limits-{}", Uuid::now_v7()));
+        fs::create_dir(&directory).unwrap();
+        let output = directory.join("题库.xlsx");
+        for text in ["📝".repeat(16_384), "甲\u{1}乙".to_owned()] {
+            let mut row = question();
+            row.options[0].content = stored_rich(&text);
+            let error = export_xlsx(&output, &[row]).unwrap_err();
+            assert!(error.message.contains("第 2 行选项A"));
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        let mut row = question();
+        row.options.resize(27, row.options[0].clone());
+        assert!(
+            export_xlsx(&output, &[row])
+                .unwrap_err()
+                .message
+                .contains("26 个选项")
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir(directory).unwrap();
     }
 
     #[test]
@@ -690,7 +788,7 @@ mod tests {
             "zhitiku-question-bank-full-export-{}",
             Uuid::now_v7()
         ));
-        let database = Database::open(&root, "test").await.unwrap();
+        let database = crate::api::open_database(&root, "test").await.unwrap();
         let subject_id = Uuid::now_v7().to_string();
         let chapter_id = Uuid::now_v7().to_string();
         let tag_id = Uuid::now_v7().to_string();
@@ -780,20 +878,60 @@ mod tests {
 
         database.close().await;
         drop(database);
-        for attempt in 1..=20 {
-            match fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(error) if error.raw_os_error() == Some(32) && attempt < 20 => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(error) => panic!("failed to remove test root {}: {error}", root.display()),
-            }
-        }
+        crate::db::remove_test_root(&root).await;
     }
 
     #[test]
     fn unix_timestamp_format_is_stable() {
         assert_eq!(format_unix_millis(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_unix_millis(86_400_000), "1970-01-02 00:00:00 UTC");
+    }
+
+    #[test]
+    fn validate_output_path_rejects_reparse_point_parent_before_canonicalize() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_dir = scratch.path().join("real-export");
+        let link_dir = scratch.path().join("linked-export");
+        fs::create_dir(&real_dir).unwrap();
+
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .expect("failed to invoke mklink /J");
+            assert!(status.success(), "mklink /J must succeed on NTFS");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_dir, &link_dir)
+                .expect("symlink creation must succeed");
+        }
+
+        // 原始父目录为目录联接点/软链时必须在 canonicalize 前被拦截
+        let link_output = link_dir.join("题库导出.xlsx");
+        let err = validate_output_path(
+            link_output.to_string_lossy().as_ref(),
+            QuestionBankExportFormat::Xlsx,
+        )
+        .expect_err("reparse point / symlink export parent must be rejected");
+        assert_eq!(err.code, "QUESTION_BANK_EXPORT_DIRECTORY_UNSAFE");
+
+        // 真实目录导出路径正常通过
+        let real_output = real_dir.join("题库导出.xlsx");
+        assert!(
+            validate_output_path(
+                real_output.to_string_lossy().as_ref(),
+                QuestionBankExportFormat::Xlsx,
+            )
+            .is_ok()
+        );
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_dir);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_dir);
     }
 }

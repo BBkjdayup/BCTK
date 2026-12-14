@@ -1,10 +1,13 @@
 use std::io::{Read, Seek, SeekFrom};
 
-use zip::ZipArchive;
+use crate::zip_guard::{inspect_zip_central_directory, open_zip_archive_known_zero};
 
 use super::{
     Diagnostic, DiagnosticSeverity, DocxLimits, DocxResult, PackageKind, TemplateAnchor,
-    package::{archive_size_diagnostic, inspect_archive_with_size, read_part_limited},
+    package::{
+        archive_size_diagnostic, inspect_archive_with_central_directory, prepended_data_diagnostic,
+        read_part_limited, too_many_parts_diagnostic,
+    },
     template::check_template_anchors,
 };
 
@@ -60,10 +63,34 @@ pub fn analyze_template_package_with_requirements<R: Read + Seek>(
             ..TemplatePackageAnalysis::default()
         });
     }
+    let central_directory =
+        inspect_zip_central_directory(&mut source, archive_bytes, limits.max_entries)?;
+    if central_directory.exceeds_max_entries {
+        return Ok(TemplatePackageAnalysis {
+            archive_bytes,
+            diagnostics: vec![too_many_parts_diagnostic(
+                central_directory.declared_entry_count,
+                limits.max_entries,
+            )],
+            ..TemplatePackageAnalysis::default()
+        });
+    }
+    if central_directory.prepended_bytes != 0 {
+        return Ok(TemplatePackageAnalysis {
+            archive_bytes,
+            diagnostics: vec![prepended_data_diagnostic(central_directory.prepended_bytes)],
+            ..TemplatePackageAnalysis::default()
+        });
+    }
     source.seek(SeekFrom::Start(0))?;
 
-    let mut archive = ZipArchive::new(source)?;
-    let inspection = inspect_archive_with_size(&mut archive, Some(archive_bytes), limits)?;
+    let mut archive = open_zip_archive_known_zero(source)?;
+    let inspection = inspect_archive_with_central_directory(
+        &mut archive,
+        Some(archive_bytes),
+        &central_directory,
+        limits,
+    )?;
     let mut analysis = TemplatePackageAnalysis {
         package_kind: inspection.package_kind,
         archive_bytes,
@@ -135,6 +162,32 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|item| item.code == "DOCX_ARCHIVE_TOO_LARGE")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_zip_entries_declared_in_central_directory() {
+        use crate::docx::package::test_support::{
+            CONTENT_TYPES, ROOT_RELS, package_with_entries, rename_zip_entry,
+        };
+
+        let mut bytes = package_with_entries(&[
+            ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+            ("_rels/.rels", ROOT_RELS.as_bytes()),
+            ("word/document.xml", TEMPLATE.as_bytes()),
+            ("word/styles-1.xml", b"<styles/>"),
+            ("word/styles-2.xml", b"<duplicate/>"),
+        ]);
+        rename_zip_entry(&mut bytes, "word/styles-2.xml", "word/styles-1.xml");
+
+        let analysis =
+            analyze_template_package(Cursor::new(bytes), &DocxLimits::default()).unwrap();
+        assert!(!analysis.is_acceptable());
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|item| item.code == "DOCX_DUPLICATE_PART")
         );
     }
 }

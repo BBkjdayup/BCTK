@@ -169,12 +169,12 @@ function submit() {
 }
 
 .form-section {
-  padding: 13px;
+  padding: 14px;
   display: grid;
   gap: 10px;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: #f8fafc;
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-bg-sidebar);
 }
 
 .section-heading {
@@ -183,13 +183,13 @@ function submit() {
 }
 
 .section-heading strong {
-  color: #1e293b;
-  font-size: 13px;
+  color: var(--tk-ink-primary);
+  font-size: var(--tk-text-sm);
 }
 
 .section-heading span {
-  color: #64748b;
-  font-size: 11px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   line-height: 1.6;
 }
 
@@ -208,16 +208,17 @@ function submit() {
   padding: 10px 12px;
   display: flex;
   gap: 6px;
-  border-radius: 6px;
-  background: #eff6ff;
-  color: #1e40af;
-  font-size: 12px;
+  border: 1px solid var(--tk-brand-200);
+  border-radius: var(--tk-radius-sm);
+  background: var(--tk-brand-50);
+  color: var(--tk-brand-700);
+  font-size: var(--tk-text-xs);
 }
 
 .validation-message {
   margin-right: auto;
-  color: #dc2626;
-  font-size: 11px;
+  color: var(--tk-danger);
+  font-size: var(--tk-text-xs);
 }
 
 :deep(.el-dialog__footer) {

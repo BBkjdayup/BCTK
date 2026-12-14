@@ -6,12 +6,8 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::infra::now_millis_i64 as now;
+
 pub(super) async fn capture(tx: &mut SqliteConnection, id: &str) -> CommandResult<()> {
     let snapshot:Option<String>=sqlx::query_scalar("SELECT json_object('id',q.id,'type',q.question_type,'stem',json(q.stem_json),'answer',json(q.answer_json),'explanation',json(q.explanation_json),
       'subjectId',q.subject_id,'chapterId',q.chapter_id,'subjectName',s.name,'chapterName',c.name,'unitId',q.unit_id,'unitName',(SELECT name FROM units WHERE id=q.unit_id),'contentVersion',q.content_version,

@@ -187,6 +187,8 @@ pub fn nary(name: &str) -> Option<(&'static str, bool)> {
         "bigcup" => ("⋃", true),
         "bigcap" => ("⋂", true),
         "bigsqcup" => ("⨆", true),
+        "biguplus" => ("⨄", true),
+        "bigsqcap" => ("⨅", true),
         "bigvee" => ("⋁", true),
         "bigwedge" => ("⋀", true),
         "bigoplus" => ("⨁", true),

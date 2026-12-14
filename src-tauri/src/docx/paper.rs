@@ -12,7 +12,10 @@ use super::{
     check_template_anchors,
     rich_content::{PaperBlock, PaperInline, PaperRichContent, PaperTable},
     template_config::{ParagraphStylePrototype, TemplateStyleProfile},
-    xml::{NamespaceKind, WML_STRICT, WML_TRANSITIONAL, classify_namespace},
+    xml::{
+        NamespaceKind, WML_STRICT, WordDocumentNamespace, classify_namespace,
+        detect_document_word_namespace, next_available_drawing_id,
+    },
 };
 
 const DOCUMENT_PART: &str = "word/document.xml";
@@ -165,13 +168,26 @@ pub fn override_document_page_setup(
                     });
                 }
                 let (namespace, _) = reader.resolver().resolve_element(start.name());
-                if classify_namespace(namespace) == NamespaceKind::Word
+                if classify_namespace(namespace.clone()) == NamespaceKind::Word
                     && start.local_name().as_ref() == b"pgSz"
                 {
+                    let word_namespace = match namespace {
+                        ResolveResult::Bound(Namespace(uri)) if uri == WML_STRICT => {
+                            "http://purl.oclc.org/ooxml/wordprocessingml/main"
+                        }
+                        _ => "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                    };
                     replacements.push(XmlTagReplacement {
                         start: event_start,
                         end: reader.buffer_position() as usize,
-                        bytes: rewritten_page_size_tag(start, is_empty, page, event_start as u64)?,
+                        bytes: rewritten_page_size_tag(
+                            &reader,
+                            start,
+                            is_empty,
+                            page,
+                            word_namespace,
+                            event_start as u64,
+                        )?,
                     });
                 }
                 if is_empty {
@@ -213,41 +229,83 @@ pub fn override_document_page_setup(
     Ok(output)
 }
 
+/// 重写 Word 页面尺寸标签 `<pgSz>`：
+/// - 启用默认 XML 属性完整性与重复检查；
+/// - 原样保留所有 `xmlns` / `xmlns:*` 命名空间声明（防止误删局部 `xmlns:w`/`xmlns:h`/`xmlns:orient`）；
+/// - 仅替换属于 `NamespaceKind::Word`（或默认无前缀 `<pgSz>` 上的无前缀）`w`/`h`/`orient` 属性，完整保留其他命名空间属性；
+/// - 对全部保留属性值先解码/反转义再按双引号属性标准转义，避免源单引号内含 `"` 破坏输出 XML。
 fn rewritten_page_size_tag(
+    reader: &NsReader<&[u8]>,
     start: &quick_xml::events::BytesStart<'_>,
     is_empty: bool,
     page: PaperPageSetupOverride,
+    word_namespace: &str,
     position: u64,
 ) -> DocxResult<Vec<u8>> {
-    let mut retained = Vec::<(Vec<u8>, Vec<u8>)>::new();
-    for attribute in start.attributes().with_checks(false) {
-        let attribute =
-            attribute.map_err(|error| DocxError::xml(DOCUMENT_PART, position, error))?;
-        if matches!(attribute.key.local_name().as_ref(), b"w" | b"h" | b"orient") {
-            continue;
-        }
-        retained.push((
-            attribute.key.as_ref().to_vec(),
-            attribute.value.as_ref().to_vec(),
-        ));
-    }
-
     let element_name = start.name();
     let raw_name = element_name.as_ref();
-    let prefix = raw_name
+    let element_prefix = raw_name
         .iter()
         .position(|byte| *byte == b':')
-        .map(|index| &raw_name[..index])
-        .unwrap_or(b"w");
-    let width_name = [prefix, b":w"].concat();
-    let height_name = [prefix, b":h"].concat();
-    let orientation_name = [prefix, b":orient"].concat();
+        .map(|index| &raw_name[..index]);
+
+    let decoder = start.decoder();
+    let mut retained = Vec::<(Vec<u8>, Vec<u8>)>::new();
+    for attribute in start.attributes() {
+        let attribute =
+            attribute.map_err(|error| DocxError::xml(DOCUMENT_PART, position, error))?;
+        let raw_key = attribute.key.as_ref();
+        let is_xmlns = raw_key == b"xmlns" || raw_key.starts_with(b"xmlns:");
+        if !is_xmlns && matches!(attribute.key.local_name().as_ref(), b"w" | b"h" | b"orient") {
+            let (attr_ns, _) = reader.resolver().resolve_attribute(attribute.key);
+            let attr_kind = classify_namespace(attr_ns);
+            if attr_kind == NamespaceKind::Word
+                || (element_prefix.is_none() && attr_kind == NamespaceKind::Unbound)
+            {
+                continue;
+            }
+        }
+        #[allow(deprecated)]
+        let decoded = attribute
+            .decode_and_unescape_value(decoder)
+            .map_err(|error| DocxError::xml(DOCUMENT_PART, position, error))?;
+        let escaped = escape_xml_attribute(&decoded, &mut 0);
+        retained.push((raw_key.to_vec(), escaped.into_bytes()));
+    }
+
+    let (prefix_bytes, xmlns_decl): (Vec<u8>, Option<Vec<u8>>) = match element_prefix {
+        Some(prefix) => (prefix.to_vec(), None),
+        None => {
+            // 默认无前缀模板下 `<pgSz>` 未必在作用域内声明 `w:`；而 WordprocessingML
+            // 属性为 qualified，必须绑定显式前缀并写 `{prefix}:w`/`{prefix}:h`/`{prefix}:orient`。
+            let mut candidate = b"ztw".to_vec();
+            let mut suffix = 0usize;
+            loop {
+                let decl_key = [b"xmlns:".as_slice(), candidate.as_slice()].concat();
+                let prefix_colon = [candidate.as_slice(), b":"].concat();
+                if !retained
+                    .iter()
+                    .any(|(key, _)| key == &decl_key || key.starts_with(&prefix_colon))
+                {
+                    break (candidate, Some(decl_key));
+                }
+                candidate = format!("ztw{suffix}").into_bytes();
+                suffix += 1;
+            }
+        }
+    };
+    let width_name = [prefix_bytes.as_slice(), b":w"].concat();
+    let height_name = [prefix_bytes.as_slice(), b":h"].concat();
+    let orientation_name = [prefix_bytes.as_slice(), b":orient"].concat();
     let width = page.width_twips.to_string();
     let height = page.height_twips.to_string();
     let mut rewritten = start.to_owned();
     rewritten.clear_attributes();
     for (key, value) in &retained {
         rewritten.push_attribute((key.as_slice(), value.as_slice()));
+    }
+    if let Some(decl_key) = xmlns_decl {
+        rewritten.push_attribute((decl_key.as_slice(), word_namespace.as_bytes()));
     }
     rewritten.push_attribute((width_name.as_slice(), width.as_bytes()));
     rewritten.push_attribute((height_name.as_slice(), height.as_bytes()));
@@ -313,6 +371,7 @@ pub fn render_paper_document_xml_with_styles(
     )
 }
 
+#[cfg(test)]
 pub fn render_rich_paper_document_xml_with_styles(
     template_document_xml: &[u8],
     paper: &PaperRichDocument,
@@ -320,9 +379,30 @@ pub fn render_rich_paper_document_xml_with_styles(
     style_profile: Option<&TemplateStyleProfile>,
     limits: &DocxLimits,
 ) -> DocxResult<RenderedPaperDocument> {
+    render_rich_paper_document_xml_with_styles_and_drawing_id(
+        template_document_xml,
+        paper,
+        image_relationships,
+        style_profile,
+        1,
+        limits,
+    )
+}
+
+/// 按给定包级最小起始图形 ID 渲染富文本试卷正文，确保不与模板保留的页眉/页脚等部件发生 `wp:docPr/@id` 冲突。
+pub(crate) fn render_rich_paper_document_xml_with_styles_and_drawing_id(
+    template_document_xml: &[u8],
+    paper: &PaperRichDocument,
+    image_relationships: &BTreeMap<String, PaperImageRelationship>,
+    style_profile: Option<&TemplateStyleProfile>,
+    base_min_drawing_id: u32,
+    limits: &DocxLimits,
+) -> DocxResult<RenderedPaperDocument> {
     let namespace = document_word_namespace(template_document_xml, limits)?;
     let mut invalid_character_count = 0usize;
-    let mut drawing_id = 1u32;
+    let mut drawing_id = next_available_drawing_id(template_document_xml)
+        .max(base_min_drawing_id)
+        .max(1);
     let title_xml = paragraphs_for_text(
         namespace,
         "",
@@ -503,10 +583,20 @@ fn replace_paper_anchors(
         .collect::<Vec<_>>();
     let mut output = template_document_xml.to_vec();
     for replacement in replacements.into_iter().rev() {
-        output.splice(
-            replacement.anchor.replacement_span.as_range(),
-            replacement.bytes,
-        );
+        let bytes = if let Some(tag) = replacement.anchor.empty_content_tag.as_deref() {
+            let mut wrapped = Vec::with_capacity(replacement.bytes.len() + tag.len() * 2 + 5);
+            wrapped.push(b'<');
+            wrapped.extend_from_slice(tag.as_bytes());
+            wrapped.push(b'>');
+            wrapped.extend_from_slice(&replacement.bytes);
+            wrapped.extend_from_slice(b"</");
+            wrapped.extend_from_slice(tag.as_bytes());
+            wrapped.push(b'>');
+            wrapped
+        } else {
+            replacement.bytes
+        };
+        output.splice(replacement.anchor.replacement_span.as_range(), bytes);
         if output.len() as u64 > limits.max_xml_part_bytes {
             return Err(DocxError::LimitExceeded {
                 resource: "generated word/document.xml".to_owned(),
@@ -634,59 +724,19 @@ fn validate_block_level_replacements(
 }
 
 fn document_word_namespace(document_xml: &[u8], limits: &DocxLimits) -> DocxResult<&'static str> {
-    let mut reader = NsReader::from_reader(document_xml);
-    reader.config_mut().trim_text(false);
-    let mut buffer = Vec::new();
-    let mut depth = 0usize;
-    loop {
-        let start_position = reader.buffer_position();
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| DocxError::xml(DOCUMENT_PART, reader.error_position(), error))?;
-        match event {
-            Event::Start(ref start) | Event::Empty(ref start) => {
-                depth += 1;
-                if depth > limits.max_xml_depth {
-                    return Err(DocxError::LimitExceeded {
-                        resource: format!("XML depth in {DOCUMENT_PART}"),
-                        limit: limits.max_xml_depth as u64,
-                        actual: depth as u64,
-                    });
-                }
-                if start.local_name().as_ref() == b"document" {
-                    let (namespace, _) = reader.resolver().resolve_element(start.name());
-                    return match namespace {
-                        ResolveResult::Bound(Namespace(uri)) if uri == WML_TRANSITIONAL => {
-                            Ok("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
-                        }
-                        ResolveResult::Bound(Namespace(uri)) if uri == WML_STRICT => {
-                            Ok("http://purl.oclc.org/ooxml/wordprocessingml/main")
-                        }
-                        _ => Err(DocxError::rejected(vec![Diagnostic::error(
-                            "PAPER_EXPORT_WORD_NAMESPACE_UNSUPPORTED",
-                            Some(DOCUMENT_PART),
-                            "document root does not use a supported Transitional or Strict WordprocessingML namespace",
-                        )])),
-                    };
-                }
-            }
-            Event::DocType(_) => {
-                return Err(DocxError::xml(
-                    DOCUMENT_PART,
-                    start_position,
-                    "DOCTYPE declarations are not allowed",
-                ));
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
+    match detect_document_word_namespace(document_xml, DOCUMENT_PART, limits)? {
+        WordDocumentNamespace::Supported(uri) => Ok(uri),
+        WordDocumentNamespace::Unsupported => Err(DocxError::rejected(vec![Diagnostic::error(
+            "PAPER_EXPORT_WORD_NAMESPACE_UNSUPPORTED",
+            Some(DOCUMENT_PART),
+            "document root does not use a supported Transitional or Strict WordprocessingML namespace",
+        )])),
+        WordDocumentNamespace::MissingRoot => Err(DocxError::rejected(vec![Diagnostic::error(
+            "PAPER_EXPORT_DOCUMENT_ROOT_MISSING",
+            Some(DOCUMENT_PART),
+            "word/document.xml has no WordprocessingML document root",
+        )])),
     }
-    Err(DocxError::rejected(vec![Diagnostic::error(
-        "PAPER_EXPORT_DOCUMENT_ROOT_MISSING",
-        Some(DOCUMENT_PART),
-        "word/document.xml has no WordprocessingML document root",
-    )]))
 }
 
 #[derive(Clone, Copy)]
@@ -902,7 +952,7 @@ fn render_rich_export_body(
     invalid: &mut usize,
     drawing_id: &mut u32,
 ) -> DocxResult<Vec<u8>> {
-    let mut body = Vec::new();
+    let mut body = b"<?tkup-export fields-v2?>".to_vec();
     if paper.mode.includes_questions() {
         let mut previous_type: Option<&str> = None;
         let mut section_index = 0usize;
@@ -960,6 +1010,7 @@ fn render_rich_export_body(
         }
         for (index, item) in paper.items.iter().enumerate() {
             if rich_content_is_empty(&item.answer) {
+                body.extend(b"<?tkup-empty field?>");
                 body.extend(paragraphs_for_text(
                     namespace,
                     &format!("{}. ", index + 1),
@@ -994,6 +1045,7 @@ fn render_rich_export_body(
         ));
         for (index, item) in paper.items.iter().enumerate() {
             if rich_content_is_empty(&item.explanation) {
+                body.extend(b"<?tkup-empty field?>");
                 body.extend(paragraphs_for_text(
                     namespace,
                     &format!("{}. ", index + 1),
@@ -1129,9 +1181,14 @@ fn rich_paragraph_xml(
                         message,
                     )])
                 })?;
+                let math_namespace = if is_strict_word_namespace(namespace) {
+                    "http://purl.oclc.org/ooxml/officeDocument/math"
+                } else {
+                    "http://schemas.openxmlformats.org/officeDocument/2006/math"
+                };
                 xml.push_str(&formula.replacen(
                     "<m:oMath>",
-                    "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">",
+                    &format!("<m:oMath xmlns:m=\"{math_namespace}\">"),
                     1,
                 ));
             }
@@ -1147,7 +1204,13 @@ fn rich_paragraph_xml(
                             ),
                         )])
                     })?;
-                xml.push_str(&image_run_xml(image, relationship, *drawing_id, invalid));
+                xml.push_str(&image_run_xml(
+                    namespace,
+                    image,
+                    relationship,
+                    *drawing_id,
+                    invalid,
+                ));
                 *drawing_id = drawing_id.saturating_add(1);
             }
             PaperInline::LineBreak => xml.push_str("<ztw:r><ztw:br/></ztw:r>"),
@@ -1155,6 +1218,10 @@ fn rich_paragraph_xml(
     }
     xml.push_str("</ztw:p>");
     Ok(xml)
+}
+
+fn is_strict_word_namespace(namespace: &str) -> bool {
+    namespace.as_bytes() == WML_STRICT
 }
 
 fn text_run_xml(
@@ -1181,15 +1248,25 @@ fn run_mark_properties(run: &super::rich_content::PaperTextRun) -> String {
         properties.push_str("<ztw:i/>");
     }
     if run.underline {
-        properties.push_str("<ztw:u ztw:val=\"single\"/>");
+        let value = match run.underline_style {
+            Some("dotted-heavy") => "dottedHeavy",
+            Some("dashed-heavy") => "dashedHeavy",
+            Some("wavy-heavy") => "wavyHeavy",
+            Some("solid-heavy") => "thick",
+            Some("double") => "double",
+            Some("dotted") => "dotted",
+            Some("dashed") => "dash",
+            Some("wavy") => "wave",
+            _ => "single",
+        };
+        properties.push_str(&format!("<ztw:u ztw:val=\"{value}\"/>"));
     }
     if run.strike {
         properties.push_str("<ztw:strike/>");
     }
     if run.superscript {
         properties.push_str("<ztw:vertAlign ztw:val=\"superscript\"/>");
-    }
-    if run.subscript {
+    } else if run.subscript {
         properties.push_str("<ztw:vertAlign ztw:val=\"subscript\"/>");
     }
     properties
@@ -1214,11 +1291,24 @@ fn merged_run_properties(prototype: Option<&ParagraphStylePrototype>, marks: &st
         merged.insert_str(position, marks);
         merged
     } else {
+        let trimmed = source.trim_end();
+        if let Some(without_close) = trimmed.strip_suffix("/>")
+            && let Some(open_start) = without_close.find('<')
+        {
+            let tag_name: String = without_close[open_start + 1..]
+                .chars()
+                .take_while(|ch| !ch.is_ascii_whitespace() && *ch != '/' && *ch != '>')
+                .collect();
+            if !tag_name.is_empty() {
+                return format!("{without_close}>{marks}</{tag_name}>");
+            }
+        }
         format!("{source}<ztw:rPr>{marks}</ztw:rPr>")
     }
 }
 
 fn image_run_xml(
+    namespace: &str,
     image: &super::rich_content::PaperImage,
     relationship: &PaperImageRelationship,
     drawing_id: u32,
@@ -1235,8 +1325,23 @@ fn image_run_xml(
     let height_emu = u64::from(requested_height.clamp(1, 2_000)) * 9_525;
     let name = escape_xml_attribute(&image.alt, invalid);
     let rel = escape_xml_attribute(&relationship.relationship_id, invalid);
+    let (wp_ns, a_ns, pic_ns, r_ns) = if is_strict_word_namespace(namespace) {
+        (
+            "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+            "http://purl.oclc.org/ooxml/drawingml/main",
+            "http://purl.oclc.org/ooxml/drawingml/picture",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships",
+        )
+    } else {
+        (
+            "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "http://schemas.openxmlformats.org/drawingml/2006/picture",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        )
+    };
     format!(
-        "<ztw:r><ztw:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{width_emu}\" cy=\"{height_emu}\"/><wp:docPr id=\"{drawing_id}\" name=\"{name}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{drawing_id}\" name=\"{name}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{width_emu}\" cy=\"{height_emu}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></ztw:drawing></ztw:r>"
+        "<ztw:r><ztw:drawing><wp:inline xmlns:wp=\"{wp_ns}\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{width_emu}\" cy=\"{height_emu}\"/><wp:docPr id=\"{drawing_id}\" name=\"{name}\"/><a:graphic xmlns:a=\"{a_ns}\"><a:graphicData uri=\"{pic_ns}\"><pic:pic xmlns:pic=\"{pic_ns}\"><pic:nvPicPr><pic:cNvPr id=\"{drawing_id}\" name=\"{name}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"{r_ns}\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{width_emu}\" cy=\"{height_emu}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></ztw:drawing></ztw:r>"
     )
 }
 
@@ -1341,6 +1446,15 @@ fn rich_table_xml(
                 invalid,
                 drawing_id,
             )?));
+            // ECMA-376 §17.4.66 规定单元格 <w:tc> 的最后一个块级元素必须为 <w:p>；
+            // 若单元格以非段落块结尾，防御性追加空段落以确保生成的 DOCX 始终合法。
+            if !cell.blocks.is_empty()
+                && !matches!(cell.blocks.last(), Some(PaperBlock::Paragraph(_)))
+            {
+                xml.push_str("<ztw:p xmlns:ztw=\"");
+                xml.push_str(namespace);
+                xml.push_str("\"/>");
+            }
             xml.push_str("</ztw:tc>");
         }
         xml.push_str("</ztw:tr>");
@@ -1672,6 +1786,13 @@ mod tests {
         .unwrap();
         let xml = String::from_utf8(rendered.document_xml).unwrap();
 
+        let parsed =
+            super::super::parse_document_xml(xml.as_bytes(), &DocxLimits::default()).unwrap();
+        assert!(parsed.marked_export_fields);
+        assert_eq!(parsed.empty_field_paragraphs.len(), 2);
+        for index in parsed.empty_field_paragraphs {
+            assert_eq!(parsed.paragraphs[index].logical_text.trim(), "1.");
+        }
         assert!(!xml.contains("未填写"));
         assert!(xml.contains("参考答案"));
         assert!(xml.contains("题目解析"));
@@ -1879,5 +2000,280 @@ mod tests {
                 .unwrap()
                 .contains("{{ZT_FIELD_CODE}}")
         );
+    }
+
+    #[test]
+    fn overrides_page_size_on_default_namespace_template_with_valid_qualified_xml() {
+        let source = br#"<document xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><body><p/><sectPr><pgSz w="11906" h="16838"/><pgMar top="720" right="900" bottom="720" left="900"/></sectPr></body></document>"#;
+        let output = override_document_page_setup(
+            source,
+            PaperPageSetupOverride {
+                width_twips: 23_811,
+                height_twips: 16_838,
+            },
+            &DocxLimits::default(),
+        )
+        .unwrap();
+        let xml = String::from_utf8(output.clone()).unwrap();
+        assert!(
+            !xml.contains(" w:w=") && !xml.contains(" w:h=") && !xml.contains(" w:orient="),
+            "默认无前缀模板绝不得拼出未绑定的 w: 属性前缀：{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"xmlns:ztw="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#
+            ),
+            "默认无前缀 <pgSz> 必须显式绑定 WordprocessingML 前缀：{xml}"
+        );
+        assert!(xml.contains(r#"ztw:w="23811""#), "{xml}");
+        assert!(xml.contains(r#"ztw:h="16838""#), "{xml}");
+        assert!(xml.contains(r#"ztw:orient="landscape""#), "{xml}");
+        // 验证输出可被命名空间敏感解析器完整解析
+        super::super::parse_document_xml(&output, &DocxLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn strict_template_uses_strict_omml_and_drawing_relationship_namespaces() {
+        let stem = super::super::parse_rich_content(
+            r#"<p>题<span class="math-node" data-latex="x^2">x^2</span><img data-resource-id="img-strict" width="120" alt="图"></p>"#,
+            "题",
+        );
+        let rich_paper = PaperRichDocument {
+            title: "严格模式".to_owned(),
+            mode: PaperContentMode::PaperOnly,
+            items: vec![PaperRichItem {
+                question_type: "short_answer".to_owned(),
+                question_type_label: "简答题".to_owned(),
+                stem: stem.content,
+                options: Vec::new(),
+                answer: PaperRichContent::default(),
+                explanation: PaperRichContent::default(),
+            }],
+            omit_empty_field_placeholders: false,
+        };
+        let relationships = BTreeMap::from([(
+            "img-strict".to_owned(),
+            PaperImageRelationship {
+                relationship_id: "rIdStrict1".to_owned(),
+                intrinsic_width_px: 240,
+                intrinsic_height_px: 120,
+            },
+        )]);
+        let rendered = render_rich_paper_document_xml_with_styles(
+            template("http://purl.oclc.org/ooxml/wordprocessingml/main").as_bytes(),
+            &rich_paper,
+            &relationships,
+            None,
+            &DocxLimits::default(),
+        )
+        .unwrap();
+        let xml = String::from_utf8(rendered.document_xml).unwrap();
+        assert!(
+            xml.contains(r#"xmlns:m="http://purl.oclc.org/ooxml/officeDocument/math""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships""#),
+            "{xml}"
+        );
+        super::super::parse_document_xml(xml.as_bytes(), &DocxLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn table_cell_ending_with_non_paragraph_block_receives_trailing_empty_paragraph() {
+        use super::super::rich_content::{PaperTableCell, PaperTableRow};
+        let inner = PaperTable {
+            rows: vec![PaperTableRow {
+                cells: vec![PaperTableCell {
+                    blocks: Vec::new(),
+                    column_span: 1,
+                    row_span: 1,
+                }],
+                min_height_px: None,
+            }],
+            width_px: None,
+            column_widths_px: Vec::new(),
+        };
+        let outer = PaperTable {
+            rows: vec![PaperTableRow {
+                cells: vec![PaperTableCell {
+                    blocks: vec![PaperBlock::Table(inner)],
+                    column_span: 1,
+                    row_span: 1,
+                }],
+                min_height_px: None,
+            }],
+            width_px: None,
+            column_widths_px: Vec::new(),
+        };
+        let namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        let xml =
+            rich_table_xml(namespace, &outer, None, &BTreeMap::new(), &mut 0, &mut 1).unwrap();
+        assert!(
+            xml.contains(&format!(
+                r#"</ztw:tbl><ztw:p xmlns:ztw="{namespace}"/></ztw:tc>"#
+            )),
+            "防御性兜底必须在非段落块结尾的单元格末尾补空段落：{xml}"
+        );
+    }
+
+    #[test]
+    fn overrides_page_size_preserving_local_xmlns_other_ns_attrs_and_single_quoted_double_quotes() {
+        let source = br#"<document xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><body><p/><sectPr><w:pgSz xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:h="urn:custom-h" xmlns:orient="urn:custom-o" h:w="keep-h" orient:orient='keep "o" &amp; 1' w:w="11906" w:h="16838" w:orient="portrait" w:code="9"/></sectPr></body></document>"#;
+        let output = override_document_page_setup(
+            source,
+            PaperPageSetupOverride {
+                width_twips: 23_811,
+                height_twips: 16_838,
+            },
+            &DocxLimits::default(),
+        )
+        .unwrap();
+        let xml = String::from_utf8(output.clone()).unwrap();
+
+        // 局部 xmlns:w / xmlns:h / xmlns:orient 必须全部保留，不得按 local_name 误删
+        assert!(
+            xml.contains(
+                r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#
+            ),
+            "局部 xmlns:w 必须完整保留：{xml}"
+        );
+        assert!(xml.contains(r#"xmlns:h="urn:custom-h""#), "{xml}");
+        assert!(xml.contains(r#"xmlns:orient="urn:custom-o""#), "{xml}");
+        // 其他命名空间的同名属性 h:w 与含双引号的单引号属性 orient:orient 必须完整保留且正确转义
+        assert!(xml.contains(r#"h:w="keep-h""#), "{xml}");
+        assert!(
+            xml.contains(r#"orient:orient="keep &quot;o&quot; &amp; 1""#),
+            "原单引号属性中的双引号与 & 必须正确转义：{xml}"
+        );
+        assert!(xml.contains(r#"w:code="9""#), "{xml}");
+        assert!(xml.contains(r#"w:w="23811""#), "{xml}");
+        assert!(xml.contains(r#"w:h="16838""#), "{xml}");
+        assert!(xml.contains(r#"w:orient="landscape""#), "{xml}");
+        // 验证输出可被严格命名空间解析器完整解析
+        super::super::parse_document_xml(&output, &DocxLimits::default()).unwrap();
+
+        // 重复属性（恢复默认 checks 后）必须返回 XML 错误而非静默放行
+        let duplicate = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:sectPr><w:pgSz w:w="11906" w:w="12000" w:h="16838"/></w:sectPr></w:body></w:document>"#;
+        assert!(
+            override_document_page_setup(
+                duplicate,
+                PaperPageSetupOverride {
+                    width_twips: 23_811,
+                    height_twips: 16_838,
+                },
+                &DocxLimits::default(),
+            )
+            .is_err(),
+            "重复属性 <w:pgSz> 必须被默认属性检查拒绝"
+        );
+    }
+
+    #[test]
+    fn standard_exam_template_image_export_assigns_unique_docpr_ids_and_keeps_side_seal() {
+        use std::io::{Cursor, Read};
+
+        let template_bytes = crate::api::builtin_templates::build_standard_exam_template_docx()
+            .expect("内置标准考试试卷模板应可构建");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&template_bytes)).unwrap();
+        let mut template_doc = Vec::new();
+        archive
+            .by_name(DOCUMENT_PART)
+            .unwrap()
+            .read_to_end(&mut template_doc)
+            .unwrap();
+
+        let img_1 = "019fa7fc-2c03-7111-a8b6-4166afe943b1";
+        let img_2 = "019fa7fc-2c03-7111-a8b6-4166afe943b2";
+        let paper = PaperRichDocument {
+            title: "含图标准试卷".to_owned(),
+            mode: PaperContentMode::PaperOnly,
+            items: vec![PaperRichItem {
+                question_type: "short_answer".to_owned(),
+                question_type_label: "解答题".to_owned(),
+                stem: PaperRichContent {
+                    blocks: vec![PaperBlock::Paragraph(
+                        super::super::rich_content::PaperParagraph {
+                            inlines: vec![
+                                PaperInline::Image(super::super::rich_content::PaperImage {
+                                    resource_id: img_1.to_owned(),
+                                    alt: "图1".to_owned(),
+                                    width_px: Some(120),
+                                    height_px: Some(80),
+                                }),
+                                PaperInline::Image(super::super::rich_content::PaperImage {
+                                    resource_id: img_2.to_owned(),
+                                    alt: "图2".to_owned(),
+                                    width_px: Some(140),
+                                    height_px: Some(90),
+                                }),
+                            ],
+                        },
+                    )],
+                },
+                options: Vec::new(),
+                answer: PaperRichContent::default(),
+                explanation: PaperRichContent::default(),
+            }],
+            omit_empty_field_placeholders: false,
+        };
+        let image_rels = BTreeMap::from([
+            (
+                img_1.to_owned(),
+                PaperImageRelationship {
+                    relationship_id: "rIdImg1".to_owned(),
+                    intrinsic_width_px: 120,
+                    intrinsic_height_px: 80,
+                },
+            ),
+            (
+                img_2.to_owned(),
+                PaperImageRelationship {
+                    relationship_id: "rIdImg2".to_owned(),
+                    intrinsic_width_px: 140,
+                    intrinsic_height_px: 90,
+                },
+            ),
+        ]);
+
+        let rendered = render_rich_paper_document_xml_with_styles(
+            &template_doc,
+            &paper,
+            &image_rels,
+            Some(&crate::api::builtin_templates::standard_exam_style_profile()),
+            &DocxLimits::default(),
+        )
+        .unwrap();
+
+        let xml_str = String::from_utf8(rendered.document_xml.clone()).unwrap();
+        assert!(
+            xml_str.contains(r#"name="装订密封线""#),
+            "导出后必须保留内置模板装订密封线"
+        );
+
+        // 用 quick-xml 收集全部 wp:docPr/@id 并断言严格唯一且包含密封线 id=1 及新增图片 id>=2
+        let mut reader = NsReader::from_reader(rendered.document_xml.as_slice());
+        let mut buf = Vec::new();
+        let mut doc_pr_ids = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf).unwrap() {
+                Event::Start(ref s) | Event::Empty(ref s)
+                    if s.local_name().as_ref() == b"docPr" =>
+                {
+                    for attr in s.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"id" {
+                            let val = std::str::from_utf8(attr.value.as_ref()).unwrap();
+                            doc_pr_ids.push(val.parse::<u32>().unwrap());
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        assert_eq!(doc_pr_ids, vec![1, 2, 3]);
+        let unique: BTreeSet<u32> = doc_pr_ids.iter().copied().collect();
+        assert_eq!(unique.len(), doc_pr_ids.len());
     }
 }

@@ -145,3 +145,38 @@ it('falls back only for the explicit old-server response, not a network or autho
   await expect(store.login('teacher', 'synthetic-only')).rejects.toThrow('offline')
   expect(mocks.request).toHaveBeenCalledTimes(1); expect(store.ready).toBe(false)
 })
+
+it('ignores a stale login response after logout or a newer login call (M8)', async () => {
+  let resolveFirst!: (value: { id: string; username: string }) => void
+  let resolveSecond!: (value: { id: string; username: string }) => void
+  mocks.login.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+  const store = useMiniProgramCloudStore()
+
+  // 场景 1：login 进行中触发 logout，迟到的 login 返回不应恢复已登出用户
+  const firstAttempt = store.login('teacher-a', 'synthetic-only')
+  await flushPromises()
+  await store.logout()
+  mocks.request.mockClear()
+  resolveFirst({ id: 'owner-a', username: 'teacher-a' })
+  await firstAttempt
+  expect(store.user).toBeNull()
+  expect(mocks.request).not.toHaveBeenCalled()
+
+  // 场景 2：并发两次 login，较晚完成的前一次登录不应覆盖新账号会话
+  mocks.login
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve }))
+  const slowLogin = store.login('teacher-a', 'synthetic-only')
+  const fastLogin = store.login('teacher-b', 'synthetic-only')
+  await flushPromises()
+
+  resolveSecond({ id: 'owner-b', username: 'teacher-b' })
+  await fastLogin
+  expect(store.user).toEqual({ id: 'owner-b', username: 'teacher-b' })
+
+  mocks.request.mockClear()
+  resolveFirst({ id: 'owner-a', username: 'teacher-a' })
+  await slowLogin
+  expect(store.user).toEqual({ id: 'owner-b', username: 'teacher-b' })
+  expect(mocks.request).not.toHaveBeenCalled()
+})

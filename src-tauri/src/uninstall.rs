@@ -7,6 +7,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::infra::is_symlink_or_reparse_point;
+
 pub const UNINSTALL_DATA_ROOT_RECORD_FILENAME: &str = "uninstall-data-root.json";
 
 const BUNDLE_ID: &str = "com.zhitiku.desktop";
@@ -38,6 +40,35 @@ struct UninstallDataRootRecord {
     bundle_id: String,
     ownership_id: String,
     data_root: String,
+}
+
+/// The marker survives a database restore. A mount at the same path must
+/// still belong to the previously registered directory before we write to it.
+pub(crate) fn verify_registered_root(app_local_root: &Path, root: &Path) -> Result<bool, String> {
+    let path = app_local_root.join(UNINSTALL_DATA_ROOT_RECORD_FILENAME);
+    if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(false);
+    }
+    let record: UninstallDataRootRecord =
+        serde_json::from_slice(&read_guarded_file(&path, MAX_RECORD_BYTES, "题库目录登记")?)
+            .map_err(|error| format!("无法核对题库目录登记：{error}"))?;
+    validate_record(&record)?;
+    if Path::new(&record.data_root) != canonical_real_directory(root, "题库数据目录")? {
+        // First launch after the location switch committed but before registration.
+        return Ok(false);
+    }
+    let marker: DataRootMarker = serde_json::from_slice(&read_guarded_file(
+        &root.join(DATA_ROOT_MARKER_FILENAME),
+        MAX_RECORD_BYTES,
+        "题库数据目录标记",
+    )?)
+    .map_err(|error| format!("无法核对题库数据目录标记：{error}"))?;
+    validate_marker(&marker)?;
+    if marker.ownership_id != record.ownership_id {
+        return Err("当前题库目录与登记的目录身份不符，请检查原磁盘及目录。".to_owned());
+    }
+    Ok(true)
 }
 
 /// Register only a successfully initialized, app-owned data root. The NSIS
@@ -91,7 +122,7 @@ pub fn cleanup_managed_data_from_record(record_path: &Path) -> Result<(), String
         let target = data_root.join(name);
         match fs::symlink_metadata(&target) {
             Ok(metadata) => {
-                if link_or_reparse(&metadata) || !metadata.is_dir() {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
                     return Err(format!("受管数据路径“{name}”不是安全的普通目录。"));
                 }
                 validate_tree_without_links(&target, &data_root)?;
@@ -127,7 +158,7 @@ fn validate_initialized_data_root(root: &Path) -> Result<(), String> {
         let directory = root.join(name);
         let metadata = fs::symlink_metadata(&directory)
             .map_err(|error| format!("题库数据目录缺少受管子目录“{name}”：{error}"))?;
-        if link_or_reparse(&metadata) || !metadata.is_dir() {
+        if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
             return Err(format!("题库受管子目录“{name}”不是安全的普通目录。"));
         }
         let canonical = fs::canonicalize(&directory)
@@ -139,7 +170,7 @@ fn validate_initialized_data_root(root: &Path) -> Result<(), String> {
     let database = root.join("database").join("zhitiku.sqlite3");
     let metadata = fs::symlink_metadata(&database)
         .map_err(|error| format!("题库数据目录缺少数据库文件：{error}"))?;
-    if link_or_reparse(&metadata) || !metadata.is_file() || metadata.len() == 0 {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() || metadata.len() == 0 {
         return Err("题库数据库文件不是安全且非空的普通文件。".to_owned());
     }
     Ok(())
@@ -189,7 +220,7 @@ fn validate_marker(marker: &DataRootMarker) -> Result<(), String> {
 fn validate_tree_without_links(path: &Path, root: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("无法检查受管数据路径“{}”：{error}", path.display()))?;
-    if link_or_reparse(&metadata) {
+    if is_symlink_or_reparse_point(&metadata) {
         return Err(format!(
             "受管数据路径包含符号链接或重解析点：{}",
             path.display()
@@ -219,7 +250,7 @@ fn validate_tree_without_links(path: &Path, root: &Path) -> Result<(), String> {
 fn canonical_real_directory(path: &Path, label: &str) -> Result<PathBuf, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("无法检查{label}：{error}"))?;
-    if link_or_reparse(&metadata) || !metadata.is_dir() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(format!("{label}必须是安全的普通目录。"));
     }
     let canonical = fs::canonicalize(path).map_err(|error| format!("无法解析{label}：{error}"))?;
@@ -228,7 +259,7 @@ fn canonical_real_directory(path: &Path, label: &str) -> Result<PathBuf, String>
     }
     let canonical_metadata =
         fs::symlink_metadata(&canonical).map_err(|error| format!("无法复检{label}：{error}"))?;
-    if link_or_reparse(&canonical_metadata) || !canonical_metadata.is_dir() {
+    if is_symlink_or_reparse_point(&canonical_metadata) || !canonical_metadata.is_dir() {
         return Err(format!("{label}解析后不是安全的普通目录。"));
     }
     Ok(canonical)
@@ -237,7 +268,7 @@ fn canonical_real_directory(path: &Path, label: &str) -> Result<PathBuf, String>
 fn read_guarded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("无法读取{label}：{error}"))?;
-    if link_or_reparse(&metadata) || !metadata.is_file() || metadata.len() == 0 {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() || metadata.len() == 0 {
         return Err(format!("{label}必须是安全且非空的普通文件。"));
     }
     if metadata.len() > max_bytes {
@@ -259,7 +290,7 @@ fn write_new_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn replace_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if link_or_reparse(&metadata) || !metadata.is_file() => {
+        Ok(metadata) if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() => {
             return Err("卸载数据目录记录不是安全的普通文件。".to_owned());
         }
         Ok(_) => {}
@@ -287,21 +318,6 @@ fn replace_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(backup);
     }
     Ok(())
-}
-
-fn link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

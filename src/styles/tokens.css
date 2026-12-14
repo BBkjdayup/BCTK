@@ -1,0 +1,235 @@
+/* TKup Editorial Cobalt 2.0 统一设计系统 Token */
+
+:root {
+  color-scheme: light;
+
+  /* 1. 现代中西文混排字体栈 */
+  --tk-font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif;
+  --tk-font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  /* 2. 严格字阶体系（全站最小字号底线 12px） */
+  --tk-text-xs: 12px;
+  --tk-text-sm: 13px;
+  --tk-text-base: 14px;
+  --tk-text-md: 16px;
+  --tk-text-lg: 20px;
+  --tk-text-xl: 28px;
+
+  /* 3. 品牌澄蓝色阶（锚定 tk-logo.png 钴蓝丝带） */
+  --tk-brand-50: #eef4ff;
+  --tk-brand-100: #dce8ff;
+  --tk-brand-200: #bfd4ff;
+  --tk-brand-300: #93b6ff;
+  --tk-brand-400: #5a8ef9;
+  --tk-brand-500: #2b6af0;
+  --tk-brand-600: #1e5ce6;
+  --tk-brand-700: #1648bd;
+  --tk-brand-800: #143a96;
+  --tk-brand-btn: #1e5ce6;
+  --tk-brand-btn-hover: #1648bd;
+  --tk-brand-glow: rgb(30 92 230 / 16%);
+  --tk-brand-ring: rgb(30 92 230 / 34%);
+
+  /* 4. 四级 Surface 表面层级 */
+  --tk-bg-canvas: #f4f6fb;
+  --tk-bg-rail: #f8faff;
+  --tk-bg-sidebar: #f9fbfe;
+  --tk-bg-surface: #ffffff;
+  --tk-bg-subtle: #f1f5fb;
+  --tk-bg-hover: #edf2fb;
+  --tk-bg-selected: #eaf1ff;
+  --tk-bg-glass: rgb(255 255 255 / 88%);
+  --tk-bg-dock: #131c2e;
+  --tk-bg-dock-hover: rgb(255 255 255 / 12%);
+
+  /* 5. 墨水文字阶梯（WCAG AA ≥ 4.5:1） */
+  --tk-ink-primary: #131c2e;
+  --tk-ink-secondary: #37455d;
+  --tk-ink-muted: #5d6e87;
+  --tk-ink-subtle: #8292aa;
+  --tk-ink-inverse: #ffffff;
+
+  /* 6. 描边阶梯 */
+  --tk-border-subtle: rgb(15 23 42 / 6%);
+  --tk-border-base: rgb(15 23 42 / 10%);
+  --tk-border-strong: rgb(15 23 42 / 16%);
+  --tk-border-solid: #e4eaf3;
+
+  /* 7. 柔和环境投影 */
+  --tk-shadow-xs: 0 1px 2px rgb(15 23 42 / 4%);
+  --tk-shadow-sm: 0 2px 6px -1px rgb(15 23 42 / 5%), 0 1px 2px -1px rgb(15 23 42 / 4%);
+  --tk-shadow-md: 0 10px 26px -8px rgb(15 23 42 / 11%), 0 2px 6px -2px rgb(15 23 42 / 5%);
+  --tk-shadow-lg: 0 22px 50px -12px rgb(15 23 42 / 18%), 0 6px 16px -6px rgb(15 23 42 / 7%);
+  --tk-shadow-dock: 0 14px 34px -6px rgb(15 23 42 / 28%), 0 2px 8px -2px rgb(15 23 42 / 14%);
+
+  /* 8. 语义色系 */
+  --tk-success: #15803d;
+  --tk-success-btn: #15803d;
+  --tk-success-btn-hover: #166534;
+  --tk-success-soft: #ecfdf3;
+  --tk-success-border: #bbf7d0;
+  --tk-warning: #9a4e05;
+  --tk-warning-btn: #b45309;
+  --tk-warning-btn-hover: #92400e;
+  --tk-warning-soft: #fff7ed;
+  --tk-warning-border: #fed7aa;
+  --tk-warning-badge-bg: #9a4e05;
+  --tk-warning-badge-ink: #ffffff;
+  --tk-danger: #cf2e2e;
+  --tk-danger-btn: #b91c1c;
+  --tk-danger-btn-hover: #991b1b;
+  --tk-danger-soft: #fef2f2;
+  --tk-danger-border: #fecaca;
+  --tk-violet: #6d28d9;
+  --tk-violet-soft: #f5f3ff;
+  --tk-violet-border: #ddd6fe;
+  --tk-teal: #0f766e;
+  --tk-teal-soft: #f0fdfa;
+
+  /* 8.2 统计图表与分类色板（双主题高对比） */
+  --tk-chart-1: #2b6af0;
+  --tk-chart-2: #7c3aed;
+  --tk-chart-3: #0f766e;
+  --tk-chart-4: #d97706;
+  --tk-chart-5: #15803d;
+  --tk-chart-6: #0284c7;
+  --tk-chart-7: #db2777;
+  --tk-chart-8: #64748b;
+
+  /* 8.5 富文本编辑区表面变量（浅/暗自动适配，不影响纸张保真） */
+  --tk-editor-bg: #ffffff;
+  --tk-editor-border: #dce4f0;
+  --tk-editor-border-hover: #b8c8e0;
+
+  /* 9. 纸张画布保真常量（深色模式下保持印刷纯白） */
+  --tk-paper-desk: #e9eef6;
+  --tk-paper-bg: #ffffff;
+  --tk-paper-ink: #111827;
+
+  /* 10. 统一 5 档圆角 */
+  --tk-radius-xs: 6px;
+  --tk-radius-sm: 8px;
+  --tk-radius-md: 12px;
+  --tk-radius-lg: 16px;
+  --tk-radius-pill: 999px;
+
+  /* 11. 动效节奏 */
+  --tk-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --tk-dur-fast: 140ms;
+  --tk-dur-base: 220ms;
+
+  /* 12. 壳层布局尺寸 */
+  --tk-titlebar-height: 44px;
+  --tk-rail-width: 82px;
+  --tk-sidebar-width: 248px;
+
+  /* 向后兼容既有样式变量别名 */
+  --blue-50: var(--tk-brand-50);
+  --blue-100: var(--tk-brand-100);
+  --blue-500: var(--tk-brand-500);
+  --blue-600: var(--tk-brand-600);
+  --blue-700: var(--tk-brand-700);
+  --slate-25: var(--tk-bg-sidebar);
+  --slate-50: var(--tk-bg-subtle);
+  --slate-100: var(--tk-bg-hover);
+  --slate-200: var(--tk-border-solid);
+  --slate-300: #cbd5e1;
+  --slate-500: var(--tk-ink-muted);
+  --slate-700: var(--tk-ink-secondary);
+  --success: var(--tk-success);
+  --warning: var(--tk-warning);
+  --danger: var(--tk-danger);
+  --surface: var(--tk-bg-surface);
+  --border: var(--tk-border-solid);
+  --shadow-sm: var(--tk-shadow-sm);
+  --shadow-lg: var(--tk-shadow-lg);
+  --titlebar-height: var(--tk-titlebar-height);
+  --topnav-height: 0px;
+}
+
+/* 柔暗护眼主题：深石板蓝黑层级，兼顾夜间长时间备课舒适度 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --tk-brand-50: rgb(91 142 255 / 14%);
+  --tk-brand-100: rgb(91 142 255 / 22%);
+  --tk-brand-200: rgb(91 142 255 / 32%);
+  --tk-brand-300: #93b8ff;
+  --tk-brand-400: #7aa6ff;
+  --tk-brand-500: #6b9eff;
+  --tk-brand-600: #6e9eff;
+  --tk-brand-700: #93b8ff;
+  --tk-brand-800: #bdd4ff;
+  --tk-brand-btn: #2563eb;
+  --tk-brand-btn-hover: #1d4ed8;
+  --tk-brand-glow: rgb(91 142 255 / 26%);
+  --tk-brand-ring: rgb(114 156 255 / 44%);
+
+  --tk-bg-canvas: #0f131b;
+  --tk-bg-rail: #131822;
+  --tk-bg-sidebar: #151b26;
+  --tk-bg-surface: #1a2130;
+  --tk-bg-subtle: #20293a;
+  --tk-bg-hover: #253044;
+  --tk-bg-selected: rgb(91 142 255 / 18%);
+  --tk-bg-glass: rgb(26 33 48 / 86%);
+  --tk-bg-dock: #273247;
+  --tk-bg-dock-hover: rgb(255 255 255 / 12%);
+
+  --tk-ink-primary: #eef2f9;
+  --tk-ink-secondary: #c2cde0;
+  --tk-ink-muted: #8c9bb3;
+  --tk-ink-subtle: #66758f;
+  --tk-ink-inverse: #ffffff;
+
+  --tk-border-subtle: rgb(255 255 255 / 6%);
+  --tk-border-base: rgb(255 255 255 / 11%);
+  --tk-border-strong: rgb(255 255 255 / 18%);
+  --tk-border-solid: #283244;
+
+  --tk-shadow-xs: 0 1px 2px rgb(0 0 0 / 28%);
+  --tk-shadow-sm: 0 2px 8px -1px rgb(0 0 0 / 34%), 0 1px 2px rgb(0 0 0 / 24%);
+  --tk-shadow-md: 0 12px 28px -8px rgb(0 0 0 / 48%);
+  --tk-shadow-lg: 0 24px 54px -12px rgb(0 0 0 / 62%);
+  --tk-shadow-dock: 0 16px 38px -8px rgb(0 0 0 / 65%);
+
+  --tk-success: #4ade80;
+  --tk-success-btn: #15803d;
+  --tk-success-btn-hover: #166534;
+  --tk-success-soft: rgb(34 197 94 / 14%);
+  --tk-success-border: rgb(74 222 128 / 28%);
+  --tk-warning: #fbbf24;
+  --tk-warning-btn: #b45309;
+  --tk-warning-btn-hover: #92400e;
+  --tk-warning-soft: rgb(245 158 11 / 14%);
+  --tk-warning-border: rgb(251 191 36 / 28%);
+  --tk-warning-badge-bg: #92400e;
+  --tk-warning-badge-ink: #fef3c7;
+  --tk-danger: #f87171;
+  --tk-danger-btn: #b91c1c;
+  --tk-danger-btn-hover: #991b1b;
+  --tk-danger-soft: rgb(248 113 113 / 14%);
+  --tk-danger-border: rgb(248 113 113 / 30%);
+  --tk-violet: #c084fc;
+  --tk-violet-soft: rgb(192 132 252 / 14%);
+  --tk-violet-border: rgb(192 132 252 / 28%);
+  --tk-teal: #2dd4bf;
+  --tk-teal-soft: rgb(45 212 191 / 14%);
+
+  --tk-chart-1: #60a5fa;
+  --tk-chart-2: #c084fc;
+  --tk-chart-3: #2dd4bf;
+  --tk-chart-4: #fbbf24;
+  --tk-chart-5: #4ade80;
+  --tk-chart-6: #38bdf8;
+  --tk-chart-7: #f472b6;
+  --tk-chart-8: #94a3b8;
+
+  --tk-editor-bg: #131a27;
+  --tk-editor-border: #2d3b52;
+  --tk-editor-border-hover: #425577;
+
+  /* 暗色模式下纸张工作台背景柔和压暗，但纸面本身恒为纯白黑字以保真排版 */
+  --tk-paper-desk: #111620;
+  --slate-300: #475569;
+}

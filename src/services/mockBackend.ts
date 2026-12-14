@@ -1,5 +1,6 @@
 import { hasMeaningfulRichContent, richContentSearchText } from '../utils/richContent'
 import { richContentIdentity } from '../utils/richContentIdentity'
+import { choiceKeyError, foldChoiceWidth, plainJudgmentValue } from '../utils/choiceAnswer'
 import type {
   AppSettings,
   AutomaticBackupRun,
@@ -21,6 +22,7 @@ import type {
   Paper,
   PaperDeleteRequest,
   PaperFilters,
+  PaperRecovery,
   PaperSummary,
   Question,
   QuestionBatchEditRequest,
@@ -46,6 +48,7 @@ import type {
   RandomDrawScope,
   QuestionTypeDefinition,
   RichContent,
+  RestoreBuiltinTemplatesResult,
   RestorePlan,
   RestoreResult,
   RestoreScheduled,
@@ -244,6 +247,7 @@ const RESTORE_RESULT_STORAGE_KEY = 'zhitiku-preview-last-restore-result'
 const DATA_MOVE_RESULT_STORAGE_KEY = 'zhitiku-preview-last-data-move-result'
 const DATA_ROOT_STORAGE_KEY = 'zhitiku-preview-data-root'
 const DUPLICATE_IGNORES_STORAGE_KEY = 'zhitiku-preview-duplicate-ignores'
+const PAPER_RECOVERY_STORAGE_KEY = 'zhitiku-preview-paper-recovery'
 const MAX_WORD_IMPORT_PAYLOAD_BYTES = 64 * 1024 * 1024
 const MAX_WORD_IMPORT_SOURCE_BYTES = 100 * 1024 * 1024
 const MAX_WORD_IMPORT_ITEMS = 5_000
@@ -514,7 +518,6 @@ function storedQuestionContent(question: Question) {
     subjectId: question.subjectId,
     chapterId: question.chapterId,
     unitId: question.unitId ?? undefined,
-    unitName: question.unitName ?? undefined,
     tagIds: question.tags.map((tag) => tag.id).sort(),
     resourceRefs: canonicalResourceRefs(question.resourceRefs),
   }
@@ -551,18 +554,30 @@ function isDuplicateWhitespace(character: string) {
     || codePoint === 0x3000
 }
 
+function fieldIdentity(field: RichContent) {
+  return richContentIdentity(field, id => managedImages.get(id.trim().toLowerCase())?.dataBase64)
+}
+
 function canCompareExact(content: DuplicateContent & Pick<QuestionDraft, 'explanation'>) {
   return [content.stem, ...content.options.map((option) => option.content), content.answer, content.explanation].every((field) => {
+    if (!fieldIdentity(field).comparable) return false
     if (!/<(?:img|svg|math|object)\b/iu.test(field.html)) return true
     const document = new DOMParser().parseFromString(field.html, 'text/html')
     return !document.querySelector('svg, math, object') && [...document.querySelectorAll('img')]
-      .every((image) => managedImages.has(image.getAttribute('data-resource-id') ?? ''))
+      .every((image) => managedImages.has((image.getAttribute('data-resource-id') ?? '').trim().toLowerCase()))
   })
 }
 
 function normalizedExactQuestion(content: DuplicateContent & Pick<QuestionDraft, 'type' | 'explanation'>) {
-  return JSON.stringify([2, content.type, [content.stem, ...content.options.map((option) => option.content), content.answer, content.explanation]
-    .map((field) => richContentIdentity(field, (id) => managedImages.get(id)?.dataBase64))])
+  const answer = richContentSearchText(content.answer).trim()
+  const optionTexts = content.options.map(option => richContentSearchText(option.content).trim())
+  const literalPositions = optionTexts.flatMap((text, index) => text === answer ? [index] : [])
+  const spellings = optionTexts.map(text => text.normalize('NFC'))
+  const folded = spellings.map(foldChoiceWidth)
+  const orderedText = folded.map((text, i) => folded.some((other, j) => other === text && spellings[j] !== spellings[i])
+    ? [text, spellings[i]] : [text])
+  return JSON.stringify([7, content.type, literalPositions, orderedText, [content.stem, ...content.options.map((option) => option.content), content.answer, content.explanation]
+    .map(field => fieldIdentity(field).key)])
 }
 
 function boundedRawCharacters(parts: string[]) {
@@ -632,6 +647,13 @@ function validateDuplicateRichContent(label: string, content: RichContent, allow
   }
 }
 
+function validateChoiceKey(draft: QuestionDraft, behavior?: string) {
+  if (behavior !== 'single_choice' && behavior !== 'multiple_choice') return
+  if (draft.type === 'true_false' && plainJudgmentValue(draft.answer)) return
+  const error = choiceKeyError(draft.answer, draft.options.map(option => option.content), behavior === 'single_choice')
+  if (error) taxonomyError(error)
+}
+
 function validateDuplicateDraft(draft: QuestionDraft) {
   if (draft.answerReviewRequired) taxonomyError('选项已变化，请核对并确认答案后再保存。')
   const definition = questionTypes.find((item) => item.code === draft.type && item.isEnabled)
@@ -645,6 +667,7 @@ function validateDuplicateDraft(draft: QuestionDraft) {
   draft.options.forEach((option, index) => validateDuplicateRichContent(`选项 ${index + 1}`, option.content, false))
   if (matchesChoiceBehavior(definition.behavior)) {
     if (draft.options.length < 2) taxonomyError('选择题至少需要两个非空选项。')
+    validateChoiceKey(draft, definition.behavior)
   } else if (draft.options.length) {
     taxonomyError('非选择题不能保存选择题选项。')
   }
@@ -1146,6 +1169,15 @@ export const mockBackend = {
       }))),
       pendingDraftCount: questionDrafts.length + (documentQuestionDraft ? 1 : 0) + (wordImportDraft ? 1 : 0),
       databaseHealthy: true,
+      databaseError: null,
+      databaseErrorCode: null,
+      databaseErrorSummary: null,
+      startupLogPath: null,
+      recoveryCapabilities: {
+        canRetry: true,
+        canOpenDataDir: true,
+        canRescueRestore: true,
+      },
       appVersion: __APP_VERSION__,
     }
   },
@@ -1305,6 +1337,81 @@ export const mockBackend = {
     if (!template.regionConfigured) {
       taxonomyError('这个模板还没有配置试题替换区域。', 'TEMPLATE_REGION_NOT_CONFIGURED')
     }
+    if (template.builtinKey === 'standard_exam') {
+      return {
+        templateId: template.id,
+        templateName: template.name,
+        rowVersion: template.rowVersion,
+        page: {
+          widthTwips: 20636,
+          heightTwips: 14570,
+          marginTopTwips: 1134,
+          marginRightTwips: 1134,
+          marginBottomTwips: 1134,
+          marginLeftTwips: 2268,
+          headerTwips: 680,
+          footerTwips: 680,
+          columnCount: 2,
+          columnGapTwips: 425,
+          columnSeparator: true,
+          documentGridType: 'lines',
+          documentGridLinePitchTwips: 312,
+        },
+        blocks: [
+          {
+            kind: 'sideSeal',
+            text: '班级 姓名 考号 密封线内不准答题',
+            style: null,
+            sideSeal: {
+              horizontalRelativeFrom: 'page',
+              verticalRelativeFrom: 'page',
+              horizontalOffsetEmu: 180000,
+              verticalOffsetEmu: 450000,
+              pageXEmu: 180000,
+              pageYEmu: 450000,
+              widthEmu: 950000,
+              heightEmu: 8350000,
+              textDirection: 'vert270',
+              lineXEmu: 860000,
+              lineWidthEmu: 19050,
+              lineDash: 'dash',
+              lines: [
+                {
+                  alignment: 'center',
+                  runs: [
+                    { text: '学校：', underline: false, sizeHalfPoints: 21 },
+                    { text: '            ', underline: true, sizeHalfPoints: 21 },
+                    { text: '　班级：', underline: false, sizeHalfPoints: 21 },
+                    { text: '          ', underline: true, sizeHalfPoints: 21 },
+                    { text: '　姓名：', underline: false, sizeHalfPoints: 21 },
+                    { text: '          ', underline: true, sizeHalfPoints: 21 },
+                    { text: '　考号：', underline: false, sizeHalfPoints: 21 },
+                    { text: '            ', underline: true, sizeHalfPoints: 21 },
+                  ],
+                },
+                {
+                  alignment: 'center',
+                  runs: [
+                    { text: '密　　　封　　　线　　　内　　　不　　　准　　　答　　　题', underline: false, sizeHalfPoints: 18 },
+                  ],
+                },
+              ],
+            },
+          },
+          { kind: 'title', text: '', style: null },
+          { kind: 'static', text: '考试时间：120 分钟　　满分：150 分', style: null },
+          { kind: 'questions', text: '', style: null },
+        ],
+        fontTheme: {
+          majorLatin: 'Times New Roman',
+          majorEastAsia: '黑体',
+          minorLatin: 'Times New Roman',
+          minorEastAsia: '宋体',
+        },
+        pageNumberFormat: '第 {pageNo} 页，共 {pageCount} 页',
+        styleProfile: null,
+      }
+    }
     return {
       templateId: template.id,
       templateName: template.name,
@@ -1312,30 +1419,36 @@ export const mockBackend = {
       page: {
         widthTwips: 11906,
         heightTwips: 16838,
-        marginTopTwips: 1440,
-        marginRightTwips: 1440,
-        marginBottomTwips: 1440,
-        marginLeftTwips: 1440,
-        headerTwips: 720,
-        footerTwips: 720,
+        marginTopTwips: template.builtinKey === 'classroom_quiz' ? 1020 : 1440,
+        marginRightTwips: template.builtinKey === 'classroom_quiz' ? 1134 : 1440,
+        marginBottomTwips: template.builtinKey === 'classroom_quiz' ? 1020 : 1440,
+        marginLeftTwips: template.builtinKey === 'classroom_quiz' ? 1134 : 1440,
+        headerTwips: template.builtinKey === 'classroom_quiz' ? 624 : 720,
+        footerTwips: template.builtinKey === 'classroom_quiz' ? 624 : 720,
         columnCount: 1,
         columnGapTwips: 720,
         columnSeparator: false,
-        documentGridType: null,
-        documentGridLinePitchTwips: null,
+        documentGridType: template.builtinKey === 'classroom_quiz' ? 'lines' : null,
+        documentGridLinePitchTwips: template.builtinKey === 'classroom_quiz' ? 312 : null,
       },
-      blocks: [
-        { kind: 'static', text: '学校：_________　班级：_________　姓名：_________', style: null },
-        { kind: 'title', text: '', style: null },
-        { kind: 'questions', text: '', style: null },
-      ],
+      blocks: template.builtinKey === 'classroom_quiz'
+        ? [
+            { kind: 'title', text: '', style: null },
+            { kind: 'static', text: '班级：____________　姓名：____________　日期：____________　得分：________', style: null },
+            { kind: 'questions', text: '', style: null },
+          ]
+        : [
+            { kind: 'static', text: '学校：_________　班级：_________　姓名：_________', style: null },
+            { kind: 'title', text: '', style: null },
+            { kind: 'questions', text: '', style: null },
+          ],
       fontTheme: {
         majorLatin: 'Calibri Light',
-        majorEastAsia: '宋体',
+        majorEastAsia: template.builtinKey === 'classroom_quiz' ? '黑体' : '宋体',
         minorLatin: 'Calibri',
         minorEastAsia: '宋体',
       },
-      pageNumberFormat: null,
+      pageNumberFormat: template.builtinKey === 'classroom_quiz' ? '第 {pageNo} 页，共 {pageCount} 页' : null,
       styleProfile: null,
     }
   },
@@ -1449,6 +1562,115 @@ export const mockBackend = {
     templates = templates.map((item) => ({ ...item, isDefault: item.id === id }))
     settings = { ...settings, defaultTemplateId: id }
     persist()
+  },
+
+  async restoreBuiltinTemplates(): Promise<RestoreBuiltinTemplatesResult> {
+    const specs: Array<{
+      key: 'standard_exam' | 'classroom_quiz'
+      baseName: string
+      fileName: string
+      layoutSummary: NonNullable<WordTemplate['layoutSummary']>
+    }> = [
+      {
+        key: 'standard_exam',
+        baseName: '标准考试试卷',
+        fileName: '标准考试试卷.docx',
+        layoutSummary: {
+          paperLabel: 'B4(8K)',
+          orientation: 'landscape',
+          columnCount: 2,
+          hasSideSeal: true,
+        },
+      },
+      {
+        key: 'classroom_quiz',
+        baseName: '课堂小测卷',
+        fileName: '课堂小测卷.docx',
+        layoutSummary: {
+          paperLabel: 'A4',
+          orientation: 'portrait',
+          columnCount: 1,
+          hasSideSeal: false,
+        },
+      },
+    ]
+    const existingKeys = new Set(templates.map((item) => item.builtinKey).filter(Boolean))
+    let addedCount = 0
+    const timestamp = Date.now()
+    for (const [offset, spec] of specs.entries()) {
+      if (existingKeys.has(spec.key)) continue
+      let candidate = spec.baseName
+      if (templates.some((item) => nameKey(item.name) === nameKey(candidate))) {
+        candidate = `${spec.baseName}(内置)`
+        let counter = 2
+        while (templates.some((item) => nameKey(item.name) === nameKey(candidate))) {
+          candidate = `${spec.baseName}(内置 ${counter})`
+          counter += 1
+        }
+      }
+      const id = crypto.randomUUID()
+      const createdAt = timestamp - (specs.length - offset)
+      templates.push({
+        id,
+        name: candidate,
+        fileName: spec.fileName,
+        fileSha256Hex: mockSha256Hex(`builtin:${spec.key}`),
+        fileByteSize: spec.key === 'standard_exam' ? 4_620 : 3_180,
+        analysisStatus: 'ready',
+        analysisSchemaVersion: 1,
+        parserVersion: 'w1-mock-1',
+        rowVersion: 1,
+        createdAt,
+        updatedAt: createdAt,
+        lastVerifiedAt: createdAt,
+        isDefault: false,
+        fileAvailable: true,
+        regionConfigured: true,
+        packageKind: 'document',
+        anchors: [
+          {
+            name: 'ZT_TITLE',
+            kind: 'paragraph_marker',
+            partName: 'word/document.xml',
+            replacementSpan: { start: 120, end: 180 },
+            containerSpan: { start: 100, end: 200 },
+            paragraphIndex: 0,
+          },
+          {
+            name: 'ZT_QUESTIONS',
+            kind: 'paragraph_marker',
+            partName: 'word/document.xml',
+            replacementSpan: { start: 260, end: 340 },
+            containerSpan: { start: 240, end: 360 },
+            paragraphIndex: 2,
+          },
+        ],
+        diagnostics: [],
+        builtinKey: spec.key,
+        layoutSummary: spec.layoutSummary,
+      })
+      addedCount += 1
+    }
+    let changed = addedCount > 0
+    // 与 Rust 侧 builtin_templates::restore_builtin_templates 对齐：
+    // 仅当本次实际补回了缺失内置模板且当前无有效默认模板时，才自动将「标准考试试卷」设为默认。
+    const hasValidDefault = Boolean(
+      settings.defaultTemplateId
+      && templates.some((item) => item.id === settings.defaultTemplateId),
+    )
+    if (addedCount > 0 && !hasValidDefault) {
+      const preferred = templates.find((item) => item.builtinKey === 'standard_exam')
+      if (preferred) {
+        settings = { ...settings, defaultTemplateId: preferred.id }
+        templates = templates.map((item) => ({ ...item, isDefault: item.id === preferred.id }))
+        changed = true
+      }
+    }
+    if (changed) persist()
+    return {
+      addedCount,
+      templates: await this.listTemplates(),
+    }
   },
 
   async listBackups(): Promise<BackupRecord[]> {
@@ -1646,13 +1868,13 @@ export const mockBackend = {
   },
 
   async openDataDirectory(
-    _component: 'root' | 'database' | 'resources' | 'templates' | 'backup' | 'export',
+    _component: 'root' | 'database' | 'resources' | 'templates' | 'backup' | 'export' | 'logs',
   ): Promise<void> {
     // Browser preview has no permission to open Windows Explorer.
   },
 
   async getManagedImage(resourceId: string): Promise<ManagedImagePayload> {
-    const payload = managedImages.get(resourceId)
+    const payload = managedImages.get(resourceId.trim().toLowerCase())
     if (!payload) taxonomyError(`浏览器预览中没有受管图片资源：${resourceId}`, 'RESOURCE_NOT_FOUND')
     return clone(payload)
   },
@@ -2027,6 +2249,25 @@ export const mockBackend = {
     return clone(saved)
   },
 
+  async getPaperRecovery(): Promise<PaperRecovery | null> {
+    return JSON.parse(localStorage.getItem(PAPER_RECOVERY_STORAGE_KEY) ?? 'null') as PaperRecovery | null
+  },
+
+  async savePaperRecovery(paper: Paper): Promise<PaperRecovery> {
+    const record: PaperRecovery = {
+      paper: clone(paper),
+      revision: crypto.randomUUID(),
+      autosavedAt: Date.now(),
+    }
+    localStorage.setItem(PAPER_RECOVERY_STORAGE_KEY, JSON.stringify(record))
+    return record
+  },
+
+  async clearPaperRecovery(revision: string): Promise<void> {
+    const record = await this.getPaperRecovery()
+    if (record?.revision === revision) localStorage.removeItem(PAPER_RECOVERY_STORAGE_KEY)
+  },
+
   async copyPaper(id: string, baseRowVersion: number): Promise<Paper> {
     const source = papers.find((paper) => paper.id === id)
     if (!source) taxonomyError('找不到要复制的试卷。', 'PAPER_NOT_FOUND')
@@ -2126,7 +2367,8 @@ export const mockBackend = {
   },
 
   async getQuestion(id: string): Promise<Question | null> {
-    return questions.find((question) => question.id === id) ?? null
+    const question = questions.find(item => item.id === id)
+    return question ? clone(question) : null
   },
 
   async getQuestionStemSummaries(ids: string[]) {
@@ -2667,6 +2909,7 @@ export const mockBackend = {
   },
 
   async saveQuestion(draft: QuestionDraft): Promise<Question> {
+    validateChoiceKey(draft, questionTypes.find(item => item.code === draft.type)?.behavior)
     const subject = subjects.find((item) => item.id === draft.subjectId)
     const chapter = subject?.chapters.find((item) => item.id === draft.chapterId)
     if (!subject || !chapter) throw new Error('请选择有效的学科和章节')
@@ -2705,8 +2948,9 @@ export const mockBackend = {
       deletedAt: existing?.deletedAt ?? null,
       contentVersion: (existing?.contentVersion ?? 0) + 1,
     }
-    if (existingIndex >= 0) questions.splice(existingIndex, 1, saved)
-    else questions.unshift(saved)
+    const stored = clone(saved)
+    if (existingIndex >= 0) questions.splice(existingIndex, 1, stored)
+    else questions.unshift(stored)
     persist()
     return saved
   },
@@ -3000,6 +3244,24 @@ export const mockBackend = {
   },
 
   async saveSettings(next: AppSettings): Promise<AppSettings> {
+    if (!next.exportFilenamePattern?.trim()) {
+      taxonomyError('导出文件命名规则不能为空。', 'VALIDATION_ERROR')
+    }
+    const checkIntRange = (value: unknown, min: number, max: number, label: string, unit: string) => {
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+        taxonomyError(`${label}必须是 ${min} 到 ${max} 之间的整数${unit}。`, 'VALIDATION_ERROR')
+      }
+    }
+    checkIntRange(next.recentUnusedDays, 1, 3650, '最近未使用天数', '天')
+    checkIntRange(next.recentAddedDays, 1, 3650, '最近新增天数', '天')
+    checkIntRange(next.recentUsedDays, 1, 3650, '最近使用天数', '天')
+    checkIntRange(next.recycleRetentionDays, 1, 3650, '回收站参考保留天数', '天')
+    if (next.recyclePolicy !== 'manual_only' && next.recyclePolicy !== 'remind_only') {
+      taxonomyError('回收站清理策略无效。', 'VALIDATION_ERROR')
+    }
+    checkIntRange(next.automaticBackupIntervalDays, 1, 365, '自动备份间隔', '天')
+    checkIntRange(next.automaticBackupRetentionCount, 1, 50, '自动备份保留份数', '份')
+
     settings = { ...next }
     templates = templates.map((template) => ({
       ...template,

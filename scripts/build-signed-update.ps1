@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$NotesFile = "",
     [string]$QualityReceipt = ""
 )
@@ -75,7 +75,11 @@ Push-Location $repoRoot
 try {
     $env:TAURI_SIGNING_PRIVATE_KEY = $privateKeyPath
     $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $plainPassword
-    & pnpm tauri build
+    if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+        & pnpm tauri build
+    } else {
+        & npx --no-install tauri build
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Tauri 发布构建失败，退出码：$LASTEXITCODE"
     }

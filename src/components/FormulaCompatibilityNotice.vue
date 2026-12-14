@@ -58,7 +58,7 @@ onBeforeUnmount(() => { sequence++; clearTimeout(timer) })
 </template>
 
 <style scoped>
-.formula-compatibility-notice { margin: 10px 0; padding: 10px 14px; color: #92400e; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; overflow-wrap: anywhere; }
+.formula-compatibility-notice { margin: 10px 0; padding: 10px 14px; color: var(--tk-warning); background: var(--tk-warning-soft); border: 1px solid var(--tk-warning-border); border-radius: var(--tk-radius-sm); overflow-wrap: anywhere; }
 p { margin: 4px 0; }
 ul { margin: 4px 0; padding-left: 20px; }
 </style>

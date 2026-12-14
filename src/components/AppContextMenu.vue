@@ -105,19 +105,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 .app-context-menu {
   position: fixed;
-  width: 228px;
+  width: 248px;
   padding: 6px;
-  border: 1px solid #dbe3ee;
-  border-radius: 9px;
-  background: #fff;
-  box-shadow: 0 14px 38px rgb(15 23 42 / 18%);
+  border: 1px solid var(--tk-border-base);
+  border-radius: var(--tk-radius-md);
+  background: var(--tk-bg-surface);
+  box-shadow: var(--tk-shadow-lg);
 }
 
 .app-context-menu__title {
-  padding: 7px 9px 8px;
+  padding: 7px 10px 8px;
   overflow: hidden;
-  color: #64748b;
-  font-size: 10px;
+  color: var(--tk-ink-muted);
+  font-size: var(--tk-text-xs);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -125,51 +125,52 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 .app-context-menu__divider {
   height: 1px;
-  margin: 5px 3px;
-  background: #edf1f5;
+  margin: 5px 4px;
+  background: var(--tk-border-subtle);
 }
 
 .app-context-menu__item {
   width: 100%;
-  min-height: 32px;
-  padding: 7px 9px;
+  min-height: 34px;
+  padding: 7px 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--tk-radius-xs);
   background: transparent;
-  color: #334155;
-  font-size: 11px;
+  color: var(--tk-ink-secondary);
+  font-size: var(--tk-text-sm);
   text-align: left;
+  transition: background-color var(--tk-dur-fast) ease, color var(--tk-dur-fast) ease;
 }
 
 .app-context-menu__item:hover:not(:disabled),
 .app-context-menu__item:focus-visible:not(:disabled) {
   outline: none;
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: var(--tk-bg-selected);
+  color: var(--tk-brand-600);
 }
 
 .app-context-menu__item:disabled {
-  color: #aab4c3;
+  color: var(--tk-ink-subtle);
   cursor: not-allowed;
 }
 
 .app-context-menu__item.is-danger {
-  color: #dc2626;
+  color: var(--tk-danger);
 }
 
 .app-context-menu__item.is-danger:hover:not(:disabled) {
-  background: #fef2f2;
-  color: #b91c1c;
+  background: var(--tk-danger-soft);
+  color: var(--tk-danger);
 }
 
 .app-context-menu__item small {
   overflow: hidden;
-  color: #94a3b8;
-  font-size: 9px;
+  color: var(--tk-ink-subtle);
+  font-size: var(--tk-text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

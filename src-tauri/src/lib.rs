@@ -3,12 +3,16 @@ mod backup;
 mod data_move;
 mod db;
 mod docx;
+mod infra;
 mod mini_cloud;
+mod restart_ops;
 mod restore;
+mod rich_style;
 mod startup;
 mod uninstall;
 #[cfg(windows)]
 mod webview_context_menu;
+mod zip_guard;
 
 use api::{
     acknowledge_data_move_result, acknowledge_restore_result, analyze_random_draw, app_initialize,
@@ -30,15 +34,16 @@ use api::{
     open_data_directory, open_exported_file, permanently_delete_questions, pick_backup_file,
     pick_backup_save_path, pick_data_directory, pick_docx_file, pick_docx_save_path,
     pick_export_directory, pick_xlsx_file, pick_xlsx_save_path, prepare_data_move, prepare_restore,
-    read_wps_clipboard_images, rename_template, restore_question_history, restore_questions,
-    retry_database_initialize, reveal_exported_file, run_automatic_backup, save_chapter_order,
-    save_document_entry_template, save_document_question_draft, save_imported_question_overwrites,
-    save_imported_questions, save_paper, save_paper_recovery, save_question, save_question_draft,
-    save_question_filter, save_question_type, save_question_type_order, save_settings,
-    save_subject_order, save_unit_order, save_word_import_draft, scan_question_duplicates,
-    schedule_data_move, schedule_restore, set_default_document_entry_template,
-    set_default_template, store_managed_images, undo_question_batch, update_chapter,
-    update_subject, update_tag, update_unit,
+    read_wps_clipboard_images, rename_template, restore_builtin_templates,
+    restore_question_history, restore_questions, retry_database_initialize, reveal_exported_file,
+    run_automatic_backup, save_chapter_order, save_document_entry_template,
+    save_document_question_draft, save_imported_question_overwrites, save_imported_questions,
+    save_paper, save_paper_recovery, save_question, save_question_draft, save_question_filter,
+    save_question_type, save_question_type_order, save_settings, save_subject_order,
+    save_unit_order, save_word_import_draft, scan_question_duplicates, schedule_data_move,
+    schedule_restore, set_default_document_entry_template, set_default_template,
+    store_managed_images, undo_question_batch, update_chapter, update_subject, update_tag,
+    update_unit,
 };
 use tauri::Manager;
 
@@ -64,10 +69,30 @@ pub fn uninstall_cleanup_command_exit_code() -> Option<i32> {
     )
 }
 
+/// 限制桌面 Webview 仅允许导航至本地应用受信任源，防止富文本中的外链或协议相对 URL 劫持主窗口。
+fn is_allowed_app_url(url: &tauri::Url) -> bool {
+    if url.as_str() == "about:blank" || url.scheme() == "tauri" {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost") {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+        return true;
+    }
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(mini_cloud::MiniCloud::default())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
+                .on_navigation(|_webview, url| is_allowed_app_url(url))
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -92,6 +117,8 @@ pub fn run() {
             let handle = app.handle().clone();
             let progress = app.state::<startup::StartupState>().progress.clone();
             tauri::async_runtime::spawn(async move {
+                let fallback_default_root = default_data_root.clone();
+                let fallback_version = app_version.clone();
                 // Filesystem work, SQLite checks and migration parsing must not
                 // occupy the window thread or an async executor worker.
                 let result = tauri::async_runtime::spawn_blocking(move || {
@@ -110,9 +137,22 @@ pub fn run() {
                         handle.manage(state);
                         startup.registered(error);
                     }
-                    Ok(Err(message)) => startup.failed(message),
+                    Ok(Err(message)) => {
+                        handle.manage(api::AppState::location_locked(
+                            fallback_default_root,
+                            fallback_version,
+                            message.clone(),
+                        ));
+                        startup.registered(Some(message));
+                    }
                     Err(error) => {
-                        startup.failed(format!("启动任务意外结束，请重新打开软件：{error}"))
+                        let message = format!("启动任务意外结束，请重新打开软件：{error}");
+                        handle.manage(api::AppState::location_locked(
+                            fallback_default_root,
+                            fallback_version,
+                            message.clone(),
+                        ));
+                        startup.registered(Some(message));
                     }
                 }
             });
@@ -211,6 +251,7 @@ pub fn run() {
             rename_template,
             delete_template,
             set_default_template,
+            restore_builtin_templates,
             list_backups,
             create_backup,
             run_automatic_backup,
@@ -245,4 +286,37 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("TK试题题库启动失败");
+}
+
+#[cfg(test)]
+mod navigation_guard_tests {
+    use super::is_allowed_app_url;
+
+    #[test]
+    fn navigation_guard_allows_only_local_app_origins() {
+        assert!(is_allowed_app_url(
+            &tauri::Url::parse("about:blank").unwrap()
+        ));
+        assert!(is_allowed_app_url(
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_allowed_app_url(
+            &tauri::Url::parse("http://tauri.localhost/").unwrap()
+        ));
+        assert!(is_allowed_app_url(
+            &tauri::Url::parse("https://tauri.localhost/bank").unwrap()
+        ));
+        assert!(!is_allowed_app_url(
+            &tauri::Url::parse("https://evil.example/phish").unwrap()
+        ));
+        assert!(!is_allowed_app_url(
+            &tauri::Url::parse("http://evil.example:8080/").unwrap()
+        ));
+        assert!(!is_allowed_app_url(
+            &tauri::Url::parse("file:///C:/Windows/win.ini").unwrap()
+        ));
+        assert!(!is_allowed_app_url(
+            &tauri::Url::parse("javascript:alert(1)").unwrap()
+        ));
+    }
 }

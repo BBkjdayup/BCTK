@@ -2,7 +2,7 @@ import { Table, TableRow } from '@tiptap/extension-table'
 import { createEditorTableNodeView } from './editorTableNodeView'
 import { tablePixelSize } from './tableGeometry'
 
-export const EditorTable = Table.extend({
+export const BaseEditorTable = Table.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -17,12 +17,15 @@ export const EditorTable = Table.extend({
       },
     }
   },
+}).configure({ resizable: false, allowTableNodeSelection: true, cellMinWidth: 40 })
+
+export const EditorTable = BaseEditorTable.extend({
   addNodeView() {
     return createEditorTableNodeView()
   },
-}).configure({ resizable: false, allowTableNodeSelection: true, cellMinWidth: 40 })
+})
 
-export const EditorTableRow = TableRow.extend({
+export const BaseEditorTableRow = TableRow.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -37,6 +40,9 @@ export const EditorTableRow = TableRow.extend({
       },
     }
   },
+})
+
+export const EditorTableRow = BaseEditorTableRow.extend({
   addNodeView() {
     return ({ node }) => {
       let currentNode = node

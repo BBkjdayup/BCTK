@@ -6,6 +6,8 @@
 //! fragments and template anchors.  Untouched ZIP members can be copied as-is
 //! during export so unsupported Word features are not needlessly rewritten.
 
+mod body_walker;
+mod canvas_export;
 mod diagnostic;
 mod document;
 mod error;
@@ -13,7 +15,9 @@ mod export;
 mod images;
 mod limits;
 mod mathtype;
+mod numbering;
 mod omml;
+pub(crate) use numbering::paragraph_labels;
 mod package;
 mod paper;
 mod rich_content;
@@ -24,7 +28,17 @@ mod template_source;
 mod types;
 mod wmf;
 mod xml;
+pub(crate) use xml::next_available_drawing_id_in_package;
 
+pub use canvas_export::{
+    CanvasPaperLayout, PaperColumnOverride, build_standalone_canvas_template_docx,
+    canvas_has_active_header, collect_canvas_images, extract_canvas_column_override,
+    override_document_columns, parse_canvas_layout,
+};
+pub(crate) use canvas_export::{
+    canvas_needs_footer_part, package_has_even_and_odd_headers,
+    render_canvas_paper_document_xml_with_package_context,
+};
 pub use diagnostic::{Diagnostic, DiagnosticSeverity};
 pub use document::{
     DocumentTable, FORMULA_PLACEHOLDER, Paragraph, ParsedDocument, ScriptKind, ScriptRun,
@@ -50,20 +64,26 @@ pub(crate) use package::ValidatedPackage;
 #[cfg(test)]
 pub(crate) use package::test_support::minimal_docx;
 pub use package::{PackageInspection, PackageKind, inspect_docx};
+#[cfg(test)]
+pub use paper::render_rich_paper_document_xml_with_styles;
+pub(crate) use paper::render_rich_paper_document_xml_with_styles_and_drawing_id;
 pub use paper::{
     PaperContentMode, PaperImageRelationship, PaperPageSetupOverride, PaperRichDocument,
-    PaperRichItem, override_document_page_setup, render_rich_paper_document_xml_with_styles,
+    PaperRichItem, override_document_page_setup,
 };
 #[cfg(test)]
 pub use rich_content::PaperBlock;
 pub use rich_content::{PaperRichContent, parse_rich_content};
 pub use template::{AnchorKind, TemplateAnchor, check_template_anchors};
-#[cfg(test)]
 pub use template_config::ParagraphStylePrototype;
+#[cfg(test)]
+pub(crate) use template_config::sanitize_non_body_mathtype_if_body_clean;
+pub(crate) use template_config::verify_and_sanitize_template_mathtype;
 pub use template_config::{
-    TemplateFontTheme, TemplateLayoutBlock, TemplatePageSetup, TemplateRegionConfiguration,
-    TemplateRegionPlacement, TemplateStyleProfile, TemplateStyleSelection,
-    configure_template_package, preview_template_configuration, preview_template_layout,
+    TemplateFontTheme, TemplateLayoutBlock, TemplateLayoutPreview, TemplatePageSetup,
+    TemplateRegionConfiguration, TemplateRegionPlacement, TemplateStyleProfile,
+    TemplateStyleSelection, configure_template_package, preview_template_configuration,
+    preview_template_layout,
 };
 pub use template_package::{
     TemplatePackageAnalysis, analyze_template_package, analyze_template_package_with_requirements,
